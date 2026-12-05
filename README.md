@@ -4,7 +4,7 @@
 > *Application-Selective DPI Circumvention for Linux.*
 
 > [!IMPORTANT]
-> **Proje Durumu — Phase 2 Architecture Freeze (`CONDITIONAL GO`):** Bu repository **Architecture V2** dokümantasyonunu ([docs/](./docs/README.md)), Phase 1/1B host PoC kanıtlarını (`13 PASS`, `4 PARTIAL`, `0 FAIL` — [research/POC_SUMMARY.md](./research/POC_SUMMARY.md)), **`MIT OR Apache-2.0`** çift lisansını ([LICENSE-MIT](./LICENSE-MIT), [LICENSE-APACHE](./LICENSE-APACHE)) ve salt-okunur tarihsel denetim arşivini ([audit/](./audit/AUDIT_REPORT.md)) içerir. Core Implementation **`GO`** (Milestone 1 onayı bekleniyor), Architecture Freeze `G6` kalan risk kabulü onayı nedeniyle **`CONDITIONAL GO`**, Production Release **`NO-GO`** durumundadır; henüz üretim kodu yazılmamıştır.
+> **Proje Durumu — Faz 3 Core Implementation (`Milestone 1: Rust Workspace Foundation`):** Bu repository **Architecture V2** dokümantasyonunu ([docs/](./docs/README.md)), Phase 1/1B host PoC kanıtlarını (`13 PASS`, `4 PARTIAL`, `0 FAIL` — [research/POC_SUMMARY.md](./research/POC_SUMMARY.md)), **`MIT OR Apache-2.0`** çift lisansını ([LICENSE-MIT](./LICENSE-MIT), [LICENSE-APACHE](./LICENSE-APACHE)), **2-crate Rust workspace** altyapısını (`dpissoff-core` + `dpissoff-cli`) ve salt-okunur tarihsel denetim arşivini ([audit/](./audit/AUDIT_REPORT.md)) içerir. Architecture Freeze **`GO`**, Production Release **`NO-GO`** durumundadır (`run`/`stop`/`status`/`profile`/`doctor` henüz implemente edilmemiştir).
 
 ---
 
@@ -36,14 +36,34 @@ flowchart LR
     OTHER["Diğer Uygulamalar"] -->|"Doğrudan (Dokunulmaz)"| NET
 ```
 
-## Planlanan CLI Deneyimi (Örnek)
+## Geliştirme, Derleme ve Test (Milestone 1)
+
+- **Rust Gereksinimleri:** Edition `2024`, MSRV **`1.85`** ([Cargo.toml](./Cargo.toml), [rust-toolchain.toml](./rust-toolchain.toml); doğrulanan geliştirme ortamı `rustc 1.100.1` `stable`).
+- **Sürüm Politikası:** Yayımlanmamış geliştirme ön-sürümü `0.1.0-dev`.
 
 ```bash
-dpissoff run discord          # Discord'u scope içinde ve oturum SOCKS5 proxy'siyle başlatır
-dpissoff status               # Aktif oturumları listeler (ölü kayıtları budar)
-dpissoff stop discord         # Oturumu ve scope'u düzenli sonlandırır
+# Derleme ve statik kalite kontrolleri
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --locked
+
+# Mevcut Milestone 1 CLI kullanımı (--help ve --version çalışır; alt komutlar henüz implemente edilmemiştir)
+cargo run --locked -p dpissoff-cli -- --help
+cargo run --locked -p dpissoff-cli -- --version
+```
+
+*(Planlanan `run`, `stop`, `status`, `profile`, `doctor` alt komutları Milestones 2–6'da geliştirilecektir; şu aşamada açıkça `not implemented` hatası (`exit 1`) verir.)*
+
+### Hedeflenen MVP CLI Deneyimi (Milestones 2–6 Yol Haritası)
+
+```bash
+# Henüz implemente edilmedi — hedeflenen v0.1 kullanıcı arayüzü:
+dpissoff run discord
+dpissoff status
+dpissoff stop discord
 dpissoff profile validate discord
-dpissoff doctor --redact      # Salt-okunur ortam tanılaması (maskeli)
+dpissoff doctor --redact
 ```
 
 ---
@@ -74,7 +94,7 @@ Tek aktif mimari kaynağı **[docs/](./docs/README.md)** dizinidir (`Architectur
 
 ## English Summary
 
-**DPIssOff** (*"Mind your own packets"*) is a planned open-source, application-selective DPI circumvention tool for Linux (targeting Arch Linux `x86_64`, `systemd`, `cgroup v2`). Under **Architecture V2**, the MVP (`v0.1`) is designed as a **rootless, daemonless, session-based CLI launcher** with per-session ephemeral loopback SOCKS5 listeners, `NETLINK_SOCK_DIAG` cross-user UID verification, SSRF/DNS-rebinding filtering, and stream-level desync (`tlsrec`, `split`) without TLS MITM, external servers, or telemetry. Currently completing **Phase 2 Architecture Freeze** (`13 PASS`, `4 PARTIAL`, `0 FAIL` on host PoC validation; dual-licensed under `MIT OR Apache-2.0`; Core Implementation **`GO`** awaiting `G6` sign-off / merge authorization); no production code exists yet and Production Release remains `NO-GO`.
+**DPIssOff** (*"Mind your own packets"*) is a planned open-source, application-selective DPI circumvention tool for Linux (targeting Arch Linux `x86_64`, `systemd`, `cgroup v2`). Under **Architecture V2**, the MVP (`v0.1`) is designed as a **rootless, daemonless, session-based CLI launcher** with per-session ephemeral loopback SOCKS5 listeners, `NETLINK_SOCK_DIAG` cross-user UID verification, SSRF/DNS-rebinding filtering, and stream-level desync (`tlsrec`, `split`) without TLS MITM, external servers, or telemetry. Currently in **Phase 3 Core Implementation (Milestone 1: Rust Workspace Foundation)** following completed Phase 2 Architecture Freeze (`13 PASS`, `4 PARTIAL`, `0 FAIL` on host PoC validation; dual-licensed under `MIT OR Apache-2.0`; 2-crate Cargo workspace `dpissoff-core` + `dpissoff-cli` with working `--help`/`--version` foundation). Session, launcher, and proxy subcommands are not implemented yet and Production Release remains `NO-GO`.
 
 ---
 

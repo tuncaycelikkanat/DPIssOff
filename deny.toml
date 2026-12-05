@@ -1,0 +1,33 @@
+# DPIssOff supply-chain, license, and dependency policy (`REQ-V2-S04`, `REQ-V2-S08`)
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[advisories]
+yanked = "deny"
+ignore = []
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "rustls", reason = "Forbidden by No-MITM / minimal MVP dependency policy (ADR-V2-009)" },
+    { crate = "openssl", reason = "Forbidden by No-MITM / minimal MVP dependency policy (ADR-V2-009)" },
+    { crate = "native-tls", reason = "Forbidden by No-MITM / minimal MVP dependency policy (ADR-V2-009)" },
+    { crate = "zbus", reason = "Forbidden in daemonless MVP (ADR-V2-002)" },
+    { crate = "libnftables", reason = "Forbidden in rootless MVP and GPL-2.0-only (ADR-V2-002, ADR-V2-008)" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
