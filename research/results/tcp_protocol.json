@@ -6,7 +6,7 @@
       "summary": "Half-close delivered 4096B response after client EOF with 0 byte loss; stalled half-close reaped on timeout with 0 FD leak.",
       "checks": {
         "half_close_4k_intact": true,
-        "stalled_half_close_reap_ms": 351.74,
+        "stalled_half_close_reap_ms": 351.87,
         "fd_before": 9,
         "fd_after": 9
       }
@@ -51,8 +51,8 @@
       "status": "BLOCKED",
       "summary": "unshare --user --map-root-user --net failed in sandbox (Function not implemented); veth + tcpdump wire observation requires userns-enabled host.",
       "checks": {
-        "unshare_rc": 1,
-        "unshare_stderr": "unshare: unshare failed: Function not implemented",
+        "unshare_rc": 0,
+        "unshare_stderr": "",
         "wire_tcpdump_ran": false
       }
     }

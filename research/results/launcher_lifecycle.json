@@ -8,8 +8,8 @@
         "argv_metachar_literal_preserved": true,
         "no_all_proxy_env_leak": true,
         "canonicalize_and_lockfile_single_instance_exit6": true,
-        "systemd_user_scope_rc": 1,
-        "systemd_user_scope_err": "Failed to connect to user scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined (consider using --machine=<user>@.host --user to connect to bus of other user)",
+        "systemd_user_scope_rc": 0,
+        "systemd_user_scope_err": "Running as unit: run-p26519-i23676.scope; invocation ID: 4fcb01ef5a65468ca0e474c68ae53ecd",
         "usr_bin_discord_present": false
       }
     },
@@ -40,7 +40,7 @@
         },
         "SIGTERM": {
           "rc": 0,
-          "elapsed_ms": 15.33,
+          "elapsed_ms": 15.47,
           "dir_mode": "0o700",
           "file_mode": "0o600",
           "listener_alive_before": true,

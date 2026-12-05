@@ -1,107 +1,70 @@
-# DPIssOff — Phase 1B Sonuç ve Değerlendirme Raporu (`PHASE_1B_RESULTS`)
+# DPIssOff — Phase 1B Gerçek Host Sonuçları ve Uzlaştırma Raporu (`PHASE_1B_RESULTS`)
 
-Bu belge Faz 1B kapsamında yapılan ek PoC geliştirmelerini, çevrimdışı sandbox ile gerçek Arch Linux host ortamı arasındaki farkları, Rust benchmark ölçümlerini, `OQ-08` lisans önerisini ve Architecture Freeze hazırlık kararını belgeler.
-
----
-
-## 1. Önceki (Phase 1) vs Phase 1B PoC Durumları
-
-| PoC ID | Phase 1 Durumu | Phase 1B Sandbox Durumu | Host Üzerindeki Durum / Araç |
-| :--- | :---: | :---: | :--- |
-| `POC-01` | `PARTIAL` | `PARTIAL` (`systemd_scope_poc.py` → `BLOCKED` sandbox'ta) | `./research/run_phase1b.sh` ile gerçek hostta doğrulanacak |
-| `POC-02` | `PARTIAL` | `PARTIAL` (`chromium_proxy_poc.py` → `BLOCKED` sandbox'ta, `rc=-5`) | Hostta gerçek `Chromium 158` ile doğrulanacak (Discord/Electron kurulu değil) |
-| `POC-03` | `PARTIAL` | `PARTIAL` (`systemd_scope_poc.py` → `BLOCKED` sandbox'ta) | Hostta `systemd --user` + `cgroup.events` doğrulanacak |
-| `POC-04` | `PASS` | **`PASS`** | Regresyonla korundu |
-| `POC-05` | `PARTIAL` | `PARTIAL` (`netns_lab_poc.py` → `BLOCKED` sandbox'ta) | Hostta `unshare --user --net` ile doğrulanacak |
-| `POC-06` | `PASS` | **`PASS`** | Regresyonla korundu |
-| `POC-07` | `PARTIAL` | **`PARTIAL`** | Çok kullanıcılı VM gerektirir (`UID 1001 vs 1000` + `hidepid=2`) |
-| `POC-08` | `PASS` | **`PASS`** | Regresyonla korundu |
-| `POC-09` | `PARTIAL` | `PARTIAL` (`chromium_proxy_poc.py` → `BLOCKED` sandbox'ta) | Hostta Chromium `ATYP 0x03` remote DNS doğrulanacak |
-| `POC-10` | `PASS` | **`PASS`** | Regresyonla korundu |
-| `POC-11` | `PASS` | **`PASS`** | Regresyonla korundu |
-| `POC-12` | `PASS` | **`PASS`** | Regresyonla korundu |
-| `POC-13` | `PARTIAL` | **`PARTIAL`** (**Rust `std` bench `PASS`**; `tokio` çevrimdışı) | Hostta `rust_tokio_bench` ile `OQ-11` (`current_thread` + `max_blocking_threads(16)`) ölçülecek |
-| `POC-14` | `PASS` | **`PASS`** | Regresyonla korundu |
-| `POC-15` | `PASS` | **`PASS`** | Regresyonla korundu |
-| `POC-16` | `PASS` | **`PASS`** | Regresyonla korundu |
-| `POC-17` | `BLOCKED` | **`BLOCKED`** (`netns_lab_poc.py` sandbox'ta seccomp engelli) | Hostta `unshare --user --net` TCP laboratuvarı koşulacak |
+Bu belge, gerçek Arch Linux host ortamında (`Linux 7.3.6-zen1-2-zen`, `x86_64`, `rustc 1.100.1`, `systemd --user`, `unshare`, `Chromium 158`) çalıştırılan Faz 1B testlerinin sonuçlarını ([research/results/host/](./results/host/)), merkezi doğrulama çıktısını ([aggregated_poc_status.json](./results/aggregated_poc_status.json)), tespit edilip düzeltilen 3 script hatasını (`POC-03`, `POC-05`, `POC-17`) ve Architecture Freeze (`G1`–`G6`) durumunu belgeler.
 
 ---
 
-## 2. Sandbox vs Gerçek Host Ortamı Farkları
+## 1. Gerçek Host Ölçümleri: Rust `Tokio 1.54.1` vs `std::net` vs Python `asyncio` (`POC-13` / `OQ-11`)
 
-| Özellik / Araç | Sandbox Ortamı (Gözlemlenen) | Gerçek Arch Linux Host (Kullanıcı Doğrulamalı) |
-| :--- | :--- | :--- |
-| **`rustc` / `cargo`** | `1.100.1` kurulu, **ancak ağ/crates.io önbelleği yok** (`~/.cargo/registry/cache` yok) | `1.100.1` + çevrimiçi `cargo` (Tokio çekebilir) |
-| **`systemd --user`** | `$DBUS_SESSION_BUS_ADDRESS` ve `/run/user/1000` yok (`rc=1`) | Çalışıyor (`systemd-run --user --scope --slice=app.slice` `PASS`) |
-| **`unshare --user --net`** | `Function not implemented` (seccomp) | `PASS` |
-| **`Chromium 158.0.8127.107`** | Kurulu, fakat headless başlatma `userns` sandbox yüzünden `rc=-5` verdi | Başlatılabilir |
-| **Discord / Electron** | Kurulu değil | `PATH` içinde yok |
+Aşağıdaki değerler gerçek Arch host JSON dosyalarından ([rust_tokio_bench.json](./results/host/rust_tokio_bench.json), [rust_std_bench.json](./results/host/rust_std_bench.json), [performance_limits.json](./results/host/performance_limits.json)) birebir alınmıştır:
 
----
-
-## 3. Rust (`std`) vs Python (`asyncio`) Ölçümleri (`POC-13`)
-
-Aşağıdaki değerler aynı makinede (`Linux 7.3.6-zen1-2-zen`, `x86_64`) **gerçekten çalıştırılarak** ölçülmüştür ([performance_limits.json](./results/performance_limits.json), [rust_std_bench.json](./results/rust_std_bench.json)):
-
-| Metrik | Python `3.14 asyncio` PoC | Rust `1.100.1 std::net` (0 Bağımlılık, Thread-per-Conn) | Mimari Çıkarım |
-| :--- | :---: | :---: | :--- |
-| **Startup süresi (medyan)** | `55.19 ms` | **`1.49 ms`** | Rust başlangıcı `~37x` daha hızlı. |
-| **Idle `VmRSS` / `VmHWM`** | `25.15 MiB` | **`2.44 MiB`** | Rust taban RSS hedefinin (`≤ 15 MiB`) çok altında. |
-| **Connect latency (`p95`)** | `0.421 ms` | **`0.135 ms`** | Loopback proxy ek gecikmesi `< 0.2 ms` (hedef `≤ 2 ms`). |
-| **256 bağlantıda `VmRSS`** | `29.93 MiB` | **`14.04 MiB`** | İki model de `≤ 35 MiB` altında. |
-| **256 bağlantıda FD sayısı** | **`519`** (`7 + 2×256`) | **`1542`** (`6 + 6×256`, `try_clone` nedeniyle) | `std::net` + `try_clone()` 3 kat FD harcar! |
-| **256 bağlantıda OS Thread** | **`1`** | **`769`** (`1 + 3×256`) | `thread-per-connection` `TasksMax=256`'yı 3x aşar; **Tokio `current_thread` şarttır!** |
-| **16 MiB Yerel Throughput** | `3796.1 Mbps` (`%48.96`) | `6180.2 Mbps` (`%24.00`, direct `25.8 Gbps`) | Yerel loopback kopya tavanı; Rust `tokio` (`copy_bidirectional`) hostta ölçülecektir. |
-
-**`rust_tokio_bench` Bağımlılık Gerekçesi:** Yalnızca `tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "macros", "signal"] }` (`MIT` lisansı) kullanır; `.max_blocking_threads(16)` sınırının 32 paralel `spawn_blocking` altında OS thread sayısını gerçekten `≤ 17` tuttuğunu ölçmek için hazırlanmıştır.
+| Metrik | Rust `Tokio 1.54.1` (`current_thread`) | Rust `std::net` (Thread-per-Conn) | Python `3.14.10 asyncio` PoC | Mimari Doğrulama (`OQ-11`) |
+| :--- | :---: | :---: | :---: | :--- |
+| **Çalışma modeli** | `current_thread` + `max_blocking_threads(16)` | İstemci başına OS thread + `try_clone()` | Tek thread `asyncio` | Tokio ikili crate (`dpissoff-cli`) onaylandı. |
+| **Startup süresi (medyan)** | **`0.73 ms`** | `0.40 ms` | `43.18 ms` | `< 50 ms` hedefinin katbekat altında. |
+| **Shutdown süresi (medyan)** | **`0.65 ms`** | — | `7.31 ms` | `SIGTERM` temiz kapanış `< 1 ms`. |
+| **Idle `VmRSS` / `Base FDs` / Thread** | **`2.83 MiB` / `10` / `1`** | `2.49 MiB` / `4` / `1` | `25.16 MiB` / `7` / `1` | `≤ 15 MiB` hedefi fazlasıyla sağlandı. |
+| **32 paralel blocking görevde tepe thread** | **`17`** (`1 + 16`) | — | — | `max_blocking_threads(16)` sınırı doğrulandı. |
+| **256 bağlantı hedefi (`opened_ok`)** | **`256 / 256`** | **`169 / 256` (yetersiz)** | `256 / 256` | `std::net` 256'ya ulaşamadan tıkandı! |
+| **256 bağlantıda `VmRSS` / FD / Thread** | **`7.18 MiB` / `522` / `1`** | `10.28 MiB` / `1018` / **`508`** | `29.95 MiB` / `519` / `1` | Tokio `≤ 35 MiB` hedefinin %20'sinde, sabit `1` thread ve `10 + 2×256 = 522` FD ile çalıştı. |
+| **Bağlantı sonrası FD cleanup** | **`10` (`10 -> 10`)** | `4` (`4 -> 4`) | `7` (`7 -> 7`) | Sıfır FD sızıntısı. |
+| **Connect latency (`p95`)** | **`0.063 ms`** (`direct: 0.018 ms`) | `0.132 ms` (`direct: 0.020 ms`) | `0.484 ms` (`direct: 0.155 ms`) | Hedef `≤ 2 ms` içinde (`+0.045 ms` ek yük). |
+| **16 MiB Yerel Throughput (medyan)** | **`7503.0 Mbps`** (`%33.75`, `3` CPU tick) | `5376.6 Mbps` (`%20.13`, `8` tick) | `3401.7 Mbps` (`%46.18`, `9` tick) | Hem en hızlı proxy hem en düşük CPU maliyeti. |
 
 ---
 
-## 4. Kullanıcı Tarafından Gerçek Hostta Çalıştırılması Gereken Komut
+## 2. Gerçek `Chromium 158` Sonuçları (`POC-02`, `POC-09`)
 
-Kök dizinde (sudo **olmadan**, sistem ayarlarına dokunmadan) şu komutu çalıştırın:
+Host üzerindeki [chromium_proxy_poc.json](./results/host/chromium_proxy_poc.json) çıktısı:
+- **Chromium başsız mod (`--proxy-server=socks5://127.0.0.1:<port>`):** `PASS` (`DPISSOFF_CHROMIUM_POC_OK` alındı, proxy `11` bağlantı kabul etti).
+- **`ATYP 0x03` Remote DNS delegasyonu:** `chromium_delegated_dns_atyp_0x03 = true`, `proxy_parsed_http_host = true` (`POC-09 = PARTIAL`: Chromium geçti, gerçek Electron async DNS bekliyor).
+- **Seçilmeyen istemci izolasyonu:** `unselected_direct_fetch_ok = true`.
+- **Sınırlılık (`POC-02 = PARTIAL`):** Discord/Electron hostta kurulu olmadığı için yalnız Chromium yerel HTTP doğrulandı; Node.js çekirdek modülleri ve UDP ses bu deneyin dışındadır.
+
+---
+
+## 3. Hatalı 3 Host Deneyinin Kök Nedenleri ve Uygulanan Düzeltmeler
+
+### A. `POC-03` (`systemd_scope_poc.py`) — Kök Neden ve Düzeltme
+- **Gözlenen host hatası:** `in_app_slice = true`, `child_inherited_same_scope = true`, `populated_while_alive = 1`, `independent_scope_b_unaffected = true`, fakat **`populated_after_exit_or_collected = "1"`** → `FAIL`.
+- **Kök neden:** `script_a`, `2.5 s` uyuyan arka plan alt süreci (`c`) başlatıp kendisi `0.4 s` sonra çıkmaktadır. `systemd-run --user --scope` ana süreç (`script_a`) bittiğinde döndüğü için (`t ≈ 0.4 s`), ardından yapılan `time.sleep(0.2)` sonrasında (`t ≈ 0.6 s`) alt süreç hâlâ `~1.9 s` daha canlıydı; cgroup kontrolü çok erken yapılmıştı.
+- **Uygulanan düzeltme:** Kriterler gevşetilmeden, ana süreç çıktıktan sonra alt sürecin yaşadığı (`child_alive_after_parent_exit`) kaydedildi; ardından `6.0 s` zaman aşımlı `50 ms` adımlı bounded polling ile `cgroup.events` `populated == "0"` (veya `"collected"`) beklenir hale getirildi ve zaman aşımında kalan PID'ler `cgroup.procs`'tan raporlandı. Kapsam B bekleme süresi yarış oluşmaması için `10.0 s` yapıldı.
+
+### B. `POC-05` & `POC-17` (`netns_lab_poc.py` + `netns_inner.py`) — Kök Neden ve Düzeltme
+- **Gözlenen host hatası:** `unshare_user_net_ok = true`, fakat `lo_up_and_isolated = false`, `tcpdump_in_userns_rc = 124` ve `stderr: SyntaxError: unexpected character after line continuation character` → `POC-05 = FAIL`, `POC-17 = FAIL`.
+- **Kök neden:** `netns_lab_poc.py` satır içi Python kodunu `json.dumps(inner_py)` ile `bash -c "... python3 -c ..."` içine gömdüğü için literal `\n` karakterleri `python3 -c` sözdizimi hatasına yol açtı. Python kodu anında çöktüğünden namespace içinde sıfır paket üretildi ve `timeout 6 tcpdump -i lo -c 4` paket bekleyerek `rc=124` ile zaman aşımına uğradı.
+- **Uygulanan düzeltme:** Satır içi bash/Python gömmesi tamamen kaldırılarak okunabilir ve bağımsız `research/poc/netns_inner.py` oluşturuldu. `unshare --user --map-root-user --net -- python3 netns_inner.py` doğrudan çalıştırılır; `ip link set lo up` sonucu, `POC-05`/`POC-10`/`POC-11` çıktıları ve `tcpdump` çıkış kodu / stderr / yakalanan paket sayısı (`tcpdump -r`) ayrı ayrı sınıflandırılır (`rc=124` körü körüne `PASS` veya başka hata gibi maskelenmez).
+
+### C. Sabit Kodlanmış Durum / Ortam Dizgeleri ve Merkezi Toplayıcı
+- `launcher_lifecycle.py`, `proxy_isolation.py`, `tcp_protocol.py`, `performance_limits.py` ve `rust_std_bench`/`rust_tokio_bench` içindeki sabit `"unavailable in sandbox"`, `"blocked by unshare seccomp"`, `"rust_installed": false` ve `"status": "PASS"` dizgeleri kaldırıldı; hepsi çalışma zamanı kanıtından ve `common.detect_environment()` çıktısından dinamik türetildi.
+- `research/aggregate_results.py` merkezi kanıt uzlaştırıcısı eklendi: `research/results/host/*.json` kanıtlarını önceliklendirir, sandbox koşularının host sonuçlarını ezmesini engeller ve her PoC için `required_checks` / `passed_checks` / `failed_checks` / `blocked_checks` kırılımıyla [aggregated_poc_status.json](./results/aggregated_poc_status.json) üretir (`10 PASS`, `4 PARTIAL`, `3 FAIL`).
+- `research/run_phase1b.sh` sertleştirildi: kullanılmayan `CHILD_PIDS` kaldırıldı, her adım öncesi eski `.json` temizlenir, her adıma `timeout` konuldu, başarısız adımlar `FAILED_STEPS` içinde yakalanıp script çıkış koduna yansıtıldı ve `rust_tokio_bench` için `Cargo.lock` ile `--locked` derlemesi sağlandı.
+
+---
+
+## 4. Kullanıcı Tarafından Gerçek Hostta Yeniden Çalıştırılması Gereken Komut
+
+Düzeltilen `POC-03`, `POC-05`, `POC-17` deneylerini ve güncel dinamik raporlamayı gerçek Arch hostunuzda doğrulamak için kök dizinde (sudo **olmadan**) şu komutu çalıştırın:
 
 ```bash
 ./research/run_phase1b.sh
 ```
 
-Bu script sırasıyla `systemd_scope_poc.py`, `chromium_proxy_poc.py`, `netns_lab_poc.py`, `rust_std_bench`, `rust_tokio_bench` ve `run_all.py` regresyon paketini koşar, tüm sonuçları `research/results/*.json` içine kaydeder ve özet basar.
+Script tamamlandığında yeni host sonuçlarını `research/results/host/*.json` ve `research/results/aggregated_poc_status.json` içine yazacaktır.
 
 ---
 
-## 5. Kalan Güvenlik Sınırlamaları (`POC-07`)
+## 5. Lisans Önerisi (`OQ-08`) ve Freeze Kararı
 
-- `NETLINK_SOCK_DIAG` (`127.0.0.1` ve `::1` için `idiag_uid=1000`) ve `/proc/net/tcp{,6}` fallback ile fail-closed mekanizması çalışmaktadır.
-- **Ancak:**
-  1. `UID` doğrulaması **uygulama kimliği değildir**.
-  2. Ephemeral port **kimlik doğrulama değildir** (`POC-07`, aynı UID'deki başka bir sürecin `/proc/net/tcp` ile portu bulup bağlanabildiğini göstermiştir).
-  3. Gerçek farklı kullanıcı (`UID 1001 vs 1000`) ve `hidepid=2` testi izole çok kullanıcılı VM gerektirir (`PARTIAL`).
-
----
-
-## 6. Lisans Önerisi (`OQ-08`)
-
-MVP (`v0.1`) kapsamından `libnftables` (`GPL-2.0-only`) çıkarıldığı için artık copyleft zorunluluğu yoktur (`ADR-V2-008`):
-- **Aday Bağımlılık Lisansları:** `tokio` (`MIT`), `serde`/`toml`/`thiserror`/`clap`/`tracing`/`libc`/`rustix` (çoğunlukla `MIT OR Apache-2.0`).
-- **Öneri:** Proje için **`MIT`** (öncelikli aday — sade, Rust/Zapret/ByeDPI ekosistemiyle %100 uyumlu, `cargo-deny` çakışması sıfır) veya Apache patent korumasını da dahil etmek için **`MIT OR Apache-2.0`**. *(Kullanıcı onayı olmadan `LICENSE` dosyası oluşturulmamış ve `ADR-V2-008` statüsü değiştirilmemiştir.)*
-
----
-
-## 7. Nihai Karar ve Kalan Blokajların Sınıflandırılması
-
-### Architecture Freeze Kararı: **`NO-GO`** *(Koşullu sonraki adım: `./research/run_phase1b.sh` + `OQ-08` onayı)*
-
-1. **MVP mimarisini gerçekten engelleyen problemler:**
-   - `OQ-08` açık kaynak lisansı kararı (proje sahibi onayı gerekir).
-   - `rust_tokio_bench` (`OQ-11` / `max_blocking_threads(16)`), `systemd_scope_poc`, `chromium_proxy_poc` ve `netns_lab_poc` çıktılarının gerçek Arch hostta henüz koşulmamış olması.
-2. **Ek test ortamı gerektiren doğrulamalar:**
-   - Çok kullanıcılı VM (`UID 1001 vs 1000` ve `hidepid=2` altında `POC-07`).
-   - Gerçek Discord / Electron istemcisiyle `POC-02` (Node updater kaçışı) ve `POC-09` (async DNS `OQ-12`) gözlemi.
-   - `TEST-V2-E01` kabul kriterinin "%100 byte özdeşliği" yerine gerçekçi TCP/ClientHello kriterine güncellenmesi (Freeze öncesi `docs/` revizyonu).
-3. **Kullanıcı tarafından kabul edilmesi gereken ürün sınırlamaları:**
-   - Aynı UID altındaki başka yerel süreçler loopback SOCKS5 portunu keşfedip kullanabilir (SSRF filtresi hedefleri kısıtlasa da).
-   - Node.js core modülleri, harici updater'lar, Firefox gibi proxy-flag'siz uygulamalar ve UDP ses/görüntü MVP kapsamı dışındadır.
-   - Oturum proxy'si çökerse bağlı uygulama doğal fail-closed olur (yeniden başlatma gerekir).
-4. **Gelecek sürümlere (Faz 7) ertelenebilecek problemler:**
-   - `dpissoff-helper` (`CAP_NET_ADMIN`), `nftables` `flags owner` vs `flush ruleset` `EPERM`, `libnftables` vs saf Rust netlink, always-on daemon (`dpissoffd`), `dpissoff-ipc`, `UDP`/`NFQUEUE` (`A3`), GUI ve Global Mode.
+- **`OQ-08` Lisans Önerisi:** MVP kapsamından `libnftables` (`GPL-2.0-only`) çıkarıldığı için copyleft zorunluluğu yoktur (`ADR-V2-008`). Tüm Rust crate bağımlılıkları (`tokio 1.54.1` → `MIT`) ile %100 uyumlu olan **`MIT`** (veya **`MIT OR Apache-2.0`**) önerilir. *(Kullanıcı onayı olmadan `LICENSE` oluşturulmamış ve `ADR-V2-008` değiştirilmemiştir.)*
+- **Mevcut Architecture Freeze Kararı:** **`NO-GO`** (`G3`: düzeltilen `POC-03`/`05`/`17` host tekrar koşumu bekleniyor; `G5`: `OQ-08` lisans onayı bekleniyor).

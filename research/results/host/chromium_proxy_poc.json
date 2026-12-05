@@ -1,0 +1,26 @@
+{
+  "suite": "chromium_proxy_poc",
+  "status": "PASS",
+  "checks": {
+    "chromium_dom_received_marker": true,
+    "chromium_delegated_dns_atyp_0x03": true,
+    "proxy_parsed_http_host": true,
+    "unselected_direct_fetch_ok": true,
+    "proxy_accepted_connections": 11
+  },
+  "limitations": [
+    "Validates Chromium --proxy-server=socks5:// behavior on local HTTP only.",
+    "Does NOT verify Electron Node.js core modules or closed-source Discord updater/UDP voice."
+  ],
+  "pocs": {
+    "POC-02": {
+      "status": "PARTIAL",
+      "chromium_verified": true,
+      "discord_client": "NOT RUN (not installed)"
+    },
+    "POC-09": {
+      "status": "PASS",
+      "chromium_remote_dns": true
+    }
+  }
+}

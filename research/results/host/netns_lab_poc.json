@@ -1,0 +1,20 @@
+{
+  "suite": "netns_lab_poc",
+  "status": "FAIL",
+  "checks": {
+    "unshare_user_net_ok": true,
+    "lo_up_and_isolated": false,
+    "inner_selectivity_and_tcp": {},
+    "tcpdump_available": true,
+    "tcpdump_in_userns_rc": 124
+  },
+  "stderr": "File \"<string>\", line 1\n    \\nimport asyncio, json, subprocess, sys\\nsys.path.insert(0, '/home/tuncay/Projects/DPIssOff/research/poc')\\nfrom proxy_isolation import run_poc_05\\nfrom tcp_protocol import run_poc_10, run_poc_11\\n\\nasync def main():\\n    p5 = await run_poc_05()\\n    p10 = await run_poc_10()\\n    p11 = await run_poc_11()\\n    print(json.dumps({\"poc05_checks\": p5[\"checks\"], \"poc10\": p10[\"status\"], \"poc11\": p11[\"status\"]}))\\n\\nasyncio.run(main())\\n\n     ^\nSyntaxError: unexpected character after line continuation character",
+  "pocs": {
+    "POC-05": {
+      "status": "FAIL"
+    },
+    "POC-17": {
+      "status": "PARTIAL"
+    }
+  }
+}

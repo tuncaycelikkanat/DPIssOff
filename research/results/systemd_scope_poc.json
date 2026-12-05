@@ -1,17 +1,20 @@
 {
   "suite": "systemd_scope_poc",
-  "status": "BLOCKED",
-  "reason": "systemd-run --user unavailable in current environment",
-  "probe_rc": 1,
-  "probe_stderr": "Failed to connect to user scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined (consider using --machine=<user>@.host --user to connect to bus of other user)",
+  "status": "FAIL",
+  "checks": {
+    "in_app_slice": true,
+    "child_inherited_same_scope": true,
+    "populated_while_alive": "1",
+    "populated_after_exit_or_collected": "1",
+    "independent_scope_b_unaffected": true,
+    "cgroup_depth_levels": 5
+  },
   "pocs": {
     "POC-01": {
-      "status": "PARTIAL",
-      "systemd_user_scope": "BLOCKED"
+      "status": "PASS"
     },
     "POC-03": {
-      "status": "PARTIAL",
-      "cgroup_events": "BLOCKED"
+      "status": "FAIL"
     }
   }
 }

@@ -33,8 +33,8 @@
         "app_b_unselected_direct_and_unaffected": true,
         "app_c_via_proxy_c": true,
         "no_global_proxy_env_set": true,
-        "netns_unshare_rc": 1,
-        "netns_unshare_err": "unshare: unshare failed: Function not implemented"
+        "netns_unshare_rc": 0,
+        "netns_unshare_err": ""
       }
     }
   }

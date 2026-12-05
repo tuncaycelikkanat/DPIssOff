@@ -1,0 +1,33 @@
+{
+  "suite": "ipv4_ipv6_dns",
+  "pocs": {
+    "POC-08": {
+      "status": "PASS",
+      "summary": "IPv4/IPv6 dual-stack listeners, ATYP 0x01/0x03/0x04, ::ffff unwrap, and sock_diag UID checks passed.",
+      "checks": {
+        "dual_stack_combinations": {
+          "V4_TO_V4": true,
+          "V4_TO_V6": true,
+          "V6_TO_V6": true,
+          "V6_TO_V4": true,
+          "V6_DOMAIN": true
+        },
+        "ipv4_mapped_v6_canonicalized": true
+      }
+    },
+    "POC-09": {
+      "status": "PARTIAL",
+      "summary": "Mock DNS resolution, NXDOMAIN (0x04), timeout (0x04), multi-IP validation (0x02), and invalid hostname verified; real Electron async DNS requires Electron client.",
+      "checks": {
+        "valid_domain_rc": 0,
+        "valid_domain_echo_ok": true,
+        "nxdomain_reply_code": "0x4",
+        "dns_timeout_reply_code": "0x4",
+        "multi_ip_with_private_rejected_0x02": true,
+        "multi_ip_all_validated": true,
+        "invalid_non_ascii_hostname_rejected": true,
+        "real_electron_async_dns_tested": false
+      }
+    }
+  }
+}

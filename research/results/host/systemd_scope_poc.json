@@ -1,0 +1,20 @@
+{
+  "suite": "systemd_scope_poc",
+  "status": "FAIL",
+  "checks": {
+    "in_app_slice": true,
+    "child_inherited_same_scope": true,
+    "populated_while_alive": "1",
+    "populated_after_exit_or_collected": "1",
+    "independent_scope_b_unaffected": true,
+    "cgroup_depth_levels": 5
+  },
+  "pocs": {
+    "POC-01": {
+      "status": "PASS"
+    },
+    "POC-03": {
+      "status": "FAIL"
+    }
+  }
+}

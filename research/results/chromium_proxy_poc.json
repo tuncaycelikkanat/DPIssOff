@@ -1,22 +1,26 @@
 {
   "suite": "chromium_proxy_poc",
-  "status": "BLOCKED",
-  "reason": "chromium failed to launch or render inside current environment",
-  "rc": -5,
-  "stderr_tail": [
-    "chrome_crashpad_handler: --database is required",
-    "Try 'chrome_crashpad_handler --help' for more information.",
-    "[36:36:1205/212353.154970:ERROR:third_party/crashpad/crashpad/util/linux/socket.cc:120] recvmsg: Connection reset by peer (104)"
+  "status": "PASS",
+  "checks": {
+    "chromium_dom_received_marker": true,
+    "chromium_delegated_dns_atyp_0x03": true,
+    "proxy_parsed_http_host": true,
+    "unselected_direct_fetch_ok": true,
+    "proxy_accepted_connections": 11
+  },
+  "limitations": [
+    "Validates Chromium --proxy-server=socks5:// behavior on local HTTP only.",
+    "Does NOT verify Electron Node.js core modules or closed-source Discord updater/UDP voice."
   ],
-  "proxy_accepted": 0,
   "pocs": {
     "POC-02": {
       "status": "PARTIAL",
-      "chromium_real_test": "BLOCKED"
+      "chromium_verified": true,
+      "discord_client": "NOT RUN (not installed)"
     },
     "POC-09": {
-      "status": "PARTIAL",
-      "chromium_real_dns_test": "BLOCKED"
+      "status": "PASS",
+      "chromium_remote_dns": true
     }
   }
 }

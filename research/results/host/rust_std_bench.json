@@ -1,0 +1,67 @@
+{
+  "suite": "rust_std_bench",
+  "status": "PASS",
+  "dependencies": [],
+  "measurements": {
+    "startup_median_ms": 0.40,
+    "idle": {
+      "vm_rss_mib": 2.49,
+      "vm_hwm_mib": 2.49,
+      "base_fds": 4,
+      "threads": 1,
+      "idle_cpu_ticks_250ms": 0
+    },
+    "concurrency_scaling": [
+      {
+        "concurrent_connections": 10,
+        "opened_ok": 10,
+        "vm_rss_mib": 3.07,
+        "vm_hwm_mib": 3.07,
+        "fds": 64,
+        "expected_fd_approx": 24,
+        "threads": 31
+      },
+      {
+        "concurrent_connections": 50,
+        "opened_ok": 50,
+        "vm_rss_mib": 5.02,
+        "vm_hwm_mib": 5.02,
+        "fds": 304,
+        "expected_fd_approx": 104,
+        "threads": 151
+      },
+      {
+        "concurrent_connections": 100,
+        "opened_ok": 100,
+        "vm_rss_mib": 7.22,
+        "vm_hwm_mib": 7.22,
+        "fds": 604,
+        "expected_fd_approx": 204,
+        "threads": 301
+      },
+      {
+        "concurrent_connections": 256,
+        "opened_ok": 169,
+        "vm_rss_mib": 10.28,
+        "vm_hwm_mib": 10.31,
+        "fds": 1018,
+        "expected_fd_approx": 342,
+        "threads": 508
+      }
+    ],
+    "fds_after_scaling": 4,
+    "connect_latency_ms": {
+      "direct_p50": 0.015,
+      "direct_p95": 0.020,
+      "proxy_roundtrip_p50": 0.106,
+      "proxy_roundtrip_p95": 0.132
+    },
+    "throughput_16mib_mbps": {
+      "direct_median": 26711.3,
+      "proxy_median": 5376.6,
+      "proxy_vs_baseline_pct": 20.13,
+      "proxy_active_cpu_ticks_total": 8
+    }
+  },
+  "note": "Thread-per-connection std::net baseline (zero external crates). Tokio current_thread benchmark is in rust_tokio_bench."
+}

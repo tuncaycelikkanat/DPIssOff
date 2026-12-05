@@ -1,0 +1,69 @@
+{
+  "suite": "launcher_lifecycle",
+  "pocs": {
+    "POC-01": {
+      "status": "PARTIAL",
+      "summary": "Rootless argv/no-shell/env-scope/single-instance verified; systemd-run user bus and /usr/bin/discord unavailable in sandbox.",
+      "checks": {
+        "argv_metachar_literal_preserved": true,
+        "no_all_proxy_env_leak": true,
+        "canonicalize_and_lockfile_single_instance_exit6": true,
+        "systemd_user_scope_rc": 0,
+        "systemd_user_scope_err": "Running as unit: run-p26519-i23676.scope; invocation ID: 4fcb01ef5a65468ca0e474c68ae53ecd",
+        "usr_bin_discord_present": false
+      }
+    },
+    "POC-03": {
+      "status": "PARTIAL",
+      "summary": "pidfd_open parent/child tracking and /proc start-time verified; systemd user cgroup.events blocked without user D-Bus.",
+      "checks": {
+        "parent_start_time_recorded": true,
+        "parent_pidfd_signaled_exit": true,
+        "child_survived_parent_exit": true,
+        "child_pidfd_signaled_exit": true,
+        "cgroup_v2_controllers": "cpuset cpu io memory hugetlb pids rdma misc dmem",
+        "systemd_cgroup_events_tested": false
+      }
+    },
+    "POC-14": {
+      "status": "PASS",
+      "summary": "SIGINT and SIGTERM cleanly closed ephemeral listeners, enforced 0700/0600 modes, and deleted runtime metadata.",
+      "checks": {
+        "SIGINT": {
+          "rc": 0,
+          "elapsed_ms": 15.33,
+          "dir_mode": "0o700",
+          "file_mode": "0o600",
+          "listener_alive_before": true,
+          "listener_closed_after": true,
+          "session_json_deleted": true
+        },
+        "SIGTERM": {
+          "rc": 0,
+          "elapsed_ms": 15.47,
+          "dir_mode": "0o700",
+          "file_mode": "0o600",
+          "listener_alive_before": true,
+          "listener_closed_after": true,
+          "session_json_deleted": true
+        }
+      }
+    },
+    "POC-15": {
+      "status": "PASS",
+      "summary": "SIGKILL closed listener (fail-closed), session B stayed unaffected, stale/PID-reuse JSON pruned with 0 false signals.",
+      "checks": {
+        "sigkill_listener_closed": true,
+        "sigkill_left_stale_json_expected": true,
+        "other_session_unaffected": true,
+        "pruned_sessions": [
+          "sess_a",
+          "sess_reused"
+        ],
+        "innocent_pid_reuse_target_untouched": true,
+        "partial_startup_rejection_clean": true,
+        "fresh_session_restart_ok": true
+      }
+    }
+  }
+}
