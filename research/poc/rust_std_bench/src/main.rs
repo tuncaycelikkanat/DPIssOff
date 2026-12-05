@@ -174,6 +174,7 @@ fn main() {
 
     // 3. Concurrency scaling (10, 50, 100, 256)
     let mut scaling_json = Vec::new();
+    let mut all_targets_met = true;
     for n in [10usize, 50, 100, 256] {
         let mut conns = Vec::with_capacity(n);
         for _ in 0..n {
@@ -189,6 +190,7 @@ fn main() {
         let (rss_kb, hwm_kb, threads) = read_proc_rss_kb(pid);
         let fds = count_fds(pid);
         let opened = conns.len();
+        all_targets_met &= opened == n;
         drop(conns);
         thread::sleep(Duration::from_millis(120));
         scaling_json.push(format!(
@@ -293,11 +295,13 @@ fn main() {
     let p_tp_med = median_f64(&mut p_mbps);
     let ratio = (p_tp_med / d_tp_med) * 100.0;
 
+    let status = if all_targets_met { "PASS" } else { "PARTIAL" };
     let json = format!(
         concat!(
             "{{\n",
             "  \"suite\": \"rust_std_bench\",\n",
-            "  \"status\": \"PASS\",\n",
+            "  \"status\": \"{}\",\n",
+            "  \"targets_met\": {},\n",
             "  \"dependencies\": [],\n",
             "  \"measurements\": {{\n",
             "    \"startup_median_ms\": {:.2},\n",
@@ -326,6 +330,8 @@ fn main() {
             "  \"note\": \"Thread-per-connection std::net baseline (zero external crates). Tokio current_thread benchmark is in rust_tokio_bench.\"\n",
             "}}\n"
         ),
+        status,
+        all_targets_met,
         startup_med,
         idle_rss_kb as f64 / 1024.0,
         idle_hwm_kb as f64 / 1024.0,
@@ -344,12 +350,16 @@ fn main() {
         active_cpu_ticks,
     );
 
-    let out_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("research dir")
-        .join("results")
-        .join("rust_std_bench.json");
+    let results_base = env::var("DPISSOFF_RESULTS_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(|p| p.parent())
+                .expect("research dir")
+                .join("results")
+        });
+    let out_path = results_base.join("rust_std_bench.json");
     let _ = fs::create_dir_all(out_path.parent().expect("results dir"));
     fs::write(&out_path, &json).expect("write json");
     print!("{json}");

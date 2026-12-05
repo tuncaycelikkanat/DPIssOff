@@ -16,6 +16,8 @@ from common import (
     LocalTestSocks5Proxy,
     ProxyConfig,
     build_synthetic_client_hello,
+    detect_environment,
+    results_dir,
     socks5_connect,
 )
 
@@ -115,9 +117,20 @@ async def run_poc_02() -> dict:
             "native_udp_bypassed_proxy": udp_echo == b"STUN_MOCK_UDP" and len(udp_seen) == 1,
             "live_discord_tested": False,
         }
+        synthetic_ok = (
+            rc == 0
+            and checks["chromium_sni_captured_by_proxy"]
+            and checks["chromium_payload_intact"]
+            and checks["proxy_ignoring_node_tcp_bypassed_proxy"]
+            and checks["native_udp_bypassed_proxy"]
+        )
         return {
-            "status": "PARTIAL",
-            "summary": "Synthetic Chromium TCP entered SOCKS5 while Node/UDP mocks bypassed directly; live Discord client not present/tested.",
+            "status": "PARTIAL" if synthetic_ok else "FAIL",
+            "summary": (
+                "Synthetic Chromium TCP entered SOCKS5 while Node/UDP mocks bypassed directly; real Chromium and Discord client are tested separately."
+                if synthetic_ok
+                else "Synthetic Chromium/Node/UDP proxy routing check failed."
+            ),
             "checks": checks,
         }
     finally:
@@ -302,9 +315,25 @@ async def run_poc_05() -> dict:
             and proxy_c.stats.accepted == 1
             and os.environ.get("ALL_PROXY") is None
         )
+        unshare_ok = unshare_probe.returncode == 0
+        if not selectivity_ok:
+            poc05_status = "FAIL"
+            poc05_summary = "3-app loopback selectivity check failed."
+        elif unshare_ok:
+            poc05_status = "PARTIAL"
+            poc05_summary = (
+                "3-app selectivity verified on loopback (App B bypassed proxies cleanly); "
+                "unshare userns/netns probe succeeded (full netns capture runs in netns_lab_poc.py)."
+            )
+        else:
+            poc05_status = "PARTIAL"
+            poc05_summary = (
+                "3-app selectivity verified on loopback (App B bypassed proxies cleanly); "
+                f"unshare --user --net probe failed (rc={unshare_probe.returncode}: {unshare_probe.stderr.strip()})."
+            )
         return {
-            "status": "PARTIAL",
-            "summary": "3-app selectivity verified on loopback (App B bypassed proxies cleanly); netns/pcap baseline comparison blocked by unshare seccomp.",
+            "status": poc05_status,
+            "summary": poc05_summary,
             "checks": {
                 "app_a_via_proxy_a": ea == b"APP_A" and proxy_a.stats.accepted == 1,
                 "app_b_unselected_direct_and_unaffected": eb == b"APP_B_UNSELECTED" and eb2 == b"APP_B_AFTER_A_STOP",
@@ -324,6 +353,7 @@ async def run_poc_05() -> dict:
 async def async_main() -> dict:
     return {
         "suite": "proxy_isolation",
+        "environment": detect_environment(),
         "pocs": {
             "POC-02": await run_poc_02(),
             "POC-04": await run_poc_04(),
@@ -334,7 +364,7 @@ async def async_main() -> dict:
 
 def main() -> int:
     out = asyncio.run(async_main())
-    res_path = Path(__file__).resolve().parent.parent / "results" / "proxy_isolation.json"
+    res_path = results_dir() / "proxy_isolation.json"
     res_path.parent.mkdir(parents=True, exist_ok=True)
     res_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(out, indent=2))

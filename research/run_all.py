@@ -8,6 +8,7 @@ never halts unrelated experiments.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -24,7 +25,10 @@ SUITES = [
 
 def main() -> int:
     poc_dir = Path(__file__).resolve().parent / "poc"
-    results_dir = Path(__file__).resolve().parent / "results"
+    results_dir = Path(
+        os.environ.get("DPISSOFF_RESULTS_DIR")
+        or str(Path(__file__).resolve().parent / "results")
+    )
     results_dir.mkdir(parents=True, exist_ok=True)
 
     summary: dict[str, dict] = {}

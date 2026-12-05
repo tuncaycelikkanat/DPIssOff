@@ -16,8 +16,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
     LocalTestSocks5Proxy,
     ProxyConfig,
+    detect_environment,
     query_proc_net_tcp_uid,
     query_sock_diag_uid,
+    results_dir,
     socks5_connect,
 )
 
@@ -205,6 +207,7 @@ print(f"{{found_in_proc}} {{rep.hex()}}")
 async def async_main() -> dict:
     return {
         "suite": "security_access",
+        "environment": detect_environment(),
         "pocs": {
             "POC-06": await run_poc_06(),
             "POC-07": await run_poc_07(),
@@ -214,7 +217,7 @@ async def async_main() -> dict:
 
 def main() -> int:
     out = asyncio.run(async_main())
-    res_path = Path(__file__).resolve().parent.parent / "results" / "security_access.json"
+    res_path = results_dir() / "security_access.json"
     res_path.parent.mkdir(parents=True, exist_ok=True)
     res_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(out, indent=2))

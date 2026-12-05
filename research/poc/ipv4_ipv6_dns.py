@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import LocalTestSocks5Proxy, ProxyConfig, canonical_ip, socks5_connect
+from common import LocalTestSocks5Proxy, ProxyConfig, canonical_ip, detect_environment, results_dir, socks5_connect
 
 
 async def _start_echo(host: str) -> tuple[asyncio.base_events.Server, int]:
@@ -184,6 +184,7 @@ async def run_poc_09() -> dict:
 async def async_main() -> dict:
     return {
         "suite": "ipv4_ipv6_dns",
+        "environment": detect_environment(),
         "pocs": {
             "POC-08": await run_poc_08(),
             "POC-09": await run_poc_09(),
@@ -193,7 +194,7 @@ async def async_main() -> dict:
 
 def main() -> int:
     out = asyncio.run(async_main())
-    res_path = Path(__file__).resolve().parent.parent / "results" / "ipv4_ipv6_dns.json"
+    res_path = results_dir() / "ipv4_ipv6_dns.json"
     res_path.parent.mkdir(parents=True, exist_ok=True)
     res_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(out, indent=2))

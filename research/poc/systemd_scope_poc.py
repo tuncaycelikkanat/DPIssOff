@@ -12,6 +12,9 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import detect_environment, results_dir
+
 
 def _read_cgroup_relpath(pid: int) -> str | None:
     try:
@@ -191,11 +194,8 @@ def run_systemd_scope_poc() -> dict:
 
 def main() -> int:
     out = run_systemd_scope_poc()
-    results_root = Path(
-        os.environ.get("DPISSOFF_RESULTS_DIR")
-        or str(Path(__file__).resolve().parent.parent / "results")
-    )
-    res_path = results_root / "systemd_scope_poc.json"
+    out["environment"] = detect_environment()
+    res_path = results_dir() / "systemd_scope_poc.json"
     res_path.parent.mkdir(parents=True, exist_ok=True)
     res_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(out, indent=2))

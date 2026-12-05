@@ -9,6 +9,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import detect_environment, results_dir
+
 
 def run_netns_lab_poc() -> dict:
     probe = subprocess.run(
@@ -96,11 +99,8 @@ def run_netns_lab_poc() -> dict:
 
 def main() -> int:
     out = run_netns_lab_poc()
-    results_root = Path(
-        os.environ.get("DPISSOFF_RESULTS_DIR")
-        or str(Path(__file__).resolve().parent.parent / "results")
-    )
-    res_path = results_root / "netns_lab_poc.json"
+    out["environment"] = detect_environment()
+    res_path = results_dir() / "netns_lab_poc.json"
     res_path.parent.mkdir(parents=True, exist_ok=True)
     res_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(out, indent=2))

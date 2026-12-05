@@ -16,7 +16,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (
     count_fds,
+    detect_environment,
     read_rss_kb,
+    results_dir,
     socks5_connect,
 )
 
@@ -239,16 +241,29 @@ async def run_poc_13() -> dict:
             proxy_proc.wait(timeout=5.0)
 
         ratio_pct = round((statistics.median(proxy_mbps) / statistics.median(direct_mbps)) * 100.0, 2)
+        env_info = detect_environment()
+        rust_installed = bool(env_info["rust_installed"])
+        all_conns_ok = all(item["opened_ok"] == item["concurrent_connections"] for item in scaling)
+        limitations = [
+            f"Python {env_info['python_version']} asyncio RSS/CPU reflects PoC interpreter overhead, NOT production Rust/Tokio performance.",
+        ]
+        if rust_installed:
+            summary = (
+                "Python asyncio PoC concurrency, FD scaling (2*C), latency, throughput, and cleanup measured; "
+                "Rust/Tokio OQ-11 RSS and blocking-thread pool limits are measured separately by rust_tokio_bench."
+            )
+            limitations.append("Rust/Tokio OQ-11 metrics are recorded in rust_tokio_bench.json.")
+        else:
+            summary = (
+                "Python asyncio PoC concurrency, FD scaling (2*C), latency, throughput, and cleanup measured; "
+                "rustc/cargo not detected in current environment."
+            )
+            limitations.append("OQ-11 (Rust Tokio current_thread vs mio RSS and max_blocking_threads(16)) could not run because rustc/cargo are not installed.")
+
         return {
-            "status": "PARTIAL",
-            "summary": "Python asyncio PoC concurrency, FD scaling (2*C), latency, throughput, and cleanup measured; Rust/Tokio OQ-11 RSS check requires rustc/cargo.",
-            "environment": {
-                "kernel": platform.release(),
-                "arch": platform.machine(),
-                "cpu_count": os.cpu_count(),
-                "python_version": platform.python_version(),
-                "rust_installed": False,
-            },
+            "status": "PARTIAL" if all_conns_ok else "FAIL",
+            "summary": summary,
+            "environment": env_info,
             "measurements": {
                 "startup_ms": {
                     "runs": 5,
@@ -289,10 +304,7 @@ async def run_poc_13() -> dict:
                     "proxy_active_cpu_ticks_total": proxy_cpu_ticks_active,
                 },
             },
-            "limitations": [
-                "Python 3.14 asyncio RSS/CPU reflects PoC interpreter overhead, NOT production Rust/Tokio performance.",
-                "OQ-11 (Rust Tokio current_thread vs mio RSS and max_blocking_threads(16)) could not run because rustc/cargo are not installed.",
-            ],
+            "limitations": limitations,
         }
     finally:
         srv.close()
@@ -302,11 +314,12 @@ async def run_poc_13() -> dict:
 def main() -> int:
     out = {
         "suite": "performance_limits",
+        "environment": detect_environment(),
         "pocs": {
             "POC-13": asyncio.run(run_poc_13()),
         },
     }
-    res_path = Path(__file__).resolve().parent.parent / "results" / "performance_limits.json"
+    res_path = results_dir() / "performance_limits.json"
     res_path.parent.mkdir(parents=True, exist_ok=True)
     res_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(out, indent=2))

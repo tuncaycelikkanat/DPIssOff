@@ -9,10 +9,78 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import os
+import platform
+import shutil
 import socket
 import struct
+import subprocess
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Optional, Sequence
+
+
+def results_dir() -> Path:
+    """Return output directory for PoC JSON files, honoring DPISSOFF_RESULTS_DIR."""
+    override = os.environ.get("DPISSOFF_RESULTS_DIR")
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parent.parent / "results"
+
+
+def detect_environment() -> dict:
+    """Dynamically probe current runtime environment capabilities (host vs sandbox)."""
+    rustc_bin = shutil.which("rustc")
+    cargo_bin = shutil.which("cargo")
+    rust_installed = bool(rustc_bin and cargo_bin)
+    rustc_version: Optional[str] = None
+    if rustc_bin:
+        try:
+            r = subprocess.run([rustc_bin, "--version"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                rustc_version = r.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    systemd_user_available = False
+    if shutil.which("systemd-run"):
+        try:
+            sd = subprocess.run(
+                ["systemd-run", "--user", "--scope", "--", "true"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            systemd_user_available = sd.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    userns_available = False
+    if shutil.which("unshare"):
+        try:
+            ns = subprocess.run(
+                ["unshare", "--user", "--map-root-user", "--net", "true"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            userns_available = ns.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    chromium_available = bool(shutil.which("chromium") or shutil.which("google-chrome"))
+    env_kind = "host" if (systemd_user_available or userns_available) else "sandbox"
+    return {
+        "kind": env_kind,
+        "kernel": platform.release(),
+        "arch": platform.machine(),
+        "cpu_count": os.cpu_count(),
+        "python_version": platform.python_version(),
+        "rust_installed": rust_installed,
+        "rustc_version": rustc_version,
+        "systemd_user_available": systemd_user_available,
+        "userns_available": userns_available,
+        "chromium_available": chromium_available,
+    }
 
 NETLINK_SOCK_DIAG = 4
 SOCK_DIAG_BY_FAMILY = 20

@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import LocalTestSocks5Proxy, ProxyConfig, read_proc_start_time
+from common import LocalTestSocks5Proxy, ProxyConfig, detect_environment, read_proc_start_time, results_dir
 
 
 def test_poc_01() -> dict:
@@ -87,10 +87,29 @@ def test_poc_01() -> dict:
         argv_ok = out_a["argv"] == ["--proxy-server=socks5://127.0.0.1:49001", "--", tricky_arg]
         env_ok = out_a["ALL_PROXY"] is None and out_b["ALL_PROXY"] is None and out_b["FLAG"] is None
         single_ok = exit_code_simulated == 6
+        sd_ok = sd_probe.returncode == 0
+        base_ok = argv_ok and env_ok and single_ok
+
+        if not base_ok:
+            status = "FAIL"
+            summary = "Rootless argv/no-shell/env-scope/single-instance check failed."
+        elif sd_ok and discord_exists:
+            status = "PASS"
+            summary = "Rootless argv/no-shell/env-scope/single-instance, systemd-run --user --scope, and /usr/bin/discord presence verified."
+        elif sd_ok:
+            status = "PARTIAL"
+            summary = "Rootless argv/no-shell/env-scope/single-instance and systemd-run --user --scope verified; /usr/bin/discord not installed on host."
+        else:
+            status = "PARTIAL"
+            summary = (
+                "Rootless argv/no-shell/env-scope/single-instance verified; "
+                f"systemd-run --user scope probe failed (rc={sd_probe.returncode}); "
+                f"/usr/bin/discord present={discord_exists}."
+            )
 
         return {
-            "status": "PARTIAL",
-            "summary": "Rootless argv/no-shell/env-scope/single-instance verified; systemd-run user bus and /usr/bin/discord unavailable in sandbox.",
+            "status": status,
+            "summary": summary,
             "checks": {
                 "argv_metachar_literal_preserved": argv_ok,
                 "no_all_proxy_env_leak": env_ok,
@@ -149,9 +168,20 @@ def test_poc_03() -> dict:
 
         cgroup_controllers = Path("/sys/fs/cgroup/cgroup.controllers").read_text(encoding="utf-8").strip()
 
+        pidfd_ok = (
+            p_start is not None
+            and parent_pidfd_fired
+            and child_survived_parent_exit
+            and child_pidfd_fired
+        )
         return {
-            "status": "PARTIAL",
-            "summary": "pidfd_open parent/child tracking and /proc start-time verified; systemd user cgroup.events blocked without user D-Bus.",
+            "status": "PARTIAL" if pidfd_ok else "FAIL",
+            "summary": (
+                "pidfd_open parent/child tracking and /proc start-time verified; "
+                "systemd --user cgroup.events is tested by systemd_scope_poc.py."
+                if pidfd_ok
+                else "pidfd_open or /proc start-time verification failed."
+            ),
             "checks": {
                 "parent_start_time_recorded": p_start is not None,
                 "parent_pidfd_signaled_exit": parent_pidfd_fired,
@@ -168,7 +198,7 @@ def _spawn_proxy_subprocess(runtime_dir: Path, session_id: str, target_host: str
     code = f"""
 import asyncio, json, os, pathlib, signal, sys, time
 sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
-from common import LocalTestSocks5Proxy, ProxyConfig, read_proc_start_time
+from common import LocalTestSocks5Proxy, ProxyConfig, detect_environment, read_proc_start_time, results_dir
 
 async def main():
     rt = pathlib.Path({str(runtime_dir)!r})
@@ -370,6 +400,7 @@ def test_poc_15() -> dict:
 def main() -> int:
     out = {
         "suite": "launcher_lifecycle",
+        "environment": detect_environment(),
         "pocs": {
             "POC-01": test_poc_01(),
             "POC-03": test_poc_03(),
@@ -377,7 +408,7 @@ def main() -> int:
             "POC-15": test_poc_15(),
         },
     }
-    res_path = Path(__file__).resolve().parent.parent / "results" / "launcher_lifecycle.json"
+    res_path = results_dir() / "launcher_lifecycle.json"
     res_path.parent.mkdir(parents=True, exist_ok=True)
     res_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(out, indent=2))

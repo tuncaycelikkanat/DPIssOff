@@ -21,8 +21,10 @@ from common import (
     ProxyConfig,
     build_synthetic_client_hello,
     count_fds,
+    detect_environment,
     parse_http_host,
     parse_tls_client_hello_sni,
+    results_dir,
     socks5_connect,
 )
 
@@ -410,15 +412,25 @@ async def run_poc_16() -> dict:
 
 
 def run_poc_17() -> dict:
-    """POC-17: Controlled local wire segment observation (veth + tcpdump) blocked by sandbox unshare."""
+    """POC-17: Probe userns+netns availability; full wire observation executes in netns_lab_poc.py."""
     probe = subprocess.run(
         ["unshare", "--user", "--map-root-user", "--net", "true"],
         capture_output=True,
         text=True,
     )
+    if probe.returncode == 0:
+        return {
+            "status": "PARTIAL",
+            "summary": "unshare --user --map-root-user --net probe succeeded; full isolated netns + tcpdump wire observation executes in netns_lab_poc.py.",
+            "checks": {
+                "unshare_rc": probe.returncode,
+                "unshare_stderr": probe.stderr.strip(),
+                "wire_tcpdump_ran": False,
+            },
+        }
     return {
         "status": "BLOCKED",
-        "summary": "unshare --user --map-root-user --net failed in sandbox (Function not implemented); veth + tcpdump wire observation requires userns-enabled host.",
+        "summary": f"unshare --user --map-root-user --net failed (rc={probe.returncode}: {probe.stderr.strip()}); veth + tcpdump wire observation requires userns-enabled host.",
         "checks": {
             "unshare_rc": probe.returncode,
             "unshare_stderr": probe.stderr.strip(),
@@ -430,6 +442,7 @@ def run_poc_17() -> dict:
 async def async_main() -> dict:
     return {
         "suite": "tcp_protocol",
+        "environment": detect_environment(),
         "pocs": {
             "POC-10": await run_poc_10(),
             "POC-11": await run_poc_11(),
@@ -442,7 +455,7 @@ async def async_main() -> dict:
 
 def main() -> int:
     out = asyncio.run(async_main())
-    res_path = Path(__file__).resolve().parent.parent / "results" / "tcp_protocol.json"
+    res_path = results_dir() / "tcp_protocol.json"
     res_path.parent.mkdir(parents=True, exist_ok=True)
     res_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(out, indent=2))

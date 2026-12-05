@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import LocalTestSocks5Proxy, ProxyConfig
+from common import LocalTestSocks5Proxy, ProxyConfig, detect_environment, results_dir
 
 
 async def _start_mock_http() -> tuple[asyncio.base_events.Server, int]:
@@ -158,11 +158,17 @@ async def run_chromium_poc() -> dict:
 
 def main() -> int:
     out = asyncio.run(run_chromium_poc())
-    res_path = Path(__file__).resolve().parent.parent / "results" / "chromium_proxy_poc.json"
+    out["environment"] = detect_environment()
+    res_path = results_dir() / "chromium_proxy_poc.json"
     res_path.parent.mkdir(parents=True, exist_ok=True)
     res_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(out, indent=2))
-    return 0
+    status = out.get("status")
+    if status == "PASS":
+        return 0
+    if status == "BLOCKED":
+        return 2
+    return 1
 
 
 if __name__ == "__main__":
