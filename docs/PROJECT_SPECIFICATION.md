@@ -10,7 +10,7 @@ Bu doküman DPIssOff Architecture V2'nin proje kimliğini, değişmez ilkelerini
 - **Tanım:** Application-Selective DPI Circumvention for Linux
 - **Repository / CLI:** `dpissoff`
 - **Hedef Platform:** Arch Linux (`x86_64`, `systemd`, `cgroup v2`, Wayland/X11)
-- **Programlama Dili:** Rust (`stable`, `ADR-V2-001` — `PROPOSED`)
+- **Programlama Dili ve Çalışma Zamanı:** Rust (`stable`, `tokio` `current_thread` + `max_blocking_threads(16)` — `ADR-V2-001` `ACCEPTED`)
 - **İlk Arayüz:** CLI (`dpissoff`)
 - **İlk Kullanım Senaryosu:** Discord (TCP/TLS bileşenleri — geçici bir "yalnız Discord" yaması değil, profil tabanlı modüler Linux ağ aracı)
 - **Dış Sunucu / Telemetri / TLS MITM:** **Yok / Yasak** (`ADR-V2-009`)
@@ -45,7 +45,7 @@ Her özellik aşağıdaki 5 statüden birini alır: **`MUST`**, **`SHOULD`**, **
 | **Kaynak kotaları** | **MUST** | Bağlantı, FD, tampon, `max_blocking_threads`, DNS eşzamanlılık ve timeout sınırları (`REQ-V2-S06`). |
 | **Log yönetimi** | **MUST** | `stderr` / `journald` uyumu, gizli veri yasağı, `DEBUG` uyarısı (`REQ-V2-S07`). |
 | **Configuration validation** | **MUST** | Katı TOML şeması, mutlak `exec`, port aralığı, bilinmeyen strateji reddi (`REQ-V2-F11`). |
-| **Uygulama uyumluluğu (Chromium/Electron)** | **MUST** | `--proxy-server` destekleyen Chromium/Electron TCP akışları (`REQ-V2-F02`). *(Proxy-flag'siz/Node kaçakları MVP kapsamı dışındadır.)* |
+| **Uygulama uyumluluğu (Chromium/Electron)** | **MUST** | `--proxy-server` destekleyen Chromium/Electron TCP akışları (`REQ-V2-F02`; gerçek `Chromium 158` `POC-02`/`POC-09`'da doğrulandı; canlı Discord/Electron doğrulaması Milestone 7'ye ertelendi). *(Proxy-flag'siz/Node kaçakları MVP kapsamı dışındadır.)* |
 | **JSON çıktı, `--detach`, `--redact`** | **SHOULD** | `status --json`, `doctor --json`, `run --detach`, `doctor/logs --redact`, TR+EN belgeler. |
 | **`mss` (`TCP_MAXSEG`), `profile edit`** | **COULD** | Kalıcı throughput düşüşü riski nedeniyle `mss` varsayılan kapalı opsiyonel strateji; `profile edit`. |
 | **UDP (Ses / Video / QUIC desync)** | **DEFERRED** | Faz 7 (`A3` / `NFQUEUE` araştırması); MVP'de UDP akışına dokunulmaz. |
@@ -96,6 +96,6 @@ Her özellik aşağıdaki 5 statüden birini alır: **`MUST`**, **`SHOULD`**, **
 
 | ID | Beklenen Davranış | Sınırlar | Kabul Kriteri | Doğrulama Testi | Başarısızlık Davranışı |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `REQ-V2-I01` | Seçilmeyen uygulamaların ağ ayarları ve paket düzeyindeki trafiği değişmez. | `xdg-open` ile yeni doğan tarayıcı aynı scope'a düşerse bu `APP_ISOLATION.md` kenar durumudur. | Paralel seçilmeyen süreç trafiği baseline `pcap` ile %100 byte/segment özdeş. | `POC-05`, `TEST-V2-E01`, `TEST-V2-E02` | İzolasyon sızıntısı varsa test başarısız olur. |
+| `REQ-V2-I01` | Seçilmeyen uygulamaların ağ ayarları ve paket düzeyindeki trafiği değişmez. | `xdg-open` ile yeni doğan tarayıcı aynı scope'a düşerse bu `APP_ISOLATION.md` kenar durumudur. | Gözlemlenebilir uygulama seçiciliği: seçilmeyen süreç sıfır proxy/env mutasyonuyla doğrudan hedefe bağlanır, proxy sıfır bağlantı kabul eder, payload SHA-256 korunur (`TEST-V2-E01` revize). | `POC-05`, `TEST-V2-E01`, `TEST-V2-E02` | İzolasyon sızıntısı varsa test başarısız olur. |
 | `REQ-V2-I02` | Farklı Linux kullanıcılarının (`UID != geteuid()`) süreçleri oturum proxy'sine bağlanamaz ve runtime dosyalarına erişemez. | Aynı UID süreçlerini kapsamaz. | Runtime dizini `0700`/dosya `0600` ve `NETLINK_SOCK_DIAG` yabancı UID'yi reddeder. | `POC-07`, `TEST-V2-S02` | Yabancı UID bağlantısı anında düşürülür. |
 | `REQ-V2-I03` | PID reuse durumunda yanlış süreç takip edilmez/öldürülmez; oturum kapanınca yeni bağlantılar doğrudan normale döner. | Proxy çökerse mevcut uygulama akışları doğal fail-closed olur. | `pidfd` + start-time kontrolü sahte PID'e `SIGTERM` atmaz; stop sonrası yeni akış doğrudan geçer. | `POC-03`, `POC-14`, `TEST-V2-E05`, `TEST-V2-E06` | PID kimliği uyuşmazsa süreç sinyallenmez, yalnızca stale meta veri silinir. |

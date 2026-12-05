@@ -8,7 +8,7 @@ Bu belge Discord Linux masaüstü istemcisini birincil kullanım senaryosu olara
 
 | Statü | Anlam |
 | :--- | :--- |
-| **`VERIFIED SUPPORTED`** | Yalnızca kontrollü deney/PoC çıktısıyla kanıtlanmış özellikler *(bu aşamada **hiçbir özellik** bu statüde değildir)*. |
+| **`VERIFIED SUPPORTED`** | Yalnızca kontrollü deney/PoC çıktısıyla kanıtlanmış davranışlar *(yalnızca yerel HTTP üzerinde gerçek `Chromium 158` `--proxy-server=socks5://...` + `ATYP 0x03` delegasyonu `POC-02`/`09`'da doğrulandı; Discord istemcisi henüz **`UNKNOWN`**'dır)*. |
 | **`EXPECTED SUPPORTED`** | Chromium/Electron resmi belgelerine dayanarak MVP `--proxy-server` ile çalışması beklenen TCP bileşeni. |
 | **`PARTIALLY SUPPORTED`** | Yalnızca belirli alt bileşeni veya koşulu (ör. ISP UDP engeli yoksa) çalışır; tam garanti verilmez. |
 | **`NOT SUPPORTED`** | Mimari olarak MVP (`v0.1`) tarafından ele alınmaz veya engelli ağda çalışmaz. |
@@ -41,12 +41,12 @@ Kapalı kaynaklı Discord Linux masaüstü istemcisi tek bir ağ kütüphanesi k
 | 10 | **Screen sharing** | Yüksek bant genişlikli UDP + kontrol WS | **`PARTIALLY SUPPORTED`** (engelli ağda **`NOT SUPPORTED`**) | `UNKNOWN` | Native medya UDP akışı proxy'ye girmez. |
 | 11 | **Updates (Host/Module)** | HTTPS (`discord.com`) | **`UNKNOWN`** | `UNKNOWN` | Electron `net` kullanıyorsa proxy'ye girer; Node `https` kullanıyorsa kaçar (`POC-02`). Arch'ta `SKIP_HOST_UPDATE` da `POC-01`'de kontrol edilir. |
 
-*Ek Not (Arch Paketi & DNS):* `/usr/bin/discord`'un bir shell wrapper olup olmadığı ve `--proxy-server` argümanlarını iç Electron binary'sine iletip iletmediği `POC-01`'de; Electron built-in async DNS (`OQ-12`) davranışı `POC-09`'da test edilecektir (`UNKNOWN`).
+*Ek Not (Arch Paketi, DNS & Milestone 7 Ertelemesi):* Gerçek `Chromium 158` ile `--proxy-server=socks5://...` ve `ATYP 0x03` remote DNS davranışı yerel mock HTTP üzerinde doğrulanmıştır (`POC-02`/`POC-09` `PARTIAL`). Ancak `/usr/bin/discord` sistemde kurulu olmadığı için gerçek Arch wrapper betiği (`POC-01`), Discord Electron/Node/updater dağılımı (`POC-02`) ve Discord Electron async DNS (`POC-09`) kontrolleri **`DEFER TO APPLICATION INTEGRATION` (Milestone 7)** kararıyla ertelenmiştir; canlı Discord veya gerçek ISP DPI etkinliği doğrulanmış ürün özelliği olarak sunulmaz.
 
 ---
 
 ## 4. MVP Teslim Kriteri ve Dürüst İletişim Kuralı
 
-1. **MVP Teknik Tesliminden Ayrım:** Discord'un kapalı kaynaklı iç updater veya ISP'nin UDP medya engeli davranışı DPIssOff `v0.1`'in teknik kod tamamlama kapısı **değildir**. MVP'nin kabulü kontrollü rootless `netns` + sentetik Chromium/TCP doğrulamasına dayanır (`TEST_STRATEGY.md`).
-2. **İddia Yasağı:** `POC-02` ve `POC-17` başarıyla kanıtlanmadan `README.md`, release notları veya belgelerde *"Discord tam desteklenir"* veya *"Discord sesli görüşme çalışır"* ifadesi **kesinlikle kullanılmaz**. Kullanıcıya açıkça *"MVP TCP/TLS (sohbet, giriş, REST, Gateway, CDN) odaklıdır; UDP ses/görüntü engellerini ve proxy-flag dışı Node updater trafiğini kapsamaz"* bilgisi verilir.
+1. **MVP Çekirdek Geliştirmesinden Ayrım:** Kapalı kaynaklı Discord istemcisinin iç updater veya Node.js modül davranışı Phase 2 Architecture Freeze veya Milestone 1–6 çekirdek geliştirmesini **bloke etmez** (`DEFER TO APPLICATION INTEGRATION` → Milestone 7). Ancak Release (`v0.1`) öncesinde Milestone 7'de test edilip bu belgedeki sınırlar netleştirilir.
+2. **İddia Yasağı:** Milestone 7'deki canlı uygulama ve saha gözlemleri tamamlanmadan `README.md`, release notları veya belgelerde *"Discord tam desteklenir"*, *"Discord sesli görüşme çalışır"* veya *"Gerçek ISS DPI engellerini kesin aşar"* ifadeleri **kesinlikle kullanılmaz**. Kullanıcıya açıkça *"MVP TCP/TLS odaklıdır; UDP ses/görüntü ve `--proxy-server`'ı yok sayan alt süreç trafiğini kapsamaz"* bilgisi verilir.
 3. **UDP / Faz 7 Yönlendirmesi:** Eğer `POC-02`/`POC-17` hedef ortamda UDP ses engeli gösterirse, UDP desteği erken `v0.1` yaması olarak değil Faz 7 (`A3` / `NFQUEUE`) tasarım kararı olarak değerlendirilir.
