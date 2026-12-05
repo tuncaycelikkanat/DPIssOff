@@ -7,7 +7,7 @@ use std::fmt;
 pub enum ExitCode {
     /// Operation completed successfully.
     Success = 0,
-    /// General runtime error or feature not implemented yet.
+    /// General runtime error, root rejection, or feature not implemented yet.
     RuntimeError = 1,
     /// Invalid CLI arguments or usage syntax.
     UsageError = 2,
@@ -38,6 +38,10 @@ pub enum CoreError {
     InvalidConfig(String),
     /// Planned MVP subcommand or workflow is not yet implemented in the current milestone.
     NotImplemented(&'static str),
+    /// Execution as effective UID `0` is forbidden (`REQ-V2-S01`).
+    RootForbidden,
+    /// Effective UID verification could not be completed (fail-closed).
+    PrivilegeCheckFailed,
 }
 
 impl CoreError {
@@ -47,7 +51,9 @@ impl CoreError {
         match self {
             Self::InvalidArgument(_) => ExitCode::UsageError,
             Self::InvalidConfig(_) => ExitCode::ConfigError,
-            Self::NotImplemented(_) => ExitCode::RuntimeError,
+            Self::NotImplemented(_) | Self::RootForbidden | Self::PrivilegeCheckFailed => {
+                ExitCode::RuntimeError
+            }
         }
     }
 }
@@ -62,6 +68,10 @@ impl fmt::Display for CoreError {
                     f,
                     "'{feature}' is not implemented in this development milestone"
                 )
+            }
+            Self::RootForbidden => write!(f, "running dpissoff as root (euid == 0) is forbidden"),
+            Self::PrivilegeCheckFailed => {
+                write!(f, "failed to verify effective user id (fail-closed)")
             }
         }
     }
