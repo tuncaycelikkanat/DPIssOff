@@ -1,3 +1,5 @@
+use std::ffi::OsStr;
+
 use dpissoff_core::{APP_NAME, CoreError, CoreResult, SLOGAN, VERSION};
 
 /// Supported CLI commands in Milestone 1.
@@ -9,15 +11,15 @@ pub enum Command {
     Version,
 }
 
-/// Parses CLI arguments after the program name (`argv[1..]`).
+/// Parses OS-native CLI arguments after the program name (`argv[1..]`) without
+/// lossy UTF-8 conversion.
 ///
-/// Unimplemented MVP subcommands return [`CoreError::NotImplemented`] rather
-/// than silently succeeding. Unknown or missing arguments return
-/// [`CoreError::InvalidArgument`].
+/// Non-UTF-8 arguments and unknown flags return safe static error messages so
+/// untrusted bytes or terminal control sequences are never reflected to `stderr`.
 pub fn parse_args<I, S>(args: I) -> CoreResult<Command>
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<OsStr>,
 {
     let mut iter = args.into_iter();
     let Some(first) = iter.next() else {
@@ -26,7 +28,12 @@ where
         ));
     };
 
-    let arg = first.as_ref();
+    let Some(arg) = first.as_ref().to_str() else {
+        return Err(CoreError::InvalidArgument(
+            "non-UTF-8 argument is not supported (try '--help')".to_owned(),
+        ));
+    };
+
     match arg {
         "-h" | "--help" => {
             if iter.next().is_some() {
@@ -49,9 +56,9 @@ where
         "status" => Err(CoreError::NotImplemented("status")),
         "profile" => Err(CoreError::NotImplemented("profile")),
         "doctor" => Err(CoreError::NotImplemented("doctor")),
-        other => Err(CoreError::InvalidArgument(format!(
-            "unknown option or command '{other}' (try '--help')"
-        ))),
+        _ => Err(CoreError::InvalidArgument(
+            "unrecognized option or command (try '--help')".to_owned(),
+        )),
     }
 }
 
@@ -84,6 +91,8 @@ pub fn version_text() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use dpissoff_core::{CoreError, ExitCode};
 
     use super::{Command, help_text, parse_args, version_text};
@@ -97,22 +106,52 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_and_unknown_arguments_with_usage_error() {
-        let empty = parse_args(Vec::<&str>::new());
+    fn rejects_empty_and_unknown_arguments_with_safe_usage_error() {
+        let empty = parse_args(Vec::<&OsStr>::new());
         assert!(matches!(empty, Err(CoreError::InvalidArgument(_))));
         if let Err(err) = empty {
             assert_eq!(err.exit_code(), ExitCode::UsageError);
         }
 
-        let unknown = parse_args(["--nope"]);
+        let unknown = parse_args(["--token=super_secret_value"]);
         assert!(matches!(unknown, Err(CoreError::InvalidArgument(_))));
         if let Err(err) = unknown {
             assert_eq!(err.exit_code(), ExitCode::UsageError);
-            assert!(err.to_string().contains("--nope"));
+            let msg = err.to_string();
+            assert!(!msg.contains("super_secret_value"));
+            assert!(!msg.contains("--token"));
         }
 
         let trailing = parse_args(["--help", "--extra"]);
         assert!(matches!(trailing, Err(CoreError::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn rejects_terminal_control_sequences_without_reflecting_bytes() {
+        let malicious = "\x1b[31mFAKE_ERROR\x1b[0m\r\n\x07";
+        let res = parse_args([malicious]);
+        assert!(matches!(res, Err(CoreError::InvalidArgument(_))));
+        if let Err(err) = res {
+            let msg = err.to_string();
+            assert!(!msg.contains("FAKE_ERROR"));
+            assert!(msg.bytes().all(|b| !b.is_ascii_control()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_utf8_osstr_losslessly() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let bad = OsStr::from_bytes(b"--\xff\xfe-arg");
+        let res = parse_args([bad]);
+        assert!(matches!(res, Err(CoreError::InvalidArgument(_))));
+        if let Err(err) = res {
+            assert_eq!(err.exit_code(), ExitCode::UsageError);
+            let msg = err.to_string();
+            assert!(msg.contains("non-UTF-8"));
+            assert!(!msg.contains('\u{FFFD}'));
+        }
     }
 
     #[test]
@@ -127,12 +166,14 @@ mod tests {
     }
 
     #[test]
-    fn help_and_version_texts_match_project_identity() {
+    fn help_and_version_texts_match_cargo_metadata() {
+        let expected_version = env!("CARGO_PKG_VERSION");
         let help = help_text();
         assert!(help.contains("dpissoff"));
+        assert!(help.contains(expected_version));
         assert!(help.contains("Mind your own packets."));
         assert!(help.contains("not implemented yet"));
 
-        assert_eq!(version_text(), "dpissoff 0.1.0-dev");
+        assert_eq!(version_text(), format!("dpissoff {expected_version}"));
     }
 }
