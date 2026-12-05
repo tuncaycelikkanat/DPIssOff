@@ -3,7 +3,7 @@
 Bu dizin Architecture V2'ye ait mimari karar kayıtlarını (`ADR-V2-001`..`009`) ve ilk tasarımdaki (`ADR-0001`..`ADR-0011`, aktif repository dışında arşivlenmiştir) eski ADR'lerin kesin değerlendirmesini içerir.
 
 > [!NOTE]
-> Yalnızca değişmez proje ilkesi olan `ADR-V2-009` (`No MITM / Zero Telemetry`) `ACCEPTED (PRINCIPLE)` statüsündedir. Deneysel veya ürün kararı gerektiren diğer tüm teknik ADR'ler Faz 1 PoC'ları ve Faz 2 Freeze (`G1`–`G6`) tamamlanana kadar **`PROPOSED`** statüsünde kalır.
+> Phase 1B gerçek Arch host doğrulaması (`13 PASS`, `4 PARTIAL`, `0 FAIL`) sonrasında V2 ADR statüleri güncellenmiştir. Yalnız `ADR-V2-008` kullanıcı lisans onayı (`OQ-08`) beklediği için **`PROPOSED`** (`REQUIRES USER DECISION`) durumundadır. Desteklenen statüler: `ACCEPTED`, `ACCEPTED WITH LIMITATIONS`, `PROPOSED`, `DEFERRED`, `SUPERSEDED`.
 
 ---
 
@@ -31,12 +31,12 @@ Bu dizin Architecture V2'ye ait mimari karar kayıtlarını (`ADR-V2-001`..`009`
 
 | ID | Başlık | Statü | Bağlantı |
 | :--- | :--- | :---: | :--- |
-| `ADR-V2-001` | Programlama Dili ve Async Çalışma Zamanı | `PROPOSED` | [0001-programming-language-and-runtime.md](./0001-programming-language-and-runtime.md) |
-| `ADR-V2-002` | Daemonsuz, Rootless ve Oturum Tabanlı MVP Mimarisi | `PROPOSED` | [0002-daemonless-rootless-mvp-architecture.md](./0002-daemonless-rootless-mvp-architecture.md) |
-| `ADR-V2-003` | Uygulama Yaşam Döngüsü ve Güvenli Launcher | `PROPOSED` | [0003-application-lifecycle-and-launcher.md](./0003-application-lifecycle-and-launcher.md) |
-| `ADR-V2-004` | Oturum Modeli, Stream Desync ve DNS Stratejisi | `PROPOSED` | [0004-session-model-and-stream-desync.md](./0004-session-model-and-stream-desync.md) |
-| `ADR-V2-005` | Yerel Proxy Güvenlik Modeli (`sock_diag` + SSRF) | `PROPOSED` | [0005-local-proxy-security-model.md](./0005-local-proxy-security-model.md) |
-| `ADR-V2-006` | Uygulama İzolasyonu Garantileri ve Sınırları | `PROPOSED` | [0006-application-isolation-guarantees.md](./0006-application-isolation-guarantees.md) |
-| `ADR-V2-007` | Hata ve Çökme Semantiği (`Fail-Open` vs `Fail-Closed`) | `PROPOSED` | [0007-failure-semantics.md](./0007-failure-semantics.md) |
-| `ADR-V2-008` | Bağımlılık ve Açık Kaynak Lisans Stratejisi | `PROPOSED` | [0008-dependency-and-licensing-strategy.md](./0008-dependency-and-licensing-strategy.md) |
-| `ADR-V2-009` | No-MITM, Sıfır Telemetri ve CLI-First İlkesi | **`ACCEPTED (PRINCIPLE)`** | [0009-no-mitm-zero-telemetry.md](./0009-no-mitm-zero-telemetry.md) |
+| `ADR-V2-001` | Programlama Dili ve Async Çalışma Zamanı | **`ACCEPTED`** | [0001-programming-language-and-runtime.md](./0001-programming-language-and-runtime.md) |
+| `ADR-V2-002` | Daemonsuz, Rootless ve Oturum Tabanlı MVP Mimarisi | **`ACCEPTED`** | [0002-daemonless-rootless-mvp-architecture.md](./0002-daemonless-rootless-mvp-architecture.md) |
+| `ADR-V2-003` | Uygulama Yaşam Döngüsü ve Güvenli Launcher | **`ACCEPTED WITH LIMITATIONS`** | [0003-application-lifecycle-and-launcher.md](./0003-application-lifecycle-and-launcher.md) |
+| `ADR-V2-004` | Oturum Modeli, Stream Desync ve DNS Stratejisi | **`ACCEPTED WITH LIMITATIONS`** | [0004-session-model-and-stream-desync.md](./0004-session-model-and-stream-desync.md) |
+| `ADR-V2-005` | Yerel Proxy Güvenlik Modeli (`sock_diag` + SSRF) | **`ACCEPTED WITH LIMITATIONS`** | [0005-local-proxy-security-model.md](./0005-local-proxy-security-model.md) |
+| `ADR-V2-006` | Uygulama İzolasyonu Garantileri ve Sınırları | **`ACCEPTED WITH LIMITATIONS`** | [0006-application-isolation-guarantees.md](./0006-application-isolation-guarantees.md) |
+| `ADR-V2-007` | Hata ve Çökme Semantiği (`Fail-Open` vs `Fail-Closed`) | **`ACCEPTED`** | [0007-failure-semantics.md](./0007-failure-semantics.md) |
+| `ADR-V2-008` | Bağımlılık ve Açık Kaynak Lisans Stratejisi | **`PROPOSED`** *(User Decision)* | [0008-dependency-and-licensing-strategy.md](./0008-dependency-and-licensing-strategy.md) |
+| `ADR-V2-009` | No-MITM, Sıfır Telemetri ve CLI-First İlkesi | **`ACCEPTED`** | [0009-no-mitm-zero-telemetry.md](./0009-no-mitm-zero-telemetry.md) |

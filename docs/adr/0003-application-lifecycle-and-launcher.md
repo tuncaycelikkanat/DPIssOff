@@ -20,11 +20,13 @@ Linux kernel'de soketler yaratılış anında `sk_cgrp_data`'ya bağlandığı i
 ## Security implications
 `sh -c` yasaktır (`REQ-V2-S05`); `--` argüman sınırı zorunludur; `ALL_PROXY`/`HTTPS_PROXY` env enjekte edilmediği için dış süreçlere sızmaz.
 
-## Validation requirements
-- `POC-01` (wrapper + `--slice=app.slice`), `POC-03` (`pidfd` + `cgroup.events`), `POC-14`/`POC-15` (kapatma & PID reuse).
+## Experimental Evidence, Limitations & Dependencies
+- **Deneysel Kanıt:** `POC-01` (`PARTIAL` — `systemd-run --user --scope --slice=app.slice`, `argv`, `ALL_PROXY` yokluğu, single-instance doğrulandı) ve `POC-03` (`PASS` — ebeveyn çıkışı sonrası alt süreç takibi ve `collected` / `2111.28 ms` temizlik doğrulandı), `POC-14`/`15` (`PASS`).
+- **Bilinen Sınırlamalar:** `/usr/bin/discord` hostta kurulu olmadığı için gerçek Arch Discord wrapper betiği test edilmedi (`DEFER TO APPLICATION INTEGRATION` — Milestone 7).
+- **Bağımlılıklar & Geçerlilik Kapsamı:** `systemd --user` + `cgroup v2` ortamında MVP (`v0.1`) için geçerlidir; Flatpak kapsam dışıdır.
 
 ## Status
-**PROPOSED** — `POC-01` ve `POC-03` doğrulamasını bekler.
+**ACCEPTED WITH LIMITATIONS** — Çekirdek scope/pidfd yaşam döngüsü doğrulandı (`POC-03` `PASS`); canlı Discord wrapper incelemesi Milestone 7'ye ertelendi (`POC-01` `PARTIAL`).
 
 ## Supersedes
 Supersedes/Revises archived V1 `ADR-0004` (`0004-launcher-and-scope-creation.md`).

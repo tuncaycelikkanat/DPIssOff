@@ -21,12 +21,16 @@ V1 `ADR-0010`, `libnftables`'ın `GPL-2.0-or-later` olabileceği hatalı varsay�
 ## Security implications
 `cargo-deny` advisories/sources/bans denetimi ve minimal crate kuralı supply chain saldırı yüzeyini (`R-12`) daraltır.
 
-## Validation requirements
-- `T-V2-0.3`: `OQ-08` proje sahibi lisans onayı (`G5`).
-- `T-V2-3.1`: `cargo deny check` sıfır ihlal (`TEST-V2-S09`).
+## Dependency License Verification (`Cargo.lock`)
+- `research/poc/rust_tokio_bench/Cargo.toml` ve `Cargo.lock` (`tokio 1.54.1`) geçişli bağımlılık analizi: `tokio` (`MIT`), `bytes` (`MIT`), `libc`/`mio`/`pin-project-lite`/`proc-macro2`/`quote`/`socket2`/`syn`/`signal-hook-registry`/`errno` (`MIT OR Apache-2.0`), `unicode-ident` (`(MIT OR Apache-2.0) AND Unicode-3.0`), hedef platform dışı koşullu `wasi` (`Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`) / `windows-*` (`MIT OR Apache-2.0`). Sıfır `GPL-2.0-only` / copyleft çakışması vardır.
+- **`MIT OR Apache-2.0` Avantaj ve Yükümlülükleri:** Son kullanıcı ve katkı verenler iki izinli lisanstan birini seçebilir (`MIT` sadeliği + `Apache-2.0` açık patent lisansı ve katkı koruması); telif hakkı ve lisans metni koruması dışında copyleft zorunluluğu getirmez.
+
+## Validation Requirements & Scope
+- `T-V2-0.3` / `OQ-08`: **Kullanıcı lisans onayı beklenmektedir (`REQUIRES USER DECISION`)** — onay gelene kadar `LICENSE-MIT` / `LICENSE-APACHE` dosyaları oluşturulmaz.
+- `T-V2-3.1`: Workspace açılışında `cargo deny check` (`TEST-V2-S09`) uygulanacaktır.
 
 ## Status
-**PROPOSED** — `OQ-08` ürün/lisans kararını (`T-V2-0.3`) bekler.
+**PROPOSED** — Teknik lisans uyumluluğu (`Cargo.lock`) doğrulanmış olup **`OQ-08` (`MIT OR Apache-2.0`) için kullanıcı onayı (`REQUIRES USER DECISION`) beklenmektedir.**
 
 ## Supersedes
 Supersedes archived V1 `ADR-0010` (`0010-license.md`).

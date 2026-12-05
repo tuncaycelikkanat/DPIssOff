@@ -24,7 +24,10 @@ En güçlü gizlilik garantisidir; kullanıcı kimlik bilgileri ve mesaj içerik
 - `TEST-V2-S08` (loglarda hassas veri/payload yokluğu) ve `TEST-V2-S09` (`cargo-deny` ile TLS/telemetri crate yasağı).
 
 ## Status
-**ACCEPTED (PRINCIPLE)** — Projenin deneysel doğrulamaya bağlı olmayan değişmez temel ilkesidir.
+**ACCEPTED** — Projenin deneysel doğrulamaya bağlı olmayan değişmez temel ilkesidir (`ADR-V2-009`; `TEST-V2-S08` ve `TEST-V2-S09` ile CI'da korunur).
+
+## Limitations & Scope
+Yalnızca TLS `ClientHello`/HTTP başlık çerçevelemesi düzenlenir; ECH anahtar değişimi veya şifreli HTTP/2 içerik müdahalesi kapsam dışıdır. İlk arayüz CLI'dır; GUI Faz 7'ye ertelenmiştir.
 
 ## Supersedes
 Keeps archived V1 `ADR-0011` (`0011-no-mitm-no-telemetry.md`) and `ADR-0009` (`0009-gui-deferred.md`).

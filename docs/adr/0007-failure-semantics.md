@@ -20,11 +20,13 @@ V1 `ADR-0007` "fail-open default" ilkesini genel bir garanti gibi sunarken, A1'd
 ## Security implications
 `NETLINK_SOCK_DIAG` fail-closed politikası (`REQ-V2-S02`) kernel/proc okuma arızasında başka kullanıcıların proxy'ye sızmasını önler; `start_time` kontrolü PID reuse kaynaklı yanlış `SIGTERM`'i engeller.
 
-## Validation requirements
-- `POC-11` (server-first passthrough), `POC-14` (`SIGTERM`/`stop`), `POC-15` (`SIGKILL` + PID reuse), `POC-16` (parse fail-open).
+## Experimental Evidence, Limitations & Dependencies
+- **Deneysel Kanıt:** `POC-11` (`PASS` — server-first passthrough), `POC-14` (`PASS` — `SIGINT`/`SIGTERM` temizlik), `POC-15` (`PASS` — `SIGKILL` fail-closed + PID reuse sahte sinyal 0), `POC-16` (`PASS` — SHA-256 byte-exact fail-open relay).
+- **Bilinen Sınırlamalar:** Parser `fail-open` davranışı yalnızca veri yolu içindir; `sock_diag` UID hatası ve proxy süreci çökmesi `fail-closed` davranışında kalır.
+- **Bağımlılıklar & Geçerlilik Kapsamı:** `dpissoff-core`, `executor`, `session` modülleri için MVP (`v0.1`) genelinde geçerlidir.
 
 ## Status
-**PROPOSED** — `POC-11`, `POC-14`, `POC-15`, `POC-16` doğrulamasını bekler.
+**ACCEPTED** — `POC-11`, `POC-14`, `POC-15` ve `POC-16` ile tam doğrulandı.
 
 ## Supersedes
 Supersedes/Revises archived V1 `ADR-0007` (`0007-fail-open-default.md`).

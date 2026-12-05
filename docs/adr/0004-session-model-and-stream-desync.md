@@ -19,11 +19,13 @@ V1'de `TCP_MAXSEG` (`mss`) MVP `MUST` kapsamındaydı, ilk okumada yalnız istem
 ## Security implications
 `16 KiB` peek tamponu handshake sonrası hemen `drop()` edilir (`REQ-V2-S06`); DNS çözümleme tek seferde yapılıp SSRF filtresinden geçirilir (`REQ-V2-S03`).
 
-## Validation requirements
-- `POC-09` (Chromium async DNS), `POC-10` (half-close), `POC-11` (server-first), `POC-16` (TLS/fail-open), `POC-17` (`veth` + `tcpdump` wire segmentasyonu).
+## Experimental Evidence, Limitations & Dependencies
+- **Deneysel Kanıt:** `POC-10` (`PASS` — half-close 0 kayıp/0 FD sızıntısı), `POC-11` (`PASS` — server-first `< 50 ms`), `POC-12` (`PASS` — 6 timeout/RST/backpressure), `POC-16` (`PASS` — 16 KiB sınır & fail-open), `POC-17` (`PASS` — izole `netns` `tcpdump` 4 loopback paketi) ve `POC-09` (`Chromium 158` `ATYP 0x03` + mock DNS).
+- **Bilinen Sınırlamalar:** `POC-17` yalnızca izole loopback laboratuvar gözlemidir (fiziksel ağ / gerçek ISS DPI etkinliği kanıtı değildir); Discord/Electron async DNS (`POC-09` `PARTIAL`) Milestone 7'ye ertelenmiştir.
+- **Bağımlılıklar & Geçerlilik Kapsamı:** `dpissoff-core` + `dpissoff-cli::executor` TCP/HTTP/TLS akışları (MVP `v0.1`); UDP Faz 7'ye ertelenmiştir.
 
 ## Status
-**PROPOSED** — `POC-09`, `POC-10`, `POC-11`, `POC-16`, `POC-17` doğrulamasını bekler.
+**ACCEPTED WITH LIMITATIONS** — Protokol mekaniği ve Chromium DNS delegasyonu doğrulandı; gerçek Electron async DNS ve gerçek ISS DPI etkinliği henüz doğrulanmadı.
 
 ## Supersedes
 Supersedes/Revises archived V1 `ADR-0005` (`0005-stream-desync-first.md`) and incorporates archived V1 `ADR-0008` (`0008-dns-strategy.md`) for MVP.

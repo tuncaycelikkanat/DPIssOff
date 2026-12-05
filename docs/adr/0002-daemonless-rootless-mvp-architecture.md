@@ -19,11 +19,13 @@ V1 tasarımı `v0.1` MVP için 5 crate, always-on `dpissoffd` daemon'u, `dpissof
 ## Security implications
 Sıfır root, sıfır capability, sıfır firewall/DNS değişikliği ve sıfır IPC soketi saldırı yüzeyi (`REQ-V2-S01`). Ephemeral port tek başına kimlik doğrulama değildir (`ADR-V2-005`).
 
-## Validation requirements
-- `POC-03`, `POC-04`, `POC-14`, `POC-15`: Oturum yaşam döngüsü, paralel bağımsız oturumlar ve stale budama doğrulaması.
+## Experimental Evidence, Limitations & Dependencies
+- **Deneysel Kanıt:** `POC-03` (`PASS`), `POC-04` (`PASS` — ayrı `:0` portlar, sıfır cross-talk, `0x07` reddi), `POC-14` (`PASS`), `POC-15` (`PASS`) oturum bazlı daemonsuz modeli doğruladı.
+- **Bilinen Sınırlamalar:** Proxy bayrağını yok sayan süreçler ve UDP ses MVP dışındadır; kalıcı daemon/helper/IPC/`nftables`/GUI Faz 7'ye ertelenmiştir.
+- **Bağımlılıklar & Geçerlilik Kapsamı:** `ADR-V2-001`, `ADR-V2-003`, `ADR-V2-005` ile birlikte MVP (`v0.1`) için geçerlidir.
 
 ## Status
-**PROPOSED** — Faz 1 PoC'ları (`POC-03`, `POC-04`, `POC-14`, `POC-15`) tamamlanana kadar `PROPOSED`.
+**ACCEPTED** — `POC-03`, `POC-04`, `POC-14` ve `POC-15` gerçek host doğrulamalarıyla onaylandı.
 
 ## Supersedes
 Supersedes archived V1 `ADR-0002` (`0002-app-capture-mechanism.md`) and defers archived V1 `ADR-0003` (`0003-privileged-helper-and-nft-access.md`) & `ADR-0006` (`0006-ipc-protocol.md`) to Phase 7.
