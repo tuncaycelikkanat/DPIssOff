@@ -4,7 +4,7 @@
 > *Application-Selective DPI Circumvention for Linux.*
 
 > [!IMPORTANT]
-> **Proje Durumu — Proof of Concept Hazırlığı (Architecture V2):** Bu repository şu anda **Architecture V2** tasarım dokümantasyonunu ([docs/](./docs/README.md)) ve tarihsel denetim arşivini ([audit/](./audit/AUDIT_REPORT.md)) içermektedir. **Architecture Freeze henüz tamamlanmamıştır** ve henüz üretim kodu yazılmamıştır.
+> **Proje Durumu — Phase 2 Architecture Freeze (`CONDITIONAL GO`):** Bu repository **Architecture V2** dokümantasyonunu ([docs/](./docs/README.md)), Phase 1/1B host PoC kanıtlarını (`13 PASS`, `4 PARTIAL`, `0 FAIL` — [research/POC_SUMMARY.md](./research/POC_SUMMARY.md)), **`MIT OR Apache-2.0`** çift lisansını ([LICENSE-MIT](./LICENSE-MIT), [LICENSE-APACHE](./LICENSE-APACHE)) ve salt-okunur tarihsel denetim arşivini ([audit/](./audit/AUDIT_REPORT.md)) içerir. Core Implementation **`GO`** (Milestone 1 onayı bekleniyor), Architecture Freeze `G6` kalan risk kabulü onayı nedeniyle **`CONDITIONAL GO`**, Production Release **`NO-GO`** durumundadır; henüz üretim kodu yazılmamıştır.
 
 ---
 
@@ -74,11 +74,11 @@ Tek aktif mimari kaynağı **[docs/](./docs/README.md)** dizinidir (`Architectur
 
 ## English Summary
 
-**DPIssOff** (*"Mind your own packets"*) is a planned open-source, application-selective DPI circumvention tool for Linux (targeting Arch Linux `x86_64`, `systemd`, `cgroup v2`). Under **Architecture V2**, the MVP (`v0.1`) is designed as a **rootless, daemonless, session-based CLI launcher** with per-session ephemeral loopback SOCKS5 listeners, `NETLINK_SOCK_DIAG` cross-user UID verification, SSRF/DNS-rebinding filtering, and stream-level desync (`tlsrec`, `split`) without TLS MITM, external servers, or telemetry. Currently in the **Proof of Concept preparation phase**; Architecture Freeze is not yet complete and no production code exists yet.
+**DPIssOff** (*"Mind your own packets"*) is a planned open-source, application-selective DPI circumvention tool for Linux (targeting Arch Linux `x86_64`, `systemd`, `cgroup v2`). Under **Architecture V2**, the MVP (`v0.1`) is designed as a **rootless, daemonless, session-based CLI launcher** with per-session ephemeral loopback SOCKS5 listeners, `NETLINK_SOCK_DIAG` cross-user UID verification, SSRF/DNS-rebinding filtering, and stream-level desync (`tlsrec`, `split`) without TLS MITM, external servers, or telemetry. Currently completing **Phase 2 Architecture Freeze** (`13 PASS`, `4 PARTIAL`, `0 FAIL` on host PoC validation; dual-licensed under `MIT OR Apache-2.0`; Core Implementation **`GO`** awaiting `G6` sign-off / merge authorization); no production code exists yet and Production Release remains `NO-GO`.
 
 ---
 
 ## Yasal Uyarı ve Lisans
 
 - **Yasal Sorumluluk:** Ağ filtreleme atlatma araçlarının kullanımı ve dağıtımı yerel mevzuata tabi olabilir; bu yazılımın kullanımından doğan hukuki sorumluluk tamamen kullanıcıya aittir (`OQ-15`).
-- **Lisans:** Henüz kesinleştirilmedi (`OQ-08` — bkz. [docs/adr/0008-dependency-and-licensing-strategy.md](./docs/adr/0008-dependency-and-licensing-strategy.md)).
+- **Lisans:** **`MIT OR Apache-2.0`** çift lisansı ([LICENSE-MIT](./LICENSE-MIT), [LICENSE-APACHE](./LICENSE-APACHE) — bkz. [docs/adr/0008-dependency-and-licensing-strategy.md](./docs/adr/0008-dependency-and-licensing-strategy.md)). Katkılar aksi açıkça belirtilmedikçe aynı çift lisans kapsamında kabul edilir ([CONTRIBUTING.md](./CONTRIBUTING.md)).

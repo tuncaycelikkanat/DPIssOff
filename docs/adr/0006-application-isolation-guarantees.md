@@ -20,11 +20,13 @@ V1 dokümanları (özellikle `README.md` ve `APP_ISOLATION.md`) A1 `systemd` sco
 ## Security implications
 `ALL_PROXY`/`HTTPS_PROXY` ortam değişkenlerinin yasaklanması sayesinde uygulamadan `xdg-open` ile tetiklenen mevcut tarayıcıya proxy sızıntısı önlenir.
 
-## Validation requirements
-- `POC-02` (Discord stack dağılımı), `POC-05` (seçilmeyen uygulama `pcap`), `TEST-V2-E01`, `TEST-V2-E02`.
+## Experimental Evidence, Limitations & Dependencies
+- **Deneysel Kanıt:** `POC-05` (`PASS` — loopback ve izole `netns` seçiciliği), `POC-02` (`PARTIAL` — sentetik Chromium/Node/UDP ayrımı + gerçek `Chromium 158` HTTP doğrulaması).
+- **Bilinen Sınırlamalar:** Kapalı kaynaklı Discord istemcisinin Node.js/updater ve UDP medya dağılımı henüz ölçülmemiştir (`DEFER TO APPLICATION INTEGRATION` — Milestone 7); aynı-UID süreçlerin portu keşfetmesi `SECURITY.md` §6 kapsamında hariçtir.
+- **Bağımlılıklar & Geçerlilik Kapsamı:** `ADR-V2-003`, `ADR-V2-005` ve revize `TEST-V2-E01` kriteriyle MVP (`v0.1`) için geçerlidir.
 
 ## Status
-**PROPOSED** — `POC-02` ve `POC-05` doğrulamasını bekler.
+**ACCEPTED WITH LIMITATIONS** — Seçilmeyen uygulama izolasyonu ve Chromium ayrımı doğrulandı; canlı Discord/Electron yığın dağılımı Milestone 7'ye ertelendi.
 
 ## Supersedes
 Supersedes the A1 isolation claims in archived V1 `ADR-0002` (`0002-app-capture-mechanism.md`).

@@ -20,12 +20,13 @@ DPIssOff ağ ayrıştırıcıları (`ClientHello`, HTTP `Host`, SOCKS5) güvenil
 ## Security implications
 `dpissoff-core` içinde `unsafe` tamamen yasaktır; `unwrap`/`expect` üretim yollarında yasaktır; `unsafe` yalnızca `sys/` altında `// SAFETY:` açıklamasıyla sınırlıdır.
 
-## Validation requirements
-- `POC-13`: `256` ve `1024` bağlantıda `VmHWM`, FD, thread sayısı (`≤ 20`) ölçümü (`OQ-11`).
-- `T-V2-3.1`: `cargo fmt`, `clippy -D warnings`, `cargo deny check`.
+## Experimental Evidence, Limitations & Dependencies
+- **Deneysel Kanıt (`POC-13` `PASS`):** Gerçek Arch hostta `tokio 1.54.1` (`current_thread + max_blocking_threads(16)`) iki çalıştırmada `2.82–2.83 MiB` idle RSS, `256/256` bağlantı (`7.17–7.18 MiB` RSS, `522` FD, `1` normal / `17` peak blocking thread) verdi; buna karşın `std::net` thread-per-connection prototipi yalnızca `169/256` bağlantıda `508` thread ve `1018` FD'de tıkandı (`OQ-11` → `RESOLVED`).
+- **Bilinen Sınırlamalar:** Ölçümler yalın prototip üzerindendir; tam `dpissoff-cli` ikilisinde parser, config ve `sock_diag` ek kaynak tüketecektir.
+- **Bağımlılıklar & Geçerlilik Kapsamı:** `tokio` (minimal feature'lar), Arch Linux `x86_64` MVP (`v0.1`) kapsamında `dpissoff-core` + `dpissoff-cli` için geçerlidir; uygulama aşamasında `T-V2-3.1` (`fmt`/`clippy`/`cargo-deny`) uygulanacaktır.
 
 ## Status
-**PROPOSED** — `POC-13` (`OQ-11`) ve `T-V2-3.1` doğrulamasını bekler.
+**ACCEPTED** — `POC-13` (`OQ-11`) gerçek host benchmarkları ile doğrulandı.
 
 ## Supersedes
 Revises archived V1 `ADR-0001` (`0001-language-rust.md`).

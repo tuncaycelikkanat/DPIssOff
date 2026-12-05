@@ -12,13 +12,13 @@ Bu belge V2 MVP'nin gerçekten sağlayabildiği ve sağlayamadığı izolasyon g
 
 ### 5 Garantinin MVP Durumu (`AUDIT_REMEDIATION.md` §1.1 ile Tutarlı)
 
-| Garanti | MVP V2 Durumu | Teknik Dayanak |
+| Garanti | MVP V2 Durumu | Teknik Dayanak ve PoC Kanıtı |
 | :--- | :---: | :--- |
-| 1. Seçilmeyen uygulamaların ağ ayarlarının değiştirilmemesi (`REQ-V2-I01`) | **SAĞLANIR** | Sistem proxy, `ALL_PROXY`/`HTTPS_PROXY` env, `/etc/resolv.conf`, firewall değişmez. |
-| 2. Seçilen uygulamanın desteklenen bağlantılarının işlenmesi (`REQ-V2-F02`, `REQ-V2-F07`) | **KOŞULLU** | Yalnız Chromium/Electron ağ yığını `--proxy-server` flag'ini kullanır (`POC-02` ile ölçülür). |
-| 3. Diğer kullanıcıların proxy erişiminin engellenmesi (`REQ-V2-I02`) | **TASARIMDA SAĞLANIR (VM TESTİ BEKLER)** | `NETLINK_SOCK_DIAG` (`idiag_uid == geteuid()`) + fail-closed (`POC-07`). |
-| 4. Aynı kullanıcıya ait diğer süreçlerin proxy erişiminin engellenmesi | **SAĞLANAMAZ** | Aynı UID süreçleri Linux UID modeli gereği loopback portu görebilir (`OUT OF SCOPE`). |
-| 5. Seçilen uygulamanın bütün ağ trafiğinin kapsanması | **SAĞLANAMAZ** | Node.js core modülleri, harici updater ikilileri, native UDP medya ve sistem DNS kapsam dışıdır. |
+| 1. Seçilmeyen uygulamaların ağ ayarlarının değiştirilmemesi (`REQ-V2-I01`) | **SAĞLANIR** | Sistem proxy, `ALL_PROXY`/`HTTPS_PROXY` env, `/etc/resolv.conf`, firewall değişmez (`POC-05` `PASS`). *(Ancak seçilmeyen aynı-UID sürecin portu bulup proxy'ye bağlanamaması garanti edilmez; bkz. [SECURITY.md](./SECURITY.md).)* |
+| 2. Seçilen uygulamanın desteklenen bağlantılarının işlenmesi (`REQ-V2-F02`, `REQ-V2-F07`) | **KOŞULLU** | Yalnız Chromium/Electron ağ yığını `--proxy-server` flag'ini kullanır (`Chromium 158` `POC-02`/`09`'da doğrulandı; canlı Discord Milestone 7'ye ertelendi). |
+| 3. Diğer kullanıcıların proxy erişiminin engellenmesi (`REQ-V2-I02`) | **TASARIMDA SAĞLANIR (ALPHA ÖNCESİ ZORUNLU VM KAPISI)** | `NETLINK_SOCK_DIAG` (`idiag_uid == geteuid()`) + `/proc` fallback + fail-closed. Tek-kullanıcılı hostta (`POC-07` `PARTIAL`) çok kullanıcılı VM doğrulaması eksiktir; Alpha öncesi `TEST-V2-S02-VM` zorunludur. |
+| 4. Aynı kullanıcıya ait diğer süreçlerin proxy erişiminin engellenmesi | **SAĞLANAMAZ** | Aynı UID süreçleri `/proc/net/tcp` üzerinden loopback portu keşfedip bağlanabilir (`POC-07`'de ampirik doğrulandı, `OUT OF SCOPE`). |
+| 5. Seçilen uygulamanın bütün ağ trafiğinin kapsanması | **SAĞLANAMAZ** | Node.js core modülleri, harici updater ikilileri, native UDP medya ve `--proxy-server`'ı yok sayan bağlantılar kapsam dışıdır. |
 
 ---
 

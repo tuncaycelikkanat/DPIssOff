@@ -31,7 +31,7 @@ flowchart LR
 | **`dpissoff-helper` & `nftables`** | **Faz 7'ye ertelendi** | MVP rootless ve sıfır firewall değişikliği ile sınırlandırıldı (`REQ-V2-S01`). |
 | **`zbus` (D-Bus crate ağacı)** | **Çıkarıldı** | `systemd-run --user --scope` doğrudan `argv` ile çalıştığı için onlarca D-Bus crate'i gereksizdir. |
 
-*Mühendislik Kanıtı:* Bu sadeleştirme `REQ-V2-F01..F11` gereksinimlerinin tamamını karşılar. Always-on daemon veya helper yalnızca (a) `POC-02` sonrası proxy-flag'siz uygulamaların (`A2` transparent) zorunlu tutulması veya (b) GUI (`DPIssOff Desktop`) eklenmesi gerektiğinde (`Faz 7`) haklı çıkar.
+*Mühendislik Kanıtı:* Bu sadeleştirme `REQ-V2-F01..F11` tasarım çerçevesi ile uyumludur ve `POC-03`/`04`/`05`/`13`/`14`/`15` deneylerinde doğrulanmıştır (`13 PASS`, `4 PARTIAL`, `0 FAIL`). Always-on daemon veya helper yalnızca (a) Milestone 7 canlı Discord testi (`POC-02`) sonrası proxy-flag'siz uygulamaların (`A2` transparent) zorunlu tutulması veya (b) GUI (`DPIssOff Desktop`) eklenmesi gerektiğinde (`Faz 7`) haklı çıkar.
 
 ---
 
@@ -66,7 +66,7 @@ flowchart TD
 5. **Receiver Buffering:** Alıcı uygulamanın `recv()` zamanlaması (örn. `EXP-03`'teki gecikmeli okuma) gelen ayrı segmentleri tek userspace okumada birleştirir; bu nedenle alıcı `recv()` çıktısı wire segment sayısını gösteremez.
 6. **Kernel Offload (`TSO`/`GSO`/`GRO`):** Donanım veya kernel offload mekanizmaları küçük yazmaları birleştirebilir veya büyük yazmaları MSS'e bölebilir (`VERIFIED BY SOURCE`).
 
-**Tasarım Sonucu:** `tlsrec` V2 MVP'nin birincil deterministik tekniğidir; `split` ise `TCP_NODELAY=1` ile tamamlayıcı tekniktir (`POC-17` ile wire davranışı doğrulanacaktır). `TCP_MAXSEG` (`mss`) tüm bağlantı ömründe hız düşürdüğü için `MUST` değil `COULD` olarak tutulur.
+**Tasarım Sonucu:** `tlsrec` V2 MVP'nin birincil deterministik tekniğidir; `split` ise `TCP_NODELAY=1` ile tamamlayıcı tekniktir (`POC-17` izole `netns` + `tcpdump` ortamında 4 sentetik loopback paketi gözlemlemiş olup gerçek ISP/DPI wire etkinliği henüz ölçülmemiştir). `TCP_MAXSEG` (`mss`) tüm bağlantı ömründe hız düşürdüğü için `MUST` değil `COULD` olarak tutulur.
 
 ---
 
@@ -106,16 +106,20 @@ flowchart TD
    - `half_close_timeout`: `30 s`
    - `idle_timeout`: `300 s`
 
-### 4.2 Performans Hedefleri Tablosu
+### 4.2 PoC Benchmark Ölçümleri vs Üretim Kabul Hedefleri
 
-*Uyarı:* Aşağıdaki hedeflerin tamamı **henüz ölçülmemiştir**; hiçbir değer benchmark sonucu olarak sunulmaz.
+> [!IMPORTANT]
+> Aşağıdaki PoC ölçümleri yalın Rust/Tokio prototipinden (`dpissoff-poc-tokio-bench`, `tokio 1.54.1` `current_thread + max_blocking_threads(16)`) alınmıştır (`POC-13`, Run 1 & Run 2). **PoC prototip sonuçları, tam üretim ikilisi (`dpissoff-cli`) kabul testleri (`TEST-V2-P01..P05`) yerine geçmez;** üretim ikilisi `NETLINK_SOCK_DIAG`, profil yükleme, `pidfd`/`cgroup.events` ve parser katmanı nedeniyle ek FD (`FD_base`) ve bellek tüketecektir. En iyi throughput (`7503 Mbps`) veya en düşük latency (`0.063 ms`) değerleri ürün garantisi değildir.
 
-| Hedef | Hedef Değer | Hesaplama Gerekçesi | Test Ortamı | Ölçüm Yöntemi | Kabul Eşiği | Doğrulama Durumu |
-| :--- | :--- | :--- | :--- | :--- | :--- | :---: |
-| **Idle RAM (oturum boşta)** | `≤ 15 MiB` (`VmRSS`) | `current_thread` Tokio + daemon/zbus/TLS crate yok | `testkit/lab` (yerel host/netns) | `/proc/<pid>/status` `VmRSS` | `≤ 20 MiB` (MVP) | `ASSUMPTION` |
-| **Aktif RAM (256 bağlantı)** | `≤ 25 MiB` (`VmHWM`) | `15 + 1 + 256 × 20 KiB ≈ 21 MiB` | `testkit/lab` mock yük | `/proc/<pid>/status` `VmHWM` | `≤ 35 MiB` | `THEORETICAL` |
-| **Aktif RAM (1024 bağlantı)** | `≤ 45 MiB` (`VmHWM`) | `15 + 1 + 1024 × 20 KiB ≈ 36 MiB` | `testkit/lab` stres testi | `VmHWM` + `/proc/<pid>/fd` | `≤ 64 MiB` ve FD `≤ 2150` | `THEORETICAL` |
-| **CPU (100 Mbit/s TCP relay)** | `≤ %10` (1 çekirdek) | 12.5 MB/s userspace `read/write` kopyası | `testkit/lab` (`veth` + `iperf3`/HTTP) | `perf stat` / `/proc/<pid>/stat` | `≤ %15` (MVP) | `ASSUMPTION` |
-| **Ek bağlantı gecikmesi (p95)** | `≤ 2 ms` (desync hariç) | Loopback accept + `sock_diag` + passthrough | `testkit/lab` | Özel zamanlayıcı istemci (`100` örnek p95) | `≤ 3 ms` | `ASSUMPTION` |
-| **Tek akış throughput oranı** | Baseline'ın `≥ %80`'i | `tlsrec`+`split` yalnız ilk pakette; sonra relay (`mss` kapalı) | `testkit/lab` büyük HTTP transfer | Baseline vs proxy oran medyanı | `≥ %80` | `ASSUMPTION` |
-| **Thread / Blocking tavanı** | `≤ 20` OS thread | 1 runtime + 16 blocking + birkaç sistem thread'i | `testkit/lab` yoğun DNS yükü | `/proc/<pid>/status` `Threads` | Asla `> 24` | `THEORETICAL` |
+1. **Doğrulanmış Prototip FD Formülü:** $FD_{\text{total}} = FD_{\text{base}} + 2 \times \text{concurrent\_connections}$ (`10 + 2×256 = 522` FD, temizlik sonrası `10` FD; Run 1 & Run 2). *Not:* Üretim ikilisinde `systemd` scope / `pidfd` / `NETLINK_SOCK_DIAG` FD'leri $FD_{\text{base}}$'e eklenecektir.
+2. **Thread-per-Connection Reddi (`rust_std_bench`):** `std::net` prototipi `256` bağlantı hedefinde yalnızca `169` bağlantı açabilmiş, `508` OS thread ve `1018` FD üretmiştir; `Tokio current_thread` zorunluluğu deneysel olarak kanıtlanmıştır (`OQ-11` → `RESOLVED`).
+
+| Metrik | PoC Ölçümü (Tokio Run 1 / Run 2) | Üretim Kabul Hedefi (`TEST-V2-P*`) | Test / Ölçüm Yöntemi | Doğrulama Durumu |
+| :--- | :---: | :---: | :--- | :---: |
+| **Idle RAM (`VmRSS`)** | `2.83 MiB` / `2.82 MiB` | **`≤ 15 MiB`** (kapı: `≤ 20 MiB`) | `/proc/<pid>/status` `VmRSS` | `PARTIALLY VERIFIED` *(PoC geçti; üretim kodu bekliyor)* |
+| **Aktif RAM (`256` bağlantı)** | `7.18 MiB` / `7.17 MiB` (`256/256`) | **`≤ 25 MiB`** (kapı: `≤ 35 MiB`) | `VmHWM` + `/proc/<pid>/fd` (`522` FD PoC) | `PARTIALLY VERIFIED` *(PoC geçti; üretim kodu bekliyor)* |
+| **Aktif RAM (`1024` bağlantı)** | PoC'ta çalıştırılmadı (`256`'ya kadar) | **`≤ 45 MiB`** (kapı: `≤ 64 MiB`, FD `≤ 2150`) | `testkit/lab` stres testi | `THEORETICAL` *(Milestone 7 stres testi)* |
+| **Başlatma / Kapanış (medyan)** | `0.73 / 0.65 ms` (R1) · `0.66 / 0.85 ms` (R2) | `< 50 ms` / `< 1000 ms` | Çoklu çalıştırma medyanı | `PARTIALLY VERIFIED` *(PoC geçti)* |
+| **Ek bağlantı gecikmesi (`p95`)** | `0.063 ms` (R1) · `0.385 ms` (R2) | **`≤ 2 ms`** (kapı: `≤ 3 ms`, desync hariç) | Loopback accept + passthrough p95 | `PARTIALLY VERIFIED` *(Varyans gözlendi; üretim `sock_diag` ekler)* |
+| **Yerel 16 MiB throughput / CPU** | `7503.0 Mbps` / `3292.8 Mbps` (`3` / `7` tick) | **`≥ %80`** baseline oranı, **`≤ %10`** (`≤ %15`) CPU @100M | `testkit/lab` (`veth` + HTTP/iperf3) | `PARTIALLY VERIFIED` *(Üretim HTTP/TCP testleri Milestone 7)* |
+| **OS Thread / Blocking Tavanı** | `1` normal / **`17`** tepe (`32` blocking görev) | **`≤ 20` OS thread** (asla `> 24`) | `/proc/<pid>/status` `Threads` | `VERIFIED BY EXPERIMENT` *(Prototip `max_blocking_threads(16)`)* |

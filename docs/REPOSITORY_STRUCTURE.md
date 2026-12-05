@@ -22,7 +22,8 @@ dpissoff/
 ├── Cargo.lock                  # --locked / --frozen CI zorunluluğu
 ├── rust-toolchain.toml         # Sabit stable MSRV
 ├── deny.toml                   # cargo-deny (advisories, licenses, bans, sources)
-├── LICENSE                     # ADR-V2-008 kararı (OQ-08) sonrası eklenecek
+├── LICENSE-MIT                 # MIT License (SPDX: "MIT OR Apache-2.0")
+├── LICENSE-APACHE              # Apache License 2.0 (SPDX: "MIT OR Apache-2.0")
 ├── README.md                   # Proje özeti (tarihsel/güncel giriş)
 ├── AGENTS.md                   # Geliştirici/ajan kuralları
 ├── CONTRIBUTING.md             # Katkı rehberi

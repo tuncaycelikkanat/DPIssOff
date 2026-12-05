@@ -1,7 +1,7 @@
 # DPIssOff'a Katkıda Bulunma Rehberi
 
 **Amaç:** DPIssOff geliştirme ortamını, derleme ve test iş akışını, kod stili ve commit kurallarını, katkı lisanslama sürecini ve güvenlik bildirimi yönlendirmesini özetler.  
-**Proje Durumu:** Proof of Concept hazırlığı (Architecture V2 — Architecture Freeze henüz tamamlanmamıştır; üretim kodu henüz yoktur).
+**Proje Durumu:** Faz 3 Core Implementation — Milestone 1 (`feature/workspace-foundation`; Architecture V2 Freeze tamamlandı, `MIT OR Apache-2.0`).
 
 ## İçindekiler
 - [1. Geliştirme Ortamı](#1-geliştirme-ortamı)
@@ -22,7 +22,7 @@ DPIssOff birincil olarak **Arch Linux (`x86_64`)** üzerinde geliştirilir:
 
 ## 2. Derleme ve Test İş Akışı
 
-*(Not: Depo şu anda Faz 0 → Faz 1 PoC hazırlık aşamasındadır; Faz 2 Architecture Freeze sonrasında `Cargo.toml` oluşturulduğunda aşağıdaki komutlar geçerli olacaktır.)*
+*(Faz 3 `Milestone 1` ile birlikte aşağıdaki workspace kontrolleri etkindir; `cargo deny check` aracı kurulu olan ortamlarda/CI'da çalıştırılır.)*
 
 ```bash
 cargo fmt --check
@@ -55,6 +55,7 @@ Rootless ağ izolasyon testleri için (`T-V2-3.7`):
 
 ## 4. Katkı Lisanslaması ve Güvenlik Bildirimi
 
-- **Lisans & DCO:** Proje lisansı (`OQ-08`, [docs/adr/0008-dependency-and-licensing-strategy.md](./docs/adr/0008-dependency-and-licensing-strategy.md)) Faz 2 Architecture Freeze öncesinde (`MIT OR Apache-2.0` veya `GPL-3.0-or-later`) kesinleştirilecektir. Ağır bir CLA yerine hafif **Developer Certificate of Origin (`Signed-off-by`)** modeli planlanmaktadır.
-- **Güvenlik Açıkları:** Güvenlik açıklarını herkese açık GitHub issue'su olarak **açmayın**. Süreç için [docs/SECURITY.md](./docs/SECURITY.md#6-ölçülebilir-güvenlik-garantileri-ve-bildirim-politikası) bölümünü izleyin.
+- **Çift Lisanslama (`MIT OR Apache-2.0` — `OQ-08` Onaylandı):** DPIssOff, [LICENSE-MIT](./LICENSE-MIT) veya [LICENSE-APACHE](./LICENSE-APACHE) (`SPDX: MIT OR Apache-2.0`) koşulları altında çift lisanslıdır (`ADR-V2-008`). Gelecekteki Cargo workspace yapılandırmasında (`Cargo.toml`) `license = "MIT OR Apache-2.0"` kullanılacaktır.
+- **Katkı Koşulu (Inbound = Outbound):** Aksi katkı sahibince açıkça belirtilmedikçe (Apache-2.0 Bölüm 5 anlamında), DPIssOff deposuna dahil edilmek üzere kasıtlı olarak gönderilen tüm katkılar ek şart veya kısıtlama olmaksızın aynı şekilde **`MIT OR Apache-2.0`** çift lisansı kapsamında sunulmuş kabul edilir. Hafif **Developer Certificate of Origin (`Signed-off-by`)** modeli planlanmaktadır.
+- **Güvenlik Açıkları:** Güvenlik açıklarını herkese açık GitHub issue'su olarak **açmayın**. Süreç için [docs/SECURITY.md](./docs/SECURITY.md#7-ölçülebilir-güvenlik-garantileri-ve-bildirim-politikası) bölümünü izleyin.
 - **Davranış Kuralları:** Teknik eleştiriler fikirlere ve koda yönelik olmalı, kişisel saldırı içermemelidir.

@@ -28,21 +28,21 @@ flowchart LR
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- | :--- | :---: |
 | `T-V2-0.1` | V2 mimari, kapsam, güvenlik, PoC ve test dokümanlarının oluşturulması | — | `docs/*.md` | Tüm `REQ-V2-*` | `ARCH-001`..`DOC-001` | Tüm 14 bulgu ve 14 `REM-*` kararlı, linkler tutarlı, `audit/` değişmemiş | SHA-256 + link denetimi | `S` (Tamamlandı) |
 | `T-V2-0.2` | V2 ADR setinin ve eski ADR kararlarının kayıt altına alınması | `T-V2-0.1` | `docs/adr/*.md` | Tüm `REQ-V2-*` | `ARCH-002`, `ARCH-003` | 11 eski ADR değerlendirilmiş, 9 V2 ADR yazılmış | Doküman inceleme | `XS` (Tamamlandı) |
-| `T-V2-0.3` | Açık lisans kararının (`OQ-08`) seçilmesi (`MIT OR Apache-2.0` vs `GPL-3.0-or-later`) | `T-V2-0.2` | `docs/adr/0008-*` | `REQ-V2-S08` | `ARCH-002` | Lisans kararı proje sahibi tarafından onaylanır | Karar kaydı (`G5`) | `XS` |
+| `T-V2-0.3` | Açık lisans kararının (`OQ-08`) seçilmesi (`MIT OR Apache-2.0`) | `T-V2-0.2` | `docs/adr/0008-*`, `LICENSE-MIT`, `LICENSE-APACHE`, `CONTRIBUTING.md` | `REQ-V2-S08` | `ARCH-002` | `MIT OR Apache-2.0` onaylandı, resmî lisans dosyaları ve katkı kuralı eklendi | Karar kaydı (`G5`) | `XS` (Tamamlandı) |
 
-### Phase 1 — Proof of Concept (Üretim Kodu Yok)
+### Phase 1 — Proof of Concept (Tamamlandı: `13 PASS`, `4 PARTIAL`, `0 FAIL`)
 | Task ID | Description | Dependencies | Affected files | Related requirements | Related findings | Acceptance criteria | Validation method | Estimated effort |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- | :--- | :---: |
-| `T-V2-1.1` | Launcher, Arch Discord wrapper, proxy kapsamı ve DNS PoC'ları | `T-V2-0.1` | İzole geçici PoC dizini + `docs/DISCORD_COMPATIBILITY.md` | `REQ-V2-F02`, `REQ-V2-F08`, `REQ-V2-F09` | `ISO-001`, `COMPAT-002` | `POC-01`, `POC-02`, `POC-09` gözlemleri kaydedilir | `POC-01`, `POC-02`, `POC-09` | `S` |
-| `T-V2-1.2` | Oturum yaşam döngüsü, çoklu oturum, kapanış ve PID reuse PoC'ları | `T-V2-0.1` | İzole geçici PoC dizini | `REQ-V2-F03`, `REQ-V2-F04`, `REQ-V2-F10`, `REQ-V2-I03` | `ARCH-001`, `REL-001` | `POC-03`, `POC-04`, `POC-14`, `POC-15` PASS | `POC-03`, `POC-04`, `POC-14`, `POC-15` | `S` |
-| `T-V2-1.3` | Proxy güvenliği, SSRF/rebinding, multi-UID `sock_diag` ve dual-stack PoC'ları | `T-V2-0.1` | İzole geçici PoC dizini (ve VM) | `REQ-V2-F05`, `REQ-V2-S02`, `REQ-V2-S03`, `REQ-V2-I02` | `SEC-001` | `POC-06`, `POC-07`, `POC-08` PASS | `POC-06`, `POC-07`, `POC-08` | `S` |
-| `T-V2-1.4` | Executor, half-close, server-first, timeout, kaynak bütçesi ve wire `tcpdump` PoC'ları | `T-V2-0.1` | İzole geçici PoC dizini + `netns` lab | `REQ-V2-F06`, `REQ-V2-F07`, `REQ-V2-S06`, `REQ-V2-I01` | `PROTO-001`, `PERF-001` | `POC-05`, `POC-10..13`, `POC-16`, `POC-17` PASS | `POC-05`, `POC-10..13`, `POC-16`, `POC-17` | `M` |
+| `T-V2-1.1` | Launcher, Chromium proxy kapsamı ve DNS PoC'ları | `T-V2-0.1` | `research/poc/{launcher_lifecycle,chromium_proxy_poc}.py` | `REQ-V2-F02`, `REQ-V2-F08`, `REQ-V2-F09` | `ISO-001`, `COMPAT-002` | `POC-01`/`02`/`09`: `systemd --user` + `Chromium 158` geçti; Discord/Electron M7'ye ertelendi (`PARTIAL`) | `POC-01`, `POC-02`, `POC-09` | `S` (Tamamlandı) |
+| `T-V2-1.2` | Oturum yaşam döngüsü, çoklu oturum, kapanış ve PID reuse PoC'ları | `T-V2-0.1` | `research/poc/{launcher_lifecycle,systemd_scope_poc,proxy_isolation}.py` | `REQ-V2-F03`, `REQ-V2-F04`, `REQ-V2-F10`, `REQ-V2-I03` | `ARCH-001`, `REL-001` | `POC-03`, `POC-04`, `POC-14`, `POC-15` gerçek hostta `PASS` | `POC-03`, `POC-04`, `POC-14`, `POC-15` | `S` (Tamamlandı) |
+| `T-V2-1.3` | Proxy güvenliği, SSRF/rebinding, multi-UID `sock_diag` ve dual-stack PoC'ları | `T-V2-0.1` | `research/poc/{security_access,ipv4_ipv6_dns}.py` | `REQ-V2-F05`, `REQ-V2-S02`, `REQ-V2-S03`, `REQ-V2-I02` | `SEC-001` | `POC-06`, `POC-08` `PASS`; `POC-07` `PARTIAL` (Alpha öncesi zorunlu VM kapısı) | `POC-06`, `POC-07`, `POC-08` | `S` (Tamamlandı) |
+| `T-V2-1.4` | Executor, half-close, server-first, timeout, Tokio `OQ-11` ve `netns` `tcpdump` PoC'ları | `T-V2-0.1` | `research/poc/{tcp_protocol,netns_lab_poc,rust_tokio_bench}` | `REQ-V2-F06`, `REQ-V2-F07`, `REQ-V2-S06`, `REQ-V2-I01` | `PROTO-001`, `PERF-001` | `POC-05`, `POC-10..13`, `POC-16`, `POC-17` gerçek hostta `PASS` | `POC-05`, `POC-10..13`, `POC-16`, `POC-17` | `M` (Tamamlandı) |
 
-### Phase 2 — Architecture Freeze
+### Phase 2 — Architecture Freeze (Tamamlandı — `GO`, `G6` Risk Kabulü Onaylandı)
 | Task ID | Description | Dependencies | Affected files | Related requirements | Related findings | Acceptance criteria | Validation method | Estimated effort |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- | :--- | :---: |
-| `T-V2-2.1` | PoC bulgularına göre V2 doküman ve ADR güncellemeleri (gerekirse) | `T-V2-1.1`..`1.4` | `docs/*.md`, `docs/adr/*.md` | Etkilenen `REQ-V2-*` | İlgili bulgular | PoC fail/uyumsuzluk varsa mimari notu kapatılır | Gözden geçirme | `XS` |
-| `T-V2-2.2` | `G1`–`G6` Freeze Kapıları onayı ve ADR'lerin `Accepted` statüsüne alınması | `T-V2-0.3`, `T-V2-2.1` | `docs/ARCHITECTURE_FREEZE.md` | Tümü | Tümü | `G1`–`G6` tümü `PASS` işaretlenir | Freeze kontrol listesi | `XS` |
+| `T-V2-2.1` | PoC bulgularına göre V2 doküman, güvenlik sözleşmesi, `TEST-V2-E01` ve ADR güncellemeleri | `T-V2-1.1`..`1.4` | `docs/*.md`, `docs/adr/*.md` | Tümü | Tümü | Çelişkiler giderilir, `TEST-V2-E01` revize edilir, ADR'ler güncellenir | Çapraz tutarlılık + link kontrolü | `XS` (Tamamlandı) |
+| `T-V2-2.2` | `OQ-08` (`MIT OR Apache-2.0`) kapanışı + `G6` kalan risk kabulü onayı | `T-V2-0.3`, `T-V2-2.1` | `docs/ARCHITECTURE_FREEZE.md`, `LICENSE-MIT`, `LICENSE-APACHE` | Tümü | Tümü | `OQ-08` ve `G6` proje sahibi tarafından onaylandı | Freeze kontrol listesi | `XS` (Tamamlandı) |
 
 ### Phase 3 — Core Implementation
 | Task ID | Description | Dependencies | Affected files | Related requirements | Related findings | Acceptance criteria | Validation method | Estimated effort |
@@ -73,12 +73,114 @@ flowchart LR
 | `T-V2-5.4` | Opsiyonel çok kullanıcılı VM doğrulaması (`UID 1000 vs 1001` `sock_diag`) | `T-V2-5.1` | `testkit/lab/vm/` | `REQ-V2-I02`, `REQ-V2-S02` | `SEC-001`, `TEST-001` | `TEST-V2-S02-VM` ek doğrulama raporu | `TEST-V2-S02-VM` | `S` |
 | `T-V2-5.5` | Performans ve kaynak bütçesi ölçümleri (`VmRSS`, `VmHWM`, FD, thread, CPU, throughput) | `T-V2-5.3` | `testkit/lab/` | `REQ-V2-S06` | `PERF-001` | `TEST-V2-P01..P05` hedefler içinde ölçülür | `TEST-V2-P01..P05` | `S` |
 
-### Phase 6 — MVP Release (`v0.1`)
+### Phase 6 — MVP Release (`v0.1`) & `Milestone 1–8` Uygulama Planı
 | Task ID | Description | Dependencies | Affected files | Related requirements | Related findings | Acceptance criteria | Validation method | Estimated effort |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- | :--- | :---: |
 | `T-V2-6.1` | Yerel Arch `PKGBUILD` (servis enable yok, `--frozen` build) | `T-V2-5.1..5.5` | `packaging/arch/PKGBUILD` | `REQ-V2-S01`, `REQ-V2-S08` | `SEC-003` | Temiz `makepkg` kurulum/kaldırma; sıfır sistem servisi/firewall değişimi | Yerel paket testi | `S` |
 | `T-V2-6.2` | Kullanıcı dokümantasyonu (`README.md`, TR/EN, dürüst Discord & UDP sınırları) | `T-V2-5.5` | `README.md`, kullanıcı rehberleri | `REQ-V2-S07` | `COMPAT-002`, `ISO-001` | Ölçülmemiş performans veya tam Discord desteği iddiası yok | Doküman denetimi | `S` |
-| `T-V2-6.3` | MVP (`v0.1`) Sürüm Kapısı & imzalı tag (`SHA256SUMS` + `.asc`/`.minisig`) | `T-V2-6.1`, `T-V2-6.2` | Release artefact'ları | Tüm `REQ-V2-*` | Tümü | Tüm MVP rootless testleri + `cargo deny` yeşil | MVP DoD kontrolü | `XS` |
+| `T-V2-6.3` | MVP (`v0.1`) Sürüm Kapısı & imzalı tag (`SHA256SUMS` + `.asc`/`.minisig`) | `T-V2-6.1`, `T-V2-6.2` | Release artefact'ları | Tüm `REQ-V2-*` | Tümü | Tüm MVP rootless testleri + zorunlu `TEST-V2-S02-VM` + `cargo deny` yeşil | MVP DoD kontrolü | `XS` |
+
+---
+
+## 3. Freeze Sonrası Kontrollü Uygulama Planı (`Milestone 1`–`Milestone 8`)
+
+> [!IMPORTANT]
+> **Uygulama Kapsam Sınırı:** Faz 3–6 implementasyonu standart güvenli ağ programlama temelleri (SOCKS5 `CONNECT`, bounded parsing, TCP relay, timeout, launcher, sentetik `testkit/lab`) ile sınırlıdır; operasyonel DPI etkisizleştirme mekanizmaları gerçek üçüncü taraf ISS/uygulama ağlarına karşı test edilmez.
+
+### Milestone 1 — Rust Workspace Foundation
+- **Goal:** 2-crate Cargo workspace (`dpissoff-core` + `dpissoff-cli`), derleme/lint disiplini ve test iskeletini kurmak (`T-V2-3.1`).
+- **Scope (Atomik Görevler):**
+  1. `T-V2-3.1a`: Mevcut `LICENSE-MIT` ve `LICENSE-APACHE` ile uyumlu kök `Cargo.toml` (`[workspace.package] license = "MIT OR Apache-2.0"`, `members = ["crates/dpissoff-core", "crates/dpissoff-cli"]`) + `rust-toolchain.toml` (`stable`).
+  2. `T-V2-3.1b`: `crates/dpissoff-core` (`#![forbid(unsafe_code)]`, sıfır I/O/Tokio, `license.workspace = true`) + `crates/dpissoff-cli` iskelet modülleri ve paylaşılan yapılandırılmış hata enum'ları (`CoreError`, `CliExitCode` `0..6`).
+  3. `T-V2-3.1c`: `deny.toml` (`advisories`, `licenses`, `bans = ["rustls", "openssl", "native-tls", "zbus", "libnftables"]`, `sources`), `.github/workflows/ci.yml` (`fmt`, `clippy --all-targets -- -D warnings`, `test --locked`, `cargo deny check`).
+  4. `T-V2-3.1d`: `fuzz/` iskeleti + sentetik test fixture dizini (`tests/fixtures/`, `pcap` yasağı) + rootless mock test yardımcıları.
+- **Dependencies:** `T-V2-2.2` (`OQ-08` tamamlandı; `G6` kalan risk kabulü ve branch merge onayı).
+- **Deliverables:** `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `deny.toml`, `crates/dpissoff-{core,cli}`, `fuzz/`, `.github/workflows/ci.yml`.
+- **Acceptance criteria:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace --locked`, `cargo deny check` sıfır uyarıyla geçer.
+- **Security requirements:** `REQ-V2-S04`, `REQ-V2-S08`, `#![forbid(unsafe_code)]` (`dpissoff-core`), `.unwrap()`/`.expect()` üretim kodunda yasak.
+- **Test requirements:** `TEST-V2-S09` + boş iskelet derleme/smoke testleri.
+- **Suggested Git branch:** `feature/workspace-foundation` *(develop üzerinden)*.
+- **Definition of Done:** CI kapısı yeşil, yasaklı crate'ler `deny.toml` ile engelli, branch `develop`'a merge edilebilir durumda.
+
+### Milestone 2 — Configuration and Session Model
+- **Goal:** Tip güvenli TOML config/profil doğrulaması, oturum ID üretimi, güvenli tmpfs metadata (`0700`/`0600`) ve kaynak bütçesi yapısını kurmak (`T-V2-3.4`, `T-V2-4.2` ön yapısı).
+- **Scope:** `config.rs` (`config.toml` + `profiles/<name>.toml` doğrulama), `session.rs` (`SessionMetadata`, `O_CREAT|O_EXCL`/temp+rename atomik yazım, izin kontrolü `mode & 0o022`, `RLIMIT_NOFILE` tavan hesabı).
+- **Dependencies:** Milestone 1.
+- **Deliverables:** `crates/dpissoff-core/src/config.rs`, `crates/dpissoff-cli/src/session.rs`, `fuzz/fuzz_targets/config_toml.rs`.
+- **Acceptance criteria:** Geçersiz `exec`/loopback dışı bind IP/bilinmeyen strateji `exit 5` döner; `0700`/`0600` izinleri sağlanır; `RLIMIT_NOFILE` düşükse `max_connections` güvenli düşürülür.
+- **Security requirements:** `REQ-V2-F01`, `REQ-V2-S02`, `REQ-V2-S05`, `REQ-V2-S06`.
+- **Test requirements:** `TEST-V2-U04`, `TEST-V2-F03`, `TEST-V2-I06`, `TEST-V2-I08`.
+- **Suggested Git branch:** `feature/config-session-model`.
+- **Definition of Done:** Tüm birim ve fuzz testleri sıfır panic, `cargo deny check` yeşil.
+
+### Milestone 3 — Local Protocol Foundation
+- **Goal:** Saf parser'lar, SSRF/port/DNS rebinding koruma politikaları ve `NETLINK_SOCK_DIAG` fail-closed erişim kontrolünü kurmak (`T-V2-3.2`, `T-V2-3.3`, `T-V2-3.5`).
+- **Scope:** `tls.rs` (`16 KiB` SNI/ECH), `http.rs` (`Host`), `socks5.rs` (`NO AUTH` + `CONNECT`, `0x07` reddi), `ssrf.rs` (`::ffff:` unwrap + CIDR + port allowlist), `domain.rs`, `strategy.rs`, `resolver.rs` (tek `getaddrinfo` + `Semaphore(16)`), `sys/sock_diag.rs` (`NETLINK_SOCK_DIAG` + `/proc/net/tcp{,6}` fallback) ve local mock sunucular.
+- **Dependencies:** Milestone 2.
+- **Deliverables:** `dpissoff-core` parser/policy modülleri, 3 protokol fuzz hedefi, `proxy.rs`, `resolver.rs`, `sys/sock_diag.rs`.
+- **Acceptance criteria:** Ephemeral `:0` v4/v6 bind çalışır; özel IP/`::ffff:`/izin-dışı port `0x02` döner; DNS rebinding tek çözümleme ile engellenir; `sock_diag` hata durumunda bağlantıyı fail-closed kapatır.
+- **Security requirements:** `REQ-V2-S02`, `REQ-V2-S03`, `REQ-V2-I02`, `// SAFETY:` yalnızca `sys/sock_diag.rs` içinde.
+- **Test requirements:** `TEST-V2-U01..U03`, `TEST-V2-U05..U06`, `TEST-V2-F01..F04`, `TEST-V2-I01`, `TEST-V2-S02..S04`.
+- **Suggested Git branch:** `feature/local-socks5-protocol`.
+- **Definition of Done:** 4 `cargo-fuzz` hedefi corpus üzerinde 0 panic; tüm SSRF/UID/parser entegrasyon testleri yeşil.
+
+### Milestone 4 — TCP Relay and Reliability
+- **Goal:** Çift yönlü standart TCP relay, `tlsrec`/`split` yazma planı, `select!` server-speaks-first, backpressure, kotalar ve 6 zaman aşımını implemente etmek (`T-V2-3.6`, `T-V2-3.7`).
+- **Scope:** `executor.rs` (`16 KiB` peek + relay öncesi `drop()`, `tlsrec`/`split` + `TCP_NODELAY`, parse hatası/peek timeout `fail-open`, `half_close_timeout = 30s`, `idle_timeout = 300s`, `max_connections`/`max_handshakes=64`, graceful shutdown `1 s` drain), `sys/sockopt.rs`, `testkit/lab` + `testkit/dpi-sim`.
+- **Dependencies:** Milestone 3.
+- **Deliverables:** `crates/dpissoff-cli/src/{executor.rs,sys/sockopt.rs}`, `testkit/lab/*`, `testkit/dpi-sim/*`.
+- **Acceptance criteria:** Half-close `0` kayıp / `0` FD sızıntısı; server-first `< 50 ms`; parse hatasında SHA-256 özdeş fail-open; `tokio` `current_thread` + `max_blocking_threads(16)` korunur.
+- **Security requirements:** `REQ-V2-F06`, `REQ-V2-F07`, `REQ-V2-S06`.
+- **Test requirements:** `TEST-V2-I02..I03`, `TEST-V2-S07`, `TEST-V2-E01` (revize), `TEST-V2-E02`, `TEST-V2-E04`.
+- **Suggested Git branch:** `feature/tcp-relay-reliability`.
+- **Definition of Done:** Rootless `netns` + `dpi-sim` testleri yeşil; sıfır FD sızıntısı.
+
+### Milestone 5 — Launcher and Lifecycle
+- **Goal:** Shell'siz uygulama başlatma, `systemd --user --scope --slice=app.slice`, single-instance tespiti, `pidfd` + `cgroup.events` ve çökme kurtarmasını kurmak (`T-V2-4.1`, `T-V2-4.2`).
+- **Scope:** `launcher.rs` (`argv` + `--` sınırı, `--proxy-server` yalnız `kind="chromium"`, `ALL_PROXY` yok, `canonicalize`+`cmdline`+`lockfile` → `exit 6`), `sys/pidfd.rs` (`pidfd_open`, `/proc/<pid>/stat` start-time), stale JSON budama, çoklu oturum bağımsızlığı.
+- **Dependencies:** Milestone 4.
+- **Deliverables:** `crates/dpissoff-cli/src/{launcher.rs,sys/pidfd.rs}` ve yaşam döngüsü entegrasyon testleri.
+- **Acceptance criteria:** Alt süreçler `app.slice` altında kalır; son alt süreç çıkınca scope temizlenir; `SIGKILL` sonrası `start_time` uyumsuzluğunda sahte sinyal atılmaz.
+- **Security requirements:** `REQ-V2-F02`, `REQ-V2-F09`, `REQ-V2-F10`, `REQ-V2-I01`, `REQ-V2-I03`, `REQ-V2-S05`.
+- **Test requirements:** `TEST-V2-I05`, `TEST-V2-E03`, `TEST-V2-E05..E06`, `TEST-V2-S05..S06`, `TEST-V2-R01..R05`.
+- **Suggested Git branch:** `feature/launcher-lifecycle`.
+- **Definition of Done:** `SIGTERM`/`SIGINT`/`SIGKILL` senaryoları ve multi-session testleri `0` artıkla geçer.
+
+### Milestone 6 — CLI Integration
+- **Goal:** Tüm `dpissoff` CLI alt komutlarını, deterministik çıkış kodlarını (`0`–`6`), `--json`/`--detach`/`--redact` desteğini ve gizlilik korumalı loglamayı tamamlamak (`T-V2-4.3`, `T-V2-4.4`, `T-V2-4.5`).
+- **Scope:** `main.rs` (`euid == 0` kontrolü), `cli.rs` (`run`, `stop`, `status`, `profile`, `doctor`), `doctor.rs` (salt-okunur tanı), `log.rs` (`INFO` domain/IP'siz, `DEBUG` uyarısı, secret yasağı, `--redact`), `packaging/profiles/discord.toml`.
+- **Dependencies:** Milestone 5.
+- **Deliverables:** Tam `dpissoff` ikilisi (`dpissoff-cli`), `packaging/profiles/discord.toml`.
+- **Acceptance criteria:** `euid == 0` deterministik `exit 1`; tüm komutlar & `0`–`6` çıkış kodları ve `--json` sözleşmesi geçer; loglarda hassas veri yok.
+- **Security requirements:** `REQ-V2-S01`, `REQ-V2-S04`, `REQ-V2-S07`, `REQ-V2-F11`.
+- **Test requirements:** `TEST-V2-S01`, `TEST-V2-S08`, `TEST-V2-I04`, `TEST-V2-I07`.
+- **Suggested Git branch:** `feature/cli-integration`.
+- **Definition of Done:** Tüm CLI, log gizlilik ve profil doğrulama testleri yeşil.
+
+### Milestone 7 — Security and Application Validation (Alpha Exit Gate)
+- **Goal:** Alpha öncesi zorunlu çok kullanıcılı `POC-07` VM güvenlik doğrulamasını, ertelenen `POC-01`/`02`/`09` uygulama uyumluluk kontrollerini ve tam `dpissoff-cli` performans benchmarklarını gerçekleştirmek (`T-V2-5.1..T-V2-5.5`).
+- **Scope:**
+  - **Zorunlu Alpha Güvenlik Kapısı:** İzole VM içinde `UID 1001 vs UID 1000` + `hidepid=2` + `/proc` fallback testi (`TEST-V2-S02-VM`).
+  - **Ertelenen Uygulama Entegrasyonu:** `/usr/bin/discord` wrapper incelemesi (`POC-01`), Discord Electron/Node/updater/UDP gözlemi (`POC-02`) ve Electron async DNS kontrolü (`POC-09`) — kontrollü yerel/izinli ortamda.
+  - **Üretim Performans & Çökme Testleri:** `TEST-V2-P01..P05` (`256` & `1024` bağlantı, `VmHWM`, `FD_base` gerçek farkı, `100 Mbit/s` CPU) + `TEST-V2-R01..R05`.
+- **Dependencies:** Milestone 6.
+- **Deliverables:** `TEST-V2-S02-VM` raporu, `TEST-V2-P01..P05` üretim benchmark raporu, güncellenmiş `DISCORD_COMPATIBILITY.md`.
+- **Acceptance criteria:** `UID 1001` bağlantıları %100 fail-closed düşer; `hidepid=2` davranışı doğrulanır; üretim RSS/FD/thread bütçeleri tutturulur; `DISCORD_COMPATIBILITY.md` ölçülmemiş hiçbir özelliği desteklenmiş göstermez.
+- **Security requirements:** `REQ-V2-I02`, `REQ-V2-S01..S09` ve `SECURITY.md` §6 tümü doğrulanır.
+- **Test requirements:** `TEST-V2-S01..S09`, `TEST-V2-S02-VM`, `TEST-V2-R01..R05`, `TEST-V2-E01..E06`, `TEST-V2-P01..P05`.
+- **Suggested Git branch:** `feature/security-app-validation`.
+- **Definition of Done:** Alpha öncesi zorunlu multi-UID VM güvenlik kapısı geçti; tüm performans/uyumluluk sınırlamaları doğrulandı.
+
+### Milestone 8 — Release Readiness
+- **Goal:** `v0.1.0` MVP sürümünü kabul testleri, bağımlılık/lisans denetimi, Arch `PKGBUILD` ve dürüst kullanıcı dokümantasyonuyla yayına hazırlamak (`T-V2-6.1..T-V2-6.3`).
+- **Scope:** `packaging/arch/PKGBUILD` (`--frozen`, servis yok), `README.md` TR/EN + bilinen sınırlar, son `cargo deny check`, `SHA256SUMS` & imzalama kontrol listesi *(sürüm etiketi ancak kullanıcı release onayıyla basılır)*.
+- **Dependencies:** Milestone 7.
+- **Deliverables:** `packaging/arch/PKGBUILD`, release dokümantasyonu ve release kapısı raporu.
+- **Acceptance criteria:** Tüm Milestone 1–7 test kapıları yeşil; `cargo deny` 0 ihlal; lisans dosyası & telif bilgisi tutarlı; `clean makepkg` geçer.
+- **Security requirements:** `REQ-V2-S08`, `SECURITY.md` bildirim kanalı aktif, release artefact'larında hassas veri/`pcap` sıfır.
+- **Test requirements:** Tam MVP DoD doğrulama koşumu + temiz `makepkg` kurulum/kaldırma testi.
+- **Suggested Git branch:** `release/v0.1.0` *(yalnız kullanıcı release onayıyla `main`+`develop` birleşimi)*.
+- **Definition of Done:** Production Release Readiness kapısı **`GO`**, kullanıcı onayıyla yayıma hazır.
 
 ### Phase 7 — Future Architecture (MVP Sonrası)
 | Task ID | Description | Dependencies | Affected files | Related requirements | Related findings | Acceptance criteria | Validation method | Estimated effort |

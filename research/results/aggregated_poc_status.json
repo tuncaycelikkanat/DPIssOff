@@ -1,0 +1,477 @@
+{
+  "schema_version": 1,
+  "counts": {
+    "PASS": 13,
+    "PARTIAL": 4,
+    "FAIL": 0,
+    "BLOCKED": 0,
+    "NOT RUN": 0
+  },
+  "total_pocs": 17,
+  "pocs": {
+    "POC-01": {
+      "poc_id": "POC-01",
+      "title": "Rootless Launcher, Env Scope & systemd app.slice",
+      "required_checks": [
+        "argv_metachar_literal_preserved",
+        "no_all_proxy_env_leak",
+        "canonicalize_and_lockfile_single_instance_exit6",
+        "systemd_user_scope_app_slice",
+        "usr_bin_discord_wrapper_inspection"
+      ],
+      "passed_checks": [
+        "argv_metachar_literal_preserved",
+        "no_all_proxy_env_leak",
+        "canonicalize_and_lockfile_single_instance_exit6",
+        "systemd_user_scope_app_slice"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [
+        "usr_bin_discord_wrapper_inspection"
+      ],
+      "evidence_references": [
+        "research/results/launcher_lifecycle.json",
+        "research/results/systemd_scope_poc.json"
+      ],
+      "environment": "host",
+      "final_status": "PARTIAL",
+      "remaining_limitations": [
+        "/usr/bin/discord not installed on host; wrapper tested via synthetic executable/symlink."
+      ]
+    },
+    "POC-02": {
+      "poc_id": "POC-02",
+      "title": "App Proxy Routing Split (Chromium vs Node/UDP)",
+      "required_checks": [
+        "synthetic_chromium_socks5_routing",
+        "synthetic_node_tcp_bypass",
+        "synthetic_native_udp_bypass",
+        "real_chromium_proxy_server",
+        "live_discord_client"
+      ],
+      "passed_checks": [
+        "synthetic_chromium_socks5_routing",
+        "synthetic_node_tcp_bypass",
+        "synthetic_native_udp_bypass",
+        "real_chromium_proxy_server"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [
+        "live_discord_client"
+      ],
+      "evidence_references": [
+        "research/results/proxy_isolation.json",
+        "research/results/chromium_proxy_poc.json"
+      ],
+      "environment": "host",
+      "final_status": "PARTIAL",
+      "remaining_limitations": [
+        "Closed-source Discord/Electron client not installed; Chromium --proxy-server verified with local HTTP only."
+      ]
+    },
+    "POC-03": {
+      "poc_id": "POC-03",
+      "title": "Session Lifecycle Tracking (pidfd + systemd cgroup.events)",
+      "required_checks": [
+        "parent_start_time_recorded",
+        "parent_pidfd_signaled_exit",
+        "child_survived_parent_exit",
+        "child_pidfd_signaled_exit",
+        "systemd_cgroup_events_cleanup"
+      ],
+      "passed_checks": [
+        "parent_start_time_recorded",
+        "parent_pidfd_signaled_exit",
+        "child_survived_parent_exit",
+        "child_pidfd_signaled_exit",
+        "systemd_cgroup_events_cleanup"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [],
+      "evidence_references": [
+        "research/results/launcher_lifecycle.json",
+        "research/results/systemd_scope_poc.json"
+      ],
+      "environment": "host",
+      "final_status": "PASS",
+      "remaining_limitations": []
+    },
+    "POC-04": {
+      "poc_id": "POC-04",
+      "title": "Concurrent Multi-Session Isolation & Quotas",
+      "required_checks": [
+        "distinct_ephemeral_ports",
+        "zero_profile_crosstalk",
+        "quota_enforced_when_full",
+        "unsupported_cmds_0x07",
+        "session_c_healthy_after_a_stopped"
+      ],
+      "passed_checks": [
+        "distinct_ephemeral_ports",
+        "zero_profile_crosstalk",
+        "quota_enforced_when_full",
+        "unsupported_cmds_0x07",
+        "session_c_healthy_after_a_stopped"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [],
+      "evidence_references": [
+        "research/results/proxy_isolation.json"
+      ],
+      "environment": "host",
+      "final_status": "PASS",
+      "remaining_limitations": [
+        "Validated using Python asyncio test proxy harness on loopback."
+      ]
+    },
+    "POC-05": {
+      "poc_id": "POC-05",
+      "title": "Unselected App Non-Interference & netns Selectivity",
+      "required_checks": [
+        "loopback_app_a_via_proxy_a",
+        "loopback_app_b_unselected_direct",
+        "loopback_app_c_via_proxy_c",
+        "no_global_proxy_env_set",
+        "isolated_netns_selectivity"
+      ],
+      "passed_checks": [
+        "loopback_app_a_via_proxy_a",
+        "loopback_app_b_unselected_direct",
+        "loopback_app_c_via_proxy_c",
+        "no_global_proxy_env_set",
+        "isolated_netns_selectivity"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [],
+      "evidence_references": [
+        "research/results/proxy_isolation.json",
+        "research/results/netns_lab_poc.json"
+      ],
+      "environment": "host",
+      "final_status": "PASS",
+      "remaining_limitations": []
+    },
+    "POC-06": {
+      "poc_id": "POC-06",
+      "title": "SSRF CIDR Filter, ::ffff Unwrap & DNS Rebinding Guard",
+      "required_checks": [
+        "all_ssrf_rejected_0x02",
+        "flip_rebind_single_resolver_call",
+        "flip_rebind_connected_to_first_ip_only",
+        "proxy_survived_malformed_socks5"
+      ],
+      "passed_checks": [
+        "all_ssrf_rejected_0x02",
+        "flip_rebind_single_resolver_call",
+        "flip_rebind_connected_to_first_ip_only",
+        "proxy_survived_malformed_socks5"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [],
+      "evidence_references": [
+        "research/results/security_access.json"
+      ],
+      "environment": "host",
+      "final_status": "PASS",
+      "remaining_limitations": [
+        "Uses mock DNS resolver and loopback test harness."
+      ]
+    },
+    "POC-07": {
+      "poc_id": "POC-07",
+      "title": "NETLINK_SOCK_DIAG Cross-UID Boundary & Same-UID Limit",
+      "required_checks": [
+        "sock_diag_and_proc_ipv4",
+        "sock_diag_and_proc_ipv6",
+        "fail_closed_on_lookup_failure",
+        "same_uid_boundary_confirmed",
+        "cross_user_multi_uid_vm_tested"
+      ],
+      "passed_checks": [
+        "sock_diag_and_proc_ipv4",
+        "sock_diag_and_proc_ipv6",
+        "fail_closed_on_lookup_failure",
+        "same_uid_boundary_confirmed"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [
+        "cross_user_multi_uid_vm_tested"
+      ],
+      "evidence_references": [
+        "research/results/security_access.json"
+      ],
+      "environment": "host",
+      "final_status": "PARTIAL",
+      "remaining_limitations": [
+        "Single-user host lacks UID 1001 vs UID 1000 + hidepid=2 VM; same-UID /proc port discovery risk empirically confirmed."
+      ]
+    },
+    "POC-08": {
+      "poc_id": "POC-08",
+      "title": "IPv4 / IPv6 Dual-Stack Parity",
+      "required_checks": [
+        "dual_stack_v4_v6_combinations",
+        "ipv4_mapped_v6_canonicalized"
+      ],
+      "passed_checks": [
+        "dual_stack_v4_v6_combinations",
+        "ipv4_mapped_v6_canonicalized"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [],
+      "evidence_references": [
+        "research/results/ipv4_ipv6_dns.json"
+      ],
+      "environment": "host",
+      "final_status": "PASS",
+      "remaining_limitations": [
+        "Validated on loopback interfaces (127.0.0.1 and ::1)."
+      ]
+    },
+    "POC-09": {
+      "poc_id": "POC-09",
+      "title": "Remote DNS ATYP 0x03 Delegation & Guardrails (OQ-12)",
+      "required_checks": [
+        "mock_valid_domain_echo_ok",
+        "nxdomain_reply_0x04",
+        "dns_timeout_reply_0x04",
+        "multi_ip_with_private_rejected_0x02",
+        "multi_ip_all_validated",
+        "invalid_non_ascii_hostname_rejected",
+        "real_chromium_delegated_dns_atyp_0x03",
+        "real_electron_async_dns"
+      ],
+      "passed_checks": [
+        "mock_valid_domain_echo_ok",
+        "nxdomain_reply_0x04",
+        "dns_timeout_reply_0x04",
+        "multi_ip_with_private_rejected_0x02",
+        "multi_ip_all_validated",
+        "invalid_non_ascii_hostname_rejected",
+        "real_chromium_delegated_dns_atyp_0x03"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [
+        "real_electron_async_dns"
+      ],
+      "evidence_references": [
+        "research/results/ipv4_ipv6_dns.json",
+        "research/results/chromium_proxy_poc.json"
+      ],
+      "environment": "host",
+      "final_status": "PARTIAL",
+      "remaining_limitations": [
+        "Electron async DNS UDP/53 leak check pending Electron/Discord client test."
+      ]
+    },
+    "POC-10": {
+      "poc_id": "POC-10",
+      "title": "TCP Half-Close (SHUT_WR) & Timeout Reap",
+      "required_checks": [
+        "half_close_4k_intact",
+        "stalled_half_close_reap_in_bounds",
+        "zero_fd_leak"
+      ],
+      "passed_checks": [
+        "half_close_4k_intact",
+        "stalled_half_close_reap_in_bounds",
+        "zero_fd_leak"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [],
+      "evidence_references": [
+        "research/results/tcp_protocol.json"
+      ],
+      "environment": "host",
+      "final_status": "PASS",
+      "remaining_limitations": [
+        "Validated with scaled 0.35s test half_close_timeout."
+      ]
+    },
+    "POC-11": {
+      "poc_id": "POC-11",
+      "title": "Server-Speaks-First Immediate Fastpath",
+      "required_checks": [
+        "banner_received",
+        "first_byte_latency_under_50ms",
+        "bidirectional_after_banner_ok",
+        "fastpath_counter_eq_1"
+      ],
+      "passed_checks": [
+        "banner_received",
+        "first_byte_latency_under_50ms",
+        "bidirectional_after_banner_ok",
+        "fastpath_counter_eq_1"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [],
+      "evidence_references": [
+        "research/results/tcp_protocol.json"
+      ],
+      "environment": "host",
+      "final_status": "PASS",
+      "remaining_limitations": []
+    },
+    "POC-12": {
+      "poc_id": "POC-12",
+      "title": "Connection Timeouts, Partial R/W, Backpressure & RST",
+      "required_checks": [
+        "handshake_timeout_closed",
+        "upstream_refused_0x05",
+        "partial_rw_intact",
+        "backpressure_256k_bytes",
+        "tcp_rst_handled",
+        "idle_timeout_closed",
+        "zero_fd_leak"
+      ],
+      "passed_checks": [
+        "handshake_timeout_closed",
+        "upstream_refused_0x05",
+        "partial_rw_intact",
+        "backpressure_256k_bytes",
+        "tcp_rst_handled",
+        "idle_timeout_closed",
+        "zero_fd_leak"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [],
+      "evidence_references": [
+        "research/results/tcp_protocol.json"
+      ],
+      "environment": "host",
+      "final_status": "PASS",
+      "remaining_limitations": [
+        "Uses scaled short timeouts on loopback mock blackhole/RST servers."
+      ]
+    },
+    "POC-13": {
+      "poc_id": "POC-13",
+      "title": "Performance, RSS, FD Scaling & max_blocking_threads(16) (OQ-11)",
+      "required_checks": [
+        "python_asyncio_256_conns",
+        "rust_std_baseline_measured",
+        "rust_tokio_256_of_256_conns",
+        "rust_tokio_max_blocking_threads_16",
+        "rust_tokio_rss_within_targets",
+        "rust_tokio_fd_cleanup"
+      ],
+      "passed_checks": [
+        "python_asyncio_256_conns",
+        "rust_std_baseline_measured",
+        "rust_tokio_256_of_256_conns",
+        "rust_tokio_max_blocking_threads_16",
+        "rust_tokio_rss_within_targets",
+        "rust_tokio_fd_cleanup"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [],
+      "evidence_references": [
+        "research/results/performance_limits.json",
+        "research/results/host/rust_std_bench.json",
+        "research/results/host/rust_tokio_bench.json"
+      ],
+      "environment": "host",
+      "final_status": "PASS",
+      "remaining_limitations": [
+        "Comparison baseline rust_std_bench (thread-per-conn) reached only 169/256 connections (508 OS threads), confirming Tokio current_thread + Semaphore is required."
+      ]
+    },
+    "POC-14": {
+      "poc_id": "POC-14",
+      "title": "Graceful Shutdown (SIGINT/SIGTERM) & Runtime Permissions",
+      "required_checks": [
+        "sigint_graceful_cleanup_0700_0600",
+        "sigterm_graceful_cleanup_0700_0600"
+      ],
+      "passed_checks": [
+        "sigint_graceful_cleanup_0700_0600",
+        "sigterm_graceful_cleanup_0700_0600"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [],
+      "evidence_references": [
+        "research/results/launcher_lifecycle.json"
+      ],
+      "environment": "host",
+      "final_status": "PASS",
+      "remaining_limitations": []
+    },
+    "POC-15": {
+      "poc_id": "POC-15",
+      "title": "Crash Recovery (SIGKILL), Stale Pruning & PID-Reuse Safety",
+      "required_checks": [
+        "sigkill_listener_closed",
+        "other_session_unaffected",
+        "stale_and_pid_reuse_pruned_safely",
+        "partial_startup_rejection_clean",
+        "fresh_session_restart_ok"
+      ],
+      "passed_checks": [
+        "sigkill_listener_closed",
+        "other_session_unaffected",
+        "stale_and_pid_reuse_pruned_safely",
+        "partial_startup_rejection_clean",
+        "fresh_session_restart_ok"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [],
+      "evidence_references": [
+        "research/results/launcher_lifecycle.json"
+      ],
+      "environment": "host",
+      "final_status": "PASS",
+      "remaining_limitations": []
+    },
+    "POC-16": {
+      "poc_id": "POC-16",
+      "title": "Bounded <=16 KiB Parser & Fail-Open Binary Relay",
+      "required_checks": [
+        "synthetic_tls_sni_ok",
+        "synthetic_http_host_ok",
+        "oversized_16kib_bounded",
+        "malformed_200_zero_exceptions",
+        "fail_open_binary_sha256_match"
+      ],
+      "passed_checks": [
+        "synthetic_tls_sni_ok",
+        "synthetic_http_host_ok",
+        "oversized_16kib_bounded",
+        "malformed_200_zero_exceptions",
+        "fail_open_binary_sha256_match"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [],
+      "evidence_references": [
+        "research/results/tcp_protocol.json"
+      ],
+      "environment": "host",
+      "final_status": "PASS",
+      "remaining_limitations": [
+        "Synthetic inputs only; NOT a proof of ISP DPI evasion efficacy."
+      ]
+    },
+    "POC-17": {
+      "poc_id": "POC-17",
+      "title": "Isolated netns TCP & tcpdump Wire Observation",
+      "required_checks": [
+        "unshare_userns_netns_lo_up",
+        "inner_tcp_poc10_poc11_pass",
+        "tcpdump_wire_capture"
+      ],
+      "passed_checks": [
+        "unshare_userns_netns_lo_up",
+        "inner_tcp_poc10_poc11_pass",
+        "tcpdump_wire_capture"
+      ],
+      "failed_checks": [],
+      "blocked_checks": [],
+      "evidence_references": [
+        "research/results/netns_lab_poc.json",
+        "research/results/tcp_protocol.json"
+      ],
+      "environment": "host",
+      "final_status": "PASS",
+      "remaining_limitations": []
+    }
+  }
+}

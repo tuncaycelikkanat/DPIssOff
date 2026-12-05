@@ -20,11 +20,13 @@
 ## Security implications
 `NETLINK_SOCK_DIAG` yalnız `UID` sınırıdır; uygulama kimliği değildir. Aynı UID içinde zararlı kod varsa hasar yalnızca SSRF ve port allowlist ile sınırlandırılabilir.
 
-## Validation requirements
-- `POC-06` (SSRF, `::ffff:127.0.0.1`, DNS rebinding), `POC-07` (multi-UID `UID 1000 vs 1001` & `hidepid=2` VM).
+## Experimental Evidence, Limitations & Dependencies
+- **Deneysel Kanıt:** `POC-06` (`PASS` — tüm SSRF CIDR, `::ffff:127.0.0.1`, port `22`, DNS rebinding `0x02` reddi ve tek resolver çağrısı) ve `POC-07` (`PARTIAL` — `NETLINK_SOCK_DIAG` v4/v6, `/proc` fallback, fail-closed ve aynı-UID `/proc/net/tcp` keşif sınırı).
+- **Bilinen Sınırlamalar:** Gerçek çok kullanıcılı (`UID 1001 vs UID 1000` ve `hidepid=2`) VM doğrulaması henüz yapılmamıştır (**Alpha öncesi zorunlu güvenlik kapısı: `TEST-V2-S02-VM`**); aynı-UID süreç izolasyonu garanti edilmez (`SECURITY.md` §6).
+- **Bağımlılıklar & Geçerlilik Kapsamı:** MVP (`v0.1`) yerel loopback proxy katmanı için geçerlidir.
 
 ## Status
-**PROPOSED** — `POC-06` ve `POC-07` doğrulamasını bekler.
+**ACCEPTED WITH LIMITATIONS** — SSRF ve same-UID sınırları doğrulandı (`POC-06` `PASS`); cross-UID koruması Alpha öncesi zorunlu VM testine (`POC-07` / `TEST-V2-S02-VM`) bağlıdır.
 
 ## Supersedes
 None (New Architecture V2 ADR; addresses `SEC-001` and audit §6.1).

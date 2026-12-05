@@ -1,0 +1,37 @@
+{
+  "suite": "systemd_scope_poc",
+  "status": "PASS",
+  "checks": {
+    "in_app_slice": true,
+    "child_inherited_same_scope": true,
+    "populated_while_alive": "1",
+    "child_alive_after_parent_exit": true,
+    "populated_right_after_parent_exit": "1",
+    "populated_after_exit_or_collected": "collected",
+    "cleanup_elapsed_ms": 2111.28,
+    "cleanup_poll_timeout_ms": 6000,
+    "remaining_pids_on_timeout": [],
+    "independent_scope_b_unaffected": true,
+    "cgroup_depth_levels": 5
+  },
+  "pocs": {
+    "POC-01": {
+      "status": "PASS"
+    },
+    "POC-03": {
+      "status": "PASS"
+    }
+  },
+  "environment": {
+    "kind": "host",
+    "kernel": "7.3.6-zen1-2-zen",
+    "arch": "x86_64",
+    "cpu_count": 18,
+    "python_version": "3.14.10",
+    "rust_installed": true,
+    "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "systemd_user_available": true,
+    "userns_available": true,
+    "chromium_available": true
+  }
+}
