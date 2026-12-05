@@ -160,3 +160,71 @@ pub(crate) fn opt_string(
         }
     }
 }
+
+/// Extracts an optional string array field, enforcing element count and string types.
+pub(crate) fn opt_string_vec(
+    table: &Table<'_>,
+    key: &str,
+    max_items: usize,
+    make_err: fn(String) -> CoreError,
+) -> CoreResult<Option<Vec<String>>> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(val) => {
+            let arr = val
+                .as_array()
+                .ok_or_else(|| make_err(format!("field '{key}' must be an array of strings")))?;
+            if arr.len() > max_items {
+                return Err(make_err(format!(
+                    "field '{key}' exceeds maximum item limit of {max_items}"
+                )));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| make_err(format!("all items in '{key}' must be strings")))?;
+                if has_control_chars(s) {
+                    return Err(make_err(format!(
+                        "items in '{key}' must not contain control characters"
+                    )));
+                }
+                out.push(s.to_owned());
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+/// Extracts an optional `u16` array field, enforcing element count and integer range.
+pub(crate) fn opt_u16_vec(
+    table: &Table<'_>,
+    key: &str,
+    max_items: usize,
+    make_err: fn(String) -> CoreError,
+) -> CoreResult<Option<Vec<u16>>> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(val) => {
+            let arr = val
+                .as_array()
+                .ok_or_else(|| make_err(format!("field '{key}' must be an array of integers")))?;
+            if arr.len() > max_items {
+                return Err(make_err(format!(
+                    "field '{key}' exceeds maximum item limit of {max_items}"
+                )));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let raw = item
+                    .as_integer()
+                    .ok_or_else(|| make_err(format!("all items in '{key}' must be integers")))?;
+                let port = u16::try_from(raw).map_err(|_| {
+                    make_err(format!("integer item in '{key}' is out of u16 range"))
+                })?;
+                out.push(port);
+            }
+            Ok(Some(out))
+        }
+    }
+}
