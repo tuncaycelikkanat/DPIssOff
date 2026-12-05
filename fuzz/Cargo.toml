@@ -1,0 +1,6 @@
+# Standalone fuzz workspace intentionally isolated from the stable workspace.
+# Real `cargo-fuzz` targets (config_toml, tls_client_hello, http_request, socks5_request)
+# will be added in Milestones 2 and 3 when the corresponding parsers are implemented.
+[workspace]
+resolver = "3"
+members = []
