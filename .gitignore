@@ -1,0 +1,71 @@
+# === Rust / Cargo ===
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+# Cargo.lock bilinçli olarak korunur (reproducible builds & --locked CI)
+
+# === IDE ve Editörler ===
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.zed/
+.DS_Store
+
+# === Geçici Dosyalar ve Loglar ===
+*.tmp
+*.temp
+*.bak
+*.orig
+*.log
+/logs/
+
+# === Ortam Değişkenleri ve Yerel Yapılandırmalar ===
+.env
+.env.*
+!.env.example
+config.local.toml
+*.local.toml
+
+# === Kimlik Bilgileri ve Özel Anahtarlar ===
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.asc
+*.minisig
+*secrets*
+!docs/SECURITY.md
+!docs/THREAT_MODEL.md
+
+# === Ağ Yakalamaları (Gerçek trafik asla repoya girmez) ===
+*.pcap
+*.pcapng
+*.cap
+
+# === PoC Geçici Çıktıları ve Yerel Benchmarklar ===
+# Tekrar üretilebilir PoC kaynak kodları korunur; yalnızca geçici çıktı/raporlar yok sayılır
+*.poc-out
+*.bench-out
+/tmp-poc/
+benchmark-results/
+criterion/
+
+# === Core Dumps ===
+core
+core.*
+*.core
+vgcore.*
+
+# === Arch Linux Paketleme ve Dağıtım Çıktıları ===
+packaging/arch/pkg/
+packaging/arch/src/
+*.pkg.tar.zst
+*.pkg.tar.xz
+*.pkg.tar.gz
+*.src.tar.gz
+/dist/
+/out/
