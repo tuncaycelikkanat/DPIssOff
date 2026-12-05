@@ -146,7 +146,7 @@ impl RuntimeStore {
         let json = metadata.to_json_pretty()?;
         self.ensure_layout()?;
 
-        let target = self.paths.session_file(&metadata.session_id);
+        let target = self.paths.session_file(metadata.session_id());
         match fs::symlink_metadata(&target) {
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(_) => {
@@ -159,7 +159,7 @@ impl RuntimeStore {
             }
         }
 
-        let tmp_path = self.unique_temp_path(&metadata.session_id);
+        let tmp_path = self.unique_temp_path(metadata.session_id());
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -257,7 +257,7 @@ impl RuntimeStore {
             })?;
 
         let parsed = SessionMetadata::from_json_str(&content)?;
-        if parsed.session_id != *session_id {
+        if parsed.session_id() != session_id {
             return Err(CoreError::InvalidMetadata(
                 "session metadata id does not match requested filename".to_owned(),
             ));

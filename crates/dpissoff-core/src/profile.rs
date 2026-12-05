@@ -92,6 +92,11 @@ pub struct ExecutablePath(String);
 impl ExecutablePath {
     /// Validates an absolute executable path with no traversal, whitespace,
     /// control characters, or shell metacharacters.
+    ///
+    /// **Design note:** Although `dpissoff` never invokes a shell (`REQ-V2-S05`)
+    /// and passes commands directly via `argv`, rejecting whitespace and shell
+    /// metacharacters prevents callers from embedding CLI flags inside `exec`
+    /// instead of using `args`.
     pub fn parse(raw: &str) -> CoreResult<Self> {
         if raw.is_empty() || raw.len() > 4096 {
             return Err(CoreError::InvalidProfile(

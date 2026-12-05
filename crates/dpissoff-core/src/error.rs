@@ -61,6 +61,8 @@ pub enum CoreError {
     RuntimeDirectory(String),
     /// Runtime filesystem ownership or mode boundary check failed (`0700`/`0600`).
     FilesystemSecurity(String),
+    /// A session with this identifier already exists on disk (`exit 6`).
+    SessionAlreadyExists(String),
 }
 
 impl CoreError {
@@ -76,6 +78,7 @@ impl CoreError {
             | Self::InvalidResourceBudget(_)
             | Self::InvalidMetadata(_) => ExitCode::ConfigError,
             Self::RuntimeDirectory(_) => ExitCode::EnvironmentUnavailable,
+            Self::SessionAlreadyExists(_) => ExitCode::Conflict,
             Self::NotImplemented(_)
             | Self::RootForbidden
             | Self::PrivilegeCheckFailed
@@ -109,6 +112,7 @@ impl fmt::Display for CoreError {
             Self::InvalidMetadata(msg) => write!(f, "invalid session metadata: {msg}"),
             Self::RuntimeDirectory(msg) => write!(f, "runtime directory error: {msg}"),
             Self::FilesystemSecurity(msg) => write!(f, "filesystem security error: {msg}"),
+            Self::SessionAlreadyExists(msg) => write!(f, "session already exists: {msg}"),
         }
     }
 }

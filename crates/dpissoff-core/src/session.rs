@@ -1,4 +1,5 @@
-//! Session identity and persisted session metadata schema (`docs/MVP_SPECIFICATION.md` §3.3).
+//! Session identity and persisted session metadata schema
+//! (`REQ-V2-F04`, `REQ-V2-I02`, `REQ-V2-S02`, `docs/MVP_SPECIFICATION.md` §3.3).
 
 use std::fmt;
 use std::net::{SocketAddrV4, SocketAddrV6};
@@ -17,8 +18,10 @@ pub const MAX_SESSION_METADATA_BYTES: usize = 16 * 1024;
 /// Strictly formatted 8-character lowercase hexadecimal session identifier (`^[0-9a-f]{8}$`).
 ///
 /// **Security note:** `SessionId` is an operational correlation and systemd scope
-/// label only. It is **not** an authentication secret, capability token, or proxy
-/// credential (`docs/THREAT_MODEL.md`).
+/// label only. It is **not** an authentication secret, capability token, ownership
+/// proof, or proxy credential (`docs/THREAT_MODEL.md`). Cross-user proxy access control
+/// relies on `NETLINK_SOCK_DIAG` peer-UID verification (`REQ-V2-S02`) and runtime
+/// `0700`/`0600` filesystem ownership (`REQ-V2-I02`), not knowledge of a session ID.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionId(String);
 
@@ -40,6 +43,7 @@ impl SessionId {
     }
 
     /// Deterministically formats 4 entropy bytes into an 8-character lowercase hex ID.
+    /// Callers must pass OS-sourced CSPRNG bytes (for example `/dev/urandom`).
     #[must_use]
     pub fn from_entropy_bytes(bytes: [u8; 4]) -> Self {
         Self(format!(
@@ -93,25 +97,25 @@ impl<'de> Deserialize<'de> for SessionId {
     }
 }
 
-/// Validated metadata persisted to `$XDG_RUNTIME_DIR/dpissoff/sessions/<session-id>.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Raw unvalidated session metadata input prior to invariant verification.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SessionMetadata {
+pub struct RawSessionMetadata {
     /// Metadata schema version (`1`).
     pub version: u32,
     /// Unique 8-hex session correlation label.
     pub session_id: SessionId,
-    /// Validated profile name associated with this session.
+    /// Profile name associated with this session.
     pub profile_name: String,
     /// PID of the `dpissoff` session owner process.
     pub dpissoff_pid: u32,
-    /// `/proc/<pid>/stat` field 22 start time in clock ticks for `dpissoff_pid` (PID reuse guard).
+    /// `/proc/<pid>/stat` field 22 start time in clock ticks for `dpissoff_pid`.
     pub dpissoff_start_time_ticks: u64,
     /// Systemd transient scope unit (`dpissoff-<profile>-<session-id>.scope`).
     pub scope_unit: String,
     /// PID of the launched target application.
     pub app_pid: u32,
-    /// `/proc/<pid>/stat` field 22 start time in clock ticks for `app_pid` (PID reuse guard).
+    /// `/proc/<pid>/stat` field 22 start time in clock ticks for `app_pid`.
     pub app_start_time_ticks: u64,
     /// Ephemeral IPv4 loopback SOCKS5 socket address, if bound.
     pub listen_v4: Option<SocketAddrV4>,
@@ -121,45 +125,75 @@ pub struct SessionMetadata {
     pub started_at_unix: u64,
 }
 
+/// Validated, immutable session metadata persisted to
+/// `$XDG_RUNTIME_DIR/dpissoff/sessions/<session-id>.json`.
+///
+/// Every [`SessionMetadata`] instance is valid by construction via [`Self::try_new`]
+/// or JSON deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawSessionMetadata")]
+pub struct SessionMetadata {
+    version: u32,
+    session_id: SessionId,
+    profile_name: String,
+    dpissoff_pid: u32,
+    dpissoff_start_time_ticks: u64,
+    scope_unit: String,
+    app_pid: u32,
+    app_start_time_ticks: u64,
+    listen_v4: Option<SocketAddrV4>,
+    listen_v6: Option<SocketAddrV6>,
+    started_at_unix: u64,
+}
+
+impl TryFrom<RawSessionMetadata> for SessionMetadata {
+    type Error = CoreError;
+
+    fn try_from(raw: RawSessionMetadata) -> CoreResult<Self> {
+        Self::try_new(raw)
+    }
+}
+
 impl SessionMetadata {
-    /// Validates all schema, identity, PID, scope, and loopback listener invariants.
-    pub fn validate(&self) -> CoreResult<()> {
-        if self.version != CONFIG_SCHEMA_VERSION {
+    /// Validates all schema, identity, PID, scope, and loopback listener invariants
+    /// and constructs an immutable [`SessionMetadata`].
+    pub fn try_new(raw: RawSessionMetadata) -> CoreResult<Self> {
+        if raw.version != CONFIG_SCHEMA_VERSION {
             return Err(CoreError::UnsupportedConfigVersion {
-                found: u64::from(self.version),
+                found: u64::from(raw.version),
                 expected: CONFIG_SCHEMA_VERSION,
             });
         }
 
-        let profile = ProfileName::parse(&self.profile_name).map_err(|_| {
+        let profile = ProfileName::parse(&raw.profile_name).map_err(|_| {
             CoreError::InvalidMetadata("profile_name failed strict profile identifier rules".into())
         })?;
 
-        if self.dpissoff_pid == 0 || self.app_pid == 0 {
+        if raw.dpissoff_pid == 0 || raw.app_pid == 0 {
             return Err(CoreError::InvalidMetadata(
                 "dpissoff_pid and app_pid must be positive non-zero PIDs".to_owned(),
             ));
         }
-        if self.dpissoff_start_time_ticks == 0 || self.app_start_time_ticks == 0 {
+        if raw.dpissoff_start_time_ticks == 0 || raw.app_start_time_ticks == 0 {
             return Err(CoreError::InvalidMetadata(
                 "process start_time_ticks must be non-zero for PID-reuse verification".to_owned(),
             ));
         }
 
-        let expected_scope = self.session_id.scope_unit(&profile);
-        if self.scope_unit != expected_scope {
+        let expected_scope = raw.session_id.scope_unit(&profile);
+        if raw.scope_unit != expected_scope {
             return Err(CoreError::InvalidMetadata(format!(
                 "scope_unit does not match expected canonical name '{expected_scope}'"
             )));
         }
 
-        if self.listen_v4.is_none() && self.listen_v6.is_none() {
+        if raw.listen_v4.is_none() && raw.listen_v6.is_none() {
             return Err(CoreError::InvalidMetadata(
                 "session must expose at least one loopback listener (listen_v4 or listen_v6)"
                     .to_owned(),
             ));
         }
-        if let Some(addr) = self.listen_v4 {
+        if let Some(addr) = raw.listen_v4 {
             if !addr.ip().is_loopback() || addr.port() == 0 {
                 return Err(CoreError::InvalidMetadata(
                     "listen_v4 must be a loopback address with a non-zero ephemeral port"
@@ -167,7 +201,7 @@ impl SessionMetadata {
                 ));
             }
         }
-        if let Some(addr) = self.listen_v6 {
+        if let Some(addr) = raw.listen_v6 {
             if !addr.ip().is_loopback() || addr.port() == 0 {
                 return Err(CoreError::InvalidMetadata(
                     "listen_v6 must be ::1 with a non-zero ephemeral port".to_owned(),
@@ -175,12 +209,108 @@ impl SessionMetadata {
             }
         }
 
-        Ok(())
+        Ok(Self {
+            version: raw.version,
+            session_id: raw.session_id,
+            profile_name: raw.profile_name,
+            dpissoff_pid: raw.dpissoff_pid,
+            dpissoff_start_time_ticks: raw.dpissoff_start_time_ticks,
+            scope_unit: raw.scope_unit,
+            app_pid: raw.app_pid,
+            app_start_time_ticks: raw.app_start_time_ticks,
+            listen_v4: raw.listen_v4,
+            listen_v6: raw.listen_v6,
+            started_at_unix: raw.started_at_unix,
+        })
+    }
+
+    /// Validated metadata schema version (`1`).
+    #[must_use]
+    pub const fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Validated 8-character lowercase hex session ID.
+    #[must_use]
+    pub const fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// Validated profile identifier string.
+    #[must_use]
+    pub fn profile_name(&self) -> &str {
+        &self.profile_name
+    }
+
+    /// PID of the `dpissoff` session owner process.
+    #[must_use]
+    pub const fn dpissoff_pid(&self) -> u32 {
+        self.dpissoff_pid
+    }
+
+    /// `/proc/<pid>/stat` field 22 start time in clock ticks for `dpissoff_pid`.
+    #[must_use]
+    pub const fn dpissoff_start_time_ticks(&self) -> u64 {
+        self.dpissoff_start_time_ticks
+    }
+
+    /// Canonical systemd transient scope unit (`dpissoff-<profile>-<session-id>.scope`).
+    #[must_use]
+    pub fn scope_unit(&self) -> &str {
+        &self.scope_unit
+    }
+
+    /// PID of the launched target application.
+    #[must_use]
+    pub const fn app_pid(&self) -> u32 {
+        self.app_pid
+    }
+
+    /// `/proc/<pid>/stat` field 22 start time in clock ticks for `app_pid`.
+    #[must_use]
+    pub const fn app_start_time_ticks(&self) -> u64 {
+        self.app_start_time_ticks
+    }
+
+    /// Ephemeral IPv4 loopback SOCKS5 listener socket, if bound.
+    #[must_use]
+    pub const fn listen_v4(&self) -> Option<SocketAddrV4> {
+        self.listen_v4
+    }
+
+    /// Ephemeral IPv6 loopback SOCKS5 listener socket, if bound.
+    #[must_use]
+    pub const fn listen_v6(&self) -> Option<SocketAddrV6> {
+        self.listen_v6
+    }
+
+    /// UNIX epoch timestamp in seconds when the session started.
+    #[must_use]
+    pub const fn started_at_unix(&self) -> u64 {
+        self.started_at_unix
+    }
+
+    /// Returns a [`RawSessionMetadata`] snapshot for constructing an updated record
+    /// subject to re-validation through [`Self::try_new`].
+    #[must_use]
+    pub fn to_raw(&self) -> RawSessionMetadata {
+        RawSessionMetadata {
+            version: self.version,
+            session_id: self.session_id.clone(),
+            profile_name: self.profile_name.clone(),
+            dpissoff_pid: self.dpissoff_pid,
+            dpissoff_start_time_ticks: self.dpissoff_start_time_ticks,
+            scope_unit: self.scope_unit.clone(),
+            app_pid: self.app_pid,
+            app_start_time_ticks: self.app_start_time_ticks,
+            listen_v4: self.listen_v4,
+            listen_v6: self.listen_v6,
+            started_at_unix: self.started_at_unix,
+        }
     }
 
     /// Validates and serializes this metadata record into canonical pretty JSON.
     pub fn to_json_pretty(&self) -> CoreResult<String> {
-        self.validate()?;
         serde_json::to_string_pretty(self).map_err(|_| {
             CoreError::InvalidMetadata("failed to serialize session metadata".to_owned())
         })
@@ -198,11 +328,10 @@ impl SessionMetadata {
                 "session metadata must not contain NUL bytes".to_owned(),
             ));
         }
-        let parsed: Self = serde_json::from_str(input).map_err(|_| {
+        let raw: RawSessionMetadata = serde_json::from_str(input).map_err(|_| {
             CoreError::InvalidMetadata("malformed JSON or unknown field in session metadata".into())
         })?;
-        parsed.validate()?;
-        Ok(parsed)
+        Self::try_new(raw)
     }
 }
 
@@ -213,10 +342,10 @@ mod tests {
 
     use super::*;
 
-    fn sample_metadata() -> CoreResult<SessionMetadata> {
+    fn sample_raw_metadata() -> CoreResult<RawSessionMetadata> {
         let profile = ProfileName::parse("discord")?;
         let session_id = SessionId::parse("a1b2c3d4")?;
-        Ok(SessionMetadata {
+        Ok(RawSessionMetadata {
             version: 1,
             scope_unit: session_id.scope_unit(&profile),
             session_id,
@@ -269,37 +398,43 @@ mod tests {
 
     #[test]
     fn session_metadata_round_trip_and_invariant_checks() -> CoreResult<()> {
-        let meta = sample_metadata()?;
+        let raw = sample_raw_metadata()?;
+        let meta = SessionMetadata::try_new(raw.clone())?;
+        assert_eq!(meta.version(), 1);
+        assert_eq!(meta.session_id().as_str(), "a1b2c3d4");
+        assert_eq!(meta.profile_name(), "discord");
+        assert_eq!(meta.scope_unit(), "dpissoff-discord-a1b2c3d4.scope");
+
         let json = meta.to_json_pretty()?;
         let decoded = SessionMetadata::from_json_str(&json)?;
         assert_eq!(meta, decoded);
 
-        let mut bad_scope = meta.clone();
+        let mut bad_scope = raw.clone();
         bad_scope.scope_unit = "evil.scope".to_owned();
         assert!(matches!(
-            bad_scope.validate(),
+            SessionMetadata::try_new(bad_scope),
             Err(CoreError::InvalidMetadata(_))
         ));
 
-        let mut non_loopback = meta.clone();
+        let mut non_loopback = raw.clone();
         non_loopback.listen_v4 = Some(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1080));
         assert!(matches!(
-            non_loopback.validate(),
+            SessionMetadata::try_new(non_loopback),
             Err(CoreError::InvalidMetadata(_))
         ));
 
-        let mut zero_port = meta.clone();
+        let mut zero_port = raw.clone();
         zero_port.listen_v6 = Some(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0));
         assert!(matches!(
-            zero_port.validate(),
+            SessionMetadata::try_new(zero_port),
             Err(CoreError::InvalidMetadata(_))
         ));
 
-        let mut no_listeners = meta;
+        let mut no_listeners = raw;
         no_listeners.listen_v4 = None;
         no_listeners.listen_v6 = None;
         assert!(matches!(
-            no_listeners.validate(),
+            SessionMetadata::try_new(no_listeners),
             Err(CoreError::InvalidMetadata(_))
         ));
 

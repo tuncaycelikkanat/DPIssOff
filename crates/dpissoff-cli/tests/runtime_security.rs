@@ -12,7 +12,7 @@ use dpissoff_cli::runtime::{RuntimePaths, RuntimeStore, current_non_root_euid};
 use dpissoff_core::CoreError;
 use dpissoff_core::config::parse_config_toml;
 use dpissoff_core::profile::{ProfileName, parse_profile_toml};
-use dpissoff_core::session::{SessionId, SessionMetadata};
+use dpissoff_core::session::{RawSessionMetadata, SessionId, SessionMetadata};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -47,7 +47,7 @@ impl Drop for ScopedTempDir {
 fn sample_metadata(session_id: &str) -> Result<SessionMetadata, Box<dyn Error>> {
     let sid = SessionId::parse(session_id)?;
     let profile = ProfileName::parse("discord")?;
-    Ok(SessionMetadata {
+    Ok(SessionMetadata::try_new(RawSessionMetadata {
         version: 1,
         scope_unit: sid.scope_unit(&profile),
         session_id: sid,
@@ -59,7 +59,7 @@ fn sample_metadata(session_id: &str) -> Result<SessionMetadata, Box<dyn Error>> 
         listen_v4: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42001)),
         listen_v6: Some(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 42002, 0, 0)),
         started_at_unix: 1_760_000_000,
-    })
+    })?)
 }
 
 #[test]
@@ -107,10 +107,10 @@ fn round_trips_session_metadata_with_0700_and_0600_modes() -> Result<(), Box<dyn
     assert_eq!(sessions_mode, 0o700);
     assert_eq!(file_mode, 0o600);
 
-    let loaded = store.read_session(&meta.session_id)?;
+    let loaded = store.read_session(meta.session_id())?;
     assert_eq!(loaded, meta);
 
-    store.remove_session(&meta.session_id)?;
+    store.remove_session(meta.session_id())?;
     assert!(!file_path.exists());
     Ok(())
 }
@@ -125,14 +125,14 @@ fn rejects_permissive_directory_and_file_modes() -> Result<(), Box<dyn Error>> {
 
     fs::set_permissions(&file_path, Permissions::from_mode(0o644))?;
     assert!(matches!(
-        store.read_session(&meta.session_id),
+        store.read_session(meta.session_id()),
         Err(CoreError::FilesystemSecurity(_))
     ));
 
     fs::set_permissions(&file_path, Permissions::from_mode(0o600))?;
     fs::set_permissions(paths.sessions_dir(), Permissions::from_mode(0o755))?;
     assert!(matches!(
-        store.read_session(&meta.session_id),
+        store.read_session(meta.session_id()),
         Err(CoreError::FilesystemSecurity(_))
     ));
 
