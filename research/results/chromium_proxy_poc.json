@@ -1,0 +1,22 @@
+{
+  "suite": "chromium_proxy_poc",
+  "status": "BLOCKED",
+  "reason": "chromium failed to launch or render inside current environment",
+  "rc": -5,
+  "stderr_tail": [
+    "chrome_crashpad_handler: --database is required",
+    "Try 'chrome_crashpad_handler --help' for more information.",
+    "[36:36:1205/212353.154970:ERROR:third_party/crashpad/crashpad/util/linux/socket.cc:120] recvmsg: Connection reset by peer (104)"
+  ],
+  "proxy_accepted": 0,
+  "pocs": {
+    "POC-02": {
+      "status": "PARTIAL",
+      "chromium_real_test": "BLOCKED"
+    },
+    "POC-09": {
+      "status": "PARTIAL",
+      "chromium_real_dns_test": "BLOCKED"
+    }
+  }
+}

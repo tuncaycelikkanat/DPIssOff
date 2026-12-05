@@ -1,0 +1,17 @@
+{
+  "suite": "netns_lab_poc",
+  "status": "BLOCKED",
+  "reason": "unshare --user --map-root-user --net blocked in current environment",
+  "probe_rc": 1,
+  "probe_stderr": "unshare: unshare failed: Function not implemented",
+  "pocs": {
+    "POC-05": {
+      "status": "PARTIAL",
+      "netns_selectivity": "BLOCKED"
+    },
+    "POC-17": {
+      "status": "BLOCKED",
+      "netns_tcp_observation": "BLOCKED"
+    }
+  }
+}
