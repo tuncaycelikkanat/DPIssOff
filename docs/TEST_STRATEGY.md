@@ -1,0 +1,80 @@
+# DPIssOff — Test Stratejisi ve Kabul Kapıları (`TEST_STRATEGY`)
+
+Bu belge V2 test piramidini, `TEST-001` bulgusunu çözen **%100 rootless MVP test kapısını**, VM gerektiren genişletilmiş testlerden ayrımını ve tüm `TEST-V2-*` kataloğunu tanımlar.
+
+---
+
+## 1. MVP Kapısı vs Genişletilmiş VM Kapısı (`TEST-001` Çözümü)
+
+V1'de MVP kapısında VM gerektiren testlerin yer alması teslim kapısını kilitliyordu (`TEST-001`). V2'de iki katman kesin olarak ayrılmıştır:
+
+1. **MVP (`v0.1`) Kabul Kapısı — %100 Rootless (VM ve `sudo` Yok):**
+   - **Unit (`TEST-V2-U*`):** `dpissoff-core` ve salt mantık (`cargo test`), root gerektirmez.
+   - **Fuzz (`TEST-V2-F*`):** `cargo fuzz` (PR'larda corpus regresyonu, nightly süreli koşu), root gerektirmez.
+   - **Integration (`TEST-V2-I*`):** Localhost soketleri, enjekte `UidProvider` trait'i (`euid == 0` ve farklı UID mantığı), `systemd --user` scope veya mock launcher, root gerektirmez.
+   - **Rootless `netns` E2E (`TEST-V2-E*`, `TEST-V2-P*`):** `unshare --user --map-root-user --net` ile 3'lü `netns` lab + `dpi-sim` + `tcpdump` baseline karşılaştırması.
+   - *CI Runner Notu (`EXP-04` Dersi):* `EXP-04` bazı kısıtlı sandbox/container runner'larda `unshare` syscalls'ının `Function not implemented` ile kapalı olabileceğini göstermiştir. CI iş akışında `unprivileged_userns_clone=1` destekleyen standart Linux runner kullanılmalı; kapalı ortamlarda `netns` katmanı açıkça `SKIPPED (no userns)` olarak ayrılıp host/CI runner üzerinde koşulmalıdır.
+2. **Genişletilmiş / Çok Kullanıcılı VM Kapısı (İsteğe Bağlı `v0.1` Ek Doğrulaması & Faz 7 Zorunlusu):**
+   - Gerçek çok kullanıcılı (`UID 1000` vs `UID 1001`) `TEST-V2-S02-VM`, gerçek kernel PID wrap-around ve Faz 7 `dpissoff-helper` (`nft flush ruleset` `EPERM`, `O_NOFOLLOW`, `firewalld`/`UFW`) testleri izole QEMU / `virtme-ng` VM'de koşulur.
+
+---
+
+## 2. Rootless `netns` Lab ve `dpi-sim`
+
+`testkit/lab` (`ns-client` ↔ `ns-router` ↔ `ns-server`) `veth` IPv4 (`10.200.1.0/24`) ve IPv6 (`fd00:1::/64`) arayüzleriyle çalışır. Router'daki `testkit/dpi-sim` yalnızca sentetik regresyon içindir:
+- Modlar: `stateless-first-packet-sni`, `stateful-reassembly-sni` (negatif sınır testi), `tls-record-aware` (negatif sınır testi), `http-host`.
+- **Asla** gerçek kullanıcı trafiği yakalaması (`pcap`) `tests/fixtures/` dizinine konulmaz (`AGENTS.md` §6).
+
+---
+
+## 3. Kapsamlı V2 Test Kataloğu (`TEST-V2-*`)
+
+### 3.1 Unit ve Fuzz Testleri (Root: Hayır, `dpissoff-core`)
+
+| ID | Hedef | İlgili `REQ` |
+| :--- | :--- | :--- |
+| `TEST-V2-U01` | TLS Record & ClientHello SNI/ECH parser (parçalı, sınır, bozuk uzunluklar) | `REQ-V2-F06` |
+| `TEST-V2-U02` | HTTP/1.x request-line & `Host` parser | `REQ-V2-F06` |
+| `TEST-V2-U03` | SOCKS5 handshake & `CONNECT` (`ATYP 0x01/03/04`, `0x07` reddi) + SSRF CIDR / `::ffff:` unwrap | `REQ-V2-F03`, `REQ-V2-S03` |
+| `TEST-V2-U04` | `config.toml` & profil TOML doğrulama (loopback, mutlak `exec`, port, strateji) | `REQ-V2-F01`, `REQ-V2-F11`, `REQ-V2-S05` |
+| `TEST-V2-U05` | `split` / `tlsrec` (ve opsiyonel `mss`) strateji planlayıcı | `REQ-V2-F07` |
+| `TEST-V2-U06` | Wildcard/tam domain eşleme politikası | `REQ-V2-F07` |
+| `TEST-V2-F01` | Fuzz: `tls_client_hello` (`16 KiB` + malformed uzunluklar, 0 panic/OOM) | `REQ-V2-F06` |
+| `TEST-V2-F02` | Fuzz: `http_request` | `REQ-V2-F06` |
+| `TEST-V2-F03` | Fuzz: `config_toml` | `REQ-V2-F01`, `REQ-V2-S05` |
+| `TEST-V2-F04` | Fuzz: `socks5_request` *(V1'de eksikti, `TEST-001`/`SEC-001` düzeltmesi)* | `REQ-V2-F03`, `REQ-V2-F06` |
+
+### 3.2 Integration Testleri (Root: Hayır)
+
+| ID | Hedef | İlgili `REQ` |
+| :--- | :--- | :--- |
+| `TEST-V2-I01` | Ephemeral `:0` SOCKS5 el sıkışması, `ATYP 0x01/03/04`, remote `getaddrinfo` DNS, `0x07` reddi | `REQ-V2-F03`, `REQ-V2-F05`, `REQ-V2-F08` |
+| `TEST-V2-I02` | Desync executor: `tlsrec`/`split`, parse hatasında byte-exact fail-open, `tokio::select!` server-speaks-first (`< 50 ms`) | `REQ-V2-F07` |
+| `TEST-V2-I03` | `half_close_timeout` (`30 s` / ölçekli test) ve `idle_timeout` kapanışı, `0` FD sızıntısı | `REQ-V2-F07`, `REQ-V2-S06` |
+| `TEST-V2-I04` | CLI alt komutları (`run`, `stop`, `status`, `profile`, `doctor`) ve çıkış kodları (`0`–`6`) + `--json` | `REQ-V2-F11` |
+| `TEST-V2-I05` | Launcher `systemd-run --user --scope --slice=app.slice`, wrapper/symlink `canonicalize()` + `lockfile` single-instance (`exit 6`) | `REQ-V2-F02`, `REQ-V2-F09` |
+| `TEST-V2-I06` | Çoklu oturum profil çakışması tespiti (`exit 6`) ve runtime `sessions/*.json` (`0700`/`0600`) yönetimi | `REQ-V2-F01`, `REQ-V2-F04` |
+| `TEST-V2-I07` | `dpissoff doctor` salt-okunur kontrolleri, grup-yazılabilir config uyarısı ve `--redact` maskeleme | `REQ-V2-F11`, `REQ-V2-S05`, `REQ-V2-S07` |
+| `TEST-V2-I08` | `RLIMIT_NOFILE` başlangıç tavan ayarlaması (düşük `ulimit -n` altında güvenli küçültme) | `REQ-V2-S06` |
+
+### 3.3 E2E İzolasyon, Güvenlik, Recovery ve Performans Testleri
+
+| ID | Hedef | Ortam | İlgili `REQ` |
+| :--- | :--- | :---: | :--- |
+| `TEST-V2-E01` | `netns` + `dpi-sim` (`stateless`) bypass (`tlsrec`, `split`) + seçilmeyen süreç `pcap` baseline ile **%100 byte/segment özdeş** | Rootless `netns` | `REQ-V2-F07`, `REQ-V2-I01` |
+| `TEST-V2-E02` | Paralel iki profil (`profilA` `tlsrec` vs `profilB` `split`) farklı `domains` politikasını karıştırmaz (`ARCH-001` çözümü) | Rootless `netns` | `REQ-V2-F04`, `REQ-V2-I01` |
+| `TEST-V2-E03` | Alt süreçlerin (`fork`/`exec`) scope'ta kalması ve `cgroup.events` (`populated=0`) ile temizlenmesi | Rootless `systemd` | `REQ-V2-F09` |
+| `TEST-V2-E04` | Tam IPv4 + IPv6 (`[::1]:0`, `fd00::/64`) eşdeğer bypass + IPv6 kapalı hostta zarif fallback | Rootless `netns` | `REQ-V2-F05` |
+| `TEST-V2-E05` | `dpissoff stop` sonrası yeni bağlantıların proxy'siz doğrudan baseline'a dönmesi | Rootless `netns` | `REQ-V2-F10`, `REQ-V2-I03` |
+| `TEST-V2-E06` | PID reuse simülasyonu (farklı `start_time` enjekte edilmiş runtime JSON ile sahte `SIGTERM` yok) | Rootless (`TEST-V2-E06-VM` opsiyonel) | `REQ-V2-I03` |
+| `TEST-V2-S01` | `euid == 0` reddi (`UidProvider` unit/integration + opsiyonel `unshare -r`) | Rootless | `REQ-V2-S01` |
+| `TEST-V2-S02` | `NETLINK_SOCK_DIAG` peer-UID kontrolü, `/proc/net/tcp{,6}` fallback, lookup hatasında fail-closed (`TEST-V2-S02-VM`: `UID 1000 vs 1001`) | Rootless + Opsiyonel VM | `REQ-V2-S02`, `REQ-V2-I02` |
+| `TEST-V2-S03` | SSRF CIDR (`127/8`, `169.254/16`, RFC1918, ULA, `::ffff:127.0.0.1`), port allowlist ve DNS rebinding reddi | Rootless | `REQ-V2-S03` |
+| `TEST-V2-S04` | Loopback-only bind doğrulaması (`0.0.0.0` ve `::` reddi) | Rootless | `REQ-V2-S02` |
+| `TEST-V2-S05` | Shell injection yasağı (`exec` metakarakter reddi, `sh -c` çağrılmaması) | Rootless | `REQ-V2-S05` |
+| `TEST-V2-S06` | `--` sonrası CLI argüman enjeksiyonu reddi | Rootless | `REQ-V2-S05` |
+| `TEST-V2-S07` | Bağlantı kotası (`max_connections`), `max_handshakes=64`, `max_blocking_threads(16)`, 6 timeout DoS direnci | Rootless | `REQ-V2-S06` |
+| `TEST-V2-S08` | Loglarda gizli veri/payload olmaması (`INFO` domain/IP yazmaz; `TRACE` payload yazmaz) | Rootless | `REQ-V2-S04`, `REQ-V2-S07` |
+| `TEST-V2-S09` | `cargo deny check` + MVP ikilisinde `rustls`/`openssl`/`zbus` bulunmaması | CI | `REQ-V2-S04`, `REQ-V2-S08` |
+| `TEST-V2-R01..R05` | `SIGTERM`, `SIGINT`, `SIGKILL` stale JSON budama, uygulama çökmesi (`populated=0`), ağ kaybı / IP değişimi sonrası temizlik | Rootless | `REQ-V2-F10`, `REQ-V2-I03` |
+| `TEST-V2-P01..P05` | Idle RSS, aktif 256/1024 bağlantı `VmHWM`/FD/thread, 100 Mbit/s CPU/throughput oranı, p95 gecikme, başlatma/durdurma süresi | Rootless `netns` | `REQ-V2-S06` |
