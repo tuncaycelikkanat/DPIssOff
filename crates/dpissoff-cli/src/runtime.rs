@@ -1,7 +1,17 @@
-//! Secure rootless runtime directory and session metadata persistence (`REQ-V2-S02`, `0700`/`0600`).
+//! Secure rootless runtime directory and session metadata persistence
+//! (`REQ-V2-S01`, `REQ-V2-I02`, `REQ-V2-F04`, `TEST-V2-I06`).
+//!
+//! # Race and Threat Model Notes
+//! - Protects cross-UID boundaries (ownership verification, exact `0700`/`0600`
+//!   directory/file modes without special bits, non-symlink enforcement via
+//!   `symlink_metadata`, `fstat` (`file.metadata()`) on temp/read FDs, `create_new(true)`
+//!   temp files, and atomic `hard_link` create-if-not-exists / `rename` update).
+//! - Explicitly prevents `lstat`-vs-`open` target swaps (`dev`/`ino` check) on read.
+//! - Same-UID local attackers share access to `$XDG_RUNTIME_DIR` and `sessions/`;
+//!   isolating same-UID adversaries is outside the MVP threat model (`docs/THREAT_MODEL.md`).
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, Metadata, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -12,6 +22,16 @@ use dpissoff_core::{CoreError, CoreResult, ensure_non_root_euid, parse_proc_stat
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum number of OS-entropy session ID generation retries upon rare collision.
+pub const MAX_SESSION_ID_RESERVATION_ATTEMPTS: usize = 8;
+
+/// Exact POSIX mode bits required on runtime directories (`0700`, no special bits).
+const REQUIRED_DIR_MODE: u32 = 0o700;
+/// Exact POSIX mode bits required on session metadata files (`0600`, no special bits).
+const REQUIRED_FILE_MODE: u32 = 0o600;
+/// Mask covering `setuid`/`setgid`/`sticky` + `rwxrwxrwx`.
+const FULL_MODE_MASK: u32 = 0o7777;
+
 /// Reads `/proc/self/status`, enforces non-root execution (`euid != 0`), and
 /// returns the verified non-zero effective UID (`REQ-V2-S01`).
 pub fn current_non_root_euid() -> CoreResult<u32> {
@@ -19,6 +39,22 @@ pub fn current_non_root_euid() -> CoreResult<u32> {
     let euid = status.as_deref().and_then(parse_proc_status_euid);
     ensure_non_root_euid(euid)?;
     euid.ok_or(CoreError::PrivilegeCheckFailed)
+}
+
+/// Generates a fresh [`SessionId`] backed by 4 OS-entropy bytes from `/dev/urandom`.
+///
+/// Fails closed if `/dev/urandom` cannot be opened or read.
+/// Note: `SessionId` is strictly an operational label/scope suffix and is **not**
+/// an authentication secret or proxy credential.
+pub fn generate_session_id() -> CoreResult<SessionId> {
+    let mut file = File::open("/dev/urandom").map_err(|_| {
+        CoreError::RuntimeDirectory("failed to open /dev/urandom for session id generation".into())
+    })?;
+    let mut buf = [0_u8; 4];
+    file.read_exact(&mut buf).map_err(|_| {
+        CoreError::RuntimeDirectory("failed to read OS entropy from /dev/urandom".into())
+    })?;
+    Ok(SessionId::from_entropy_bytes(buf))
 }
 
 /// Validated runtime directory layout rooted inside `$XDG_RUNTIME_DIR`.
@@ -89,8 +125,9 @@ impl RuntimePaths {
     }
 }
 
-/// Secure runtime filesystem store enforcing `0700` directories, `0600` session
-/// metadata files, owner matching, symlink rejection, and atomic writes.
+/// Secure runtime filesystem store enforcing exact `0700` directories, exact `0600`
+/// session metadata files, owner matching, symlink rejection, atomic creation without
+/// silent overwrite, and verified updates (`REQ-V2-I02`, `REQ-V2-F04`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeStore {
     paths: RuntimePaths,
@@ -104,14 +141,14 @@ impl RuntimeStore {
         Self::with_paths(paths)
     }
 
-    /// Constructs a [`RuntimeStore`] with explicit validated [`RuntimePaths`] and verified non-root EUID.
+    /// Constructs a [`RuntimeStore`] with explicit validated [`RuntimePaths`] and
+    /// verified current non-root EUID.
     pub fn with_paths(paths: RuntimePaths) -> CoreResult<Self> {
         let uid = current_non_root_euid()?;
-        Self::with_paths_and_uid(paths, uid)
+        Self::with_verified_uid(paths, uid)
     }
 
-    /// Constructs a [`RuntimeStore`] with an explicit non-root expected UID.
-    pub fn with_paths_and_uid(paths: RuntimePaths, expected_uid: u32) -> CoreResult<Self> {
+    fn with_verified_uid(paths: RuntimePaths, expected_uid: u32) -> CoreResult<Self> {
         ensure_non_root_euid(Some(expected_uid))?;
         Ok(Self {
             paths,
@@ -131,18 +168,56 @@ impl RuntimeStore {
         self.expected_uid
     }
 
-    /// Verifies `$XDG_RUNTIME_DIR` and creates/verifies `dpissoff/` and
-    /// `dpissoff/sessions/` with mode `0700`, current owner UID, and zero symlinks.
+    /// Verifies `$XDG_RUNTIME_DIR` (`0700`, owned by `expected_uid`, real dir) and
+    /// creates/verifies `dpissoff/` and `dpissoff/sessions/` (`0700`, owner-matched, non-symlink).
     pub fn ensure_layout(&self) -> CoreResult<()> {
-        verify_existing_base_dir(self.paths.base_dir())?;
+        verify_existing_base_dir(self.paths.base_dir(), self.expected_uid)?;
         ensure_private_dir(self.paths.runtime_root(), self.expected_uid)?;
         ensure_private_dir(self.paths.sessions_dir(), self.expected_uid)?;
         Ok(())
     }
 
-    /// Atomically writes validated session metadata to `<sessions>/<session-id>.json`
-    /// with permissions `0600` (`O_CREAT | O_EXCL` temp file -> `write_all` -> `sync_all` -> `rename`).
-    pub fn write_session(&self, metadata: &SessionMetadata) -> CoreResult<PathBuf> {
+    /// Generates an OS-entropy [`SessionId`], constructs validated [`SessionMetadata`],
+    /// and atomically reserves `<sessions>/<session-id>.json` via [`Self::create_session`],
+    /// retrying up to [`MAX_SESSION_ID_RESERVATION_ATTEMPTS`] times if an ID collides.
+    pub fn reserve_session<F>(&self, build_metadata: F) -> CoreResult<(SessionMetadata, PathBuf)>
+    where
+        F: FnMut(SessionId) -> CoreResult<SessionMetadata>,
+    {
+        self.reserve_session_with_generator(generate_session_id, build_metadata)
+    }
+
+    /// Reservation implementation parameterized by ID source for deterministic unit testing.
+    pub(crate) fn reserve_session_with_generator<G, F>(
+        &self,
+        mut next_id: G,
+        mut build_metadata: F,
+    ) -> CoreResult<(SessionMetadata, PathBuf)>
+    where
+        G: FnMut() -> CoreResult<SessionId>,
+        F: FnMut(SessionId) -> CoreResult<SessionMetadata>,
+    {
+        for _attempt in 0..MAX_SESSION_ID_RESERVATION_ATTEMPTS {
+            let candidate_id = next_id()?;
+            let metadata = build_metadata(candidate_id)?;
+            match self.create_session(&metadata) {
+                Ok(path) => return Ok((metadata, path)),
+                Err(CoreError::SessionAlreadyExists(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(CoreError::SessionAlreadyExists(
+            "exhausted session id reservation attempts after repeated collisions".to_owned(),
+        ))
+    }
+
+    /// Atomically creates a **new** `<sessions>/<session-id>.json` (`0600`) without
+    /// overwriting any pre-existing record.
+    ///
+    /// Uses `create_new(true)` for the temporary file, `fstat` verification on the
+    /// open descriptor, `sync_all()`, and POSIX `hard_link` + temp unlink so concurrent
+    /// creators never overwrite each other (`CoreError::SessionAlreadyExists` -> `exit 6`).
+    pub fn create_session(&self, metadata: &SessionMetadata) -> CoreResult<PathBuf> {
         let json = metadata.to_json_pretty()?;
         self.ensure_layout()?;
 
@@ -156,52 +231,52 @@ impl RuntimeStore {
             }
             Ok(meta) => {
                 verify_regular_private_file(&meta, self.expected_uid)?;
+                return Err(CoreError::SessionAlreadyExists(
+                    "session metadata file already exists".to_owned(),
+                ));
             }
         }
 
-        let tmp_path = self.unique_temp_path(metadata.session_id());
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .map_err(|_| {
-                CoreError::FilesystemSecurity(
-                    "failed to create private temporary session file".to_owned(),
-                )
-            })?;
+        let tmp_path = self.write_private_temp_file(metadata.session_id(), json.as_bytes())?;
+        let link_res = fs::hard_link(&tmp_path, &target);
+        let _ = fs::remove_file(&tmp_path);
 
-        let write_res = (|| -> CoreResult<()> {
-            file.set_permissions(Permissions::from_mode(0o600))
-                .map_err(|_| {
-                    CoreError::FilesystemSecurity(
-                        "failed to enforce 0600 mode on temporary session file".to_owned(),
-                    )
-                })?;
-            let tmp_meta = fs::symlink_metadata(&tmp_path).map_err(|_| {
-                CoreError::FilesystemSecurity("failed to stat temporary session file".to_owned())
-            })?;
-            verify_regular_private_file(&tmp_meta, self.expected_uid)?;
-
-            file.write_all(json.as_bytes()).map_err(|_| {
-                CoreError::FilesystemSecurity("failed to write session metadata bytes".to_owned())
-            })?;
-            file.sync_all().map_err(|_| {
-                CoreError::FilesystemSecurity("failed to sync session metadata to disk".to_owned())
-            })?;
-            Ok(())
-        })();
-
-        drop(file);
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
+        match link_res {
+            Ok(()) => Ok(target),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                Err(CoreError::SessionAlreadyExists(
+                    "concurrent session creation claimed this session id".to_owned(),
+                ))
+            }
+            Err(_) => Err(CoreError::FilesystemSecurity(
+                "failed to atomically create session metadata file".to_owned(),
+            )),
         }
+    }
+
+    /// Atomically updates an **existing** `<sessions>/<session-id>.json` after
+    /// verifying filesystem security boundaries and session identity continuity
+    /// (`profile_name`, `dpissoff_pid`, `dpissoff_start_time_ticks`, `scope_unit`).
+    pub fn update_session(&self, metadata: &SessionMetadata) -> CoreResult<PathBuf> {
+        let existing = self.read_session(metadata.session_id())?;
+        if existing.profile_name() != metadata.profile_name()
+            || existing.dpissoff_pid() != metadata.dpissoff_pid()
+            || existing.dpissoff_start_time_ticks() != metadata.dpissoff_start_time_ticks()
+            || existing.scope_unit() != metadata.scope_unit()
+        {
+            return Err(CoreError::InvalidMetadata(
+                "session update rejected because immutable identity fields changed".to_owned(),
+            ));
+        }
+
+        let json = metadata.to_json_pretty()?;
+        let tmp_path = self.write_private_temp_file(metadata.session_id(), json.as_bytes())?;
+        let target = self.paths.session_file(metadata.session_id());
 
         if fs::rename(&tmp_path, &target).is_err() {
             let _ = fs::remove_file(&tmp_path);
             return Err(CoreError::FilesystemSecurity(
-                "failed to atomically install session metadata file".to_owned(),
+                "failed to atomically replace existing session metadata file".to_owned(),
             ));
         }
 
@@ -209,7 +284,7 @@ impl RuntimeStore {
     }
 
     /// Safely reads and validates `<sessions>/<session-id>.json`, rejecting symlinks,
-    /// wrong owners, group/world-accessible modes, oversized payloads, and schema mismatches.
+    /// wrong owners, non-`0600` modes, oversized payloads, and schema mismatches.
     pub fn read_session(&self, session_id: &SessionId) -> CoreResult<SessionMetadata> {
         self.ensure_layout()?;
         let target = self.paths.session_file(session_id);
@@ -265,7 +340,9 @@ impl RuntimeStore {
         Ok(parsed)
     }
 
-    /// Safely removes `<sessions>/<session-id>.json` after verifying directory and file boundaries.
+    /// Safely removes `<sessions>/<session-id>.json` after verifying directory and
+    /// regular non-symlink `0600` file boundaries. `fs::remove_file` unlinks the
+    /// named entry without traversing symlinks.
     pub fn remove_session(&self, session_id: &SessionId) -> CoreResult<()> {
         self.ensure_layout()?;
         let target = self.paths.session_file(session_id);
@@ -286,6 +363,53 @@ impl RuntimeStore {
         fs::remove_file(&target).map_err(|_| {
             CoreError::FilesystemSecurity("failed to remove session metadata file".to_owned())
         })
+    }
+
+    fn write_private_temp_file(&self, session_id: &SessionId, bytes: &[u8]) -> CoreResult<PathBuf> {
+        let tmp_path = self.unique_temp_path(session_id);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(REQUIRED_FILE_MODE)
+            .open(&tmp_path)
+            .map_err(|_| {
+                CoreError::FilesystemSecurity(
+                    "failed to create private temporary session file".to_owned(),
+                )
+            })?;
+
+        let write_res = (|| -> CoreResult<()> {
+            // Normalize mode only on our newly-created exclusive FD so a restrictive
+            // process umask (e.g. 0177) cannot strip owner bits before verification.
+            file.set_permissions(Permissions::from_mode(REQUIRED_FILE_MODE))
+                .map_err(|_| {
+                    CoreError::FilesystemSecurity(
+                        "failed to apply 0600 mode to temporary session file".to_owned(),
+                    )
+                })?;
+            let fd_meta = file.metadata().map_err(|_| {
+                CoreError::FilesystemSecurity(
+                    "failed to stat open temporary session descriptor".to_owned(),
+                )
+            })?;
+            verify_regular_private_file(&fd_meta, self.expected_uid)?;
+
+            file.write_all(bytes).map_err(|_| {
+                CoreError::FilesystemSecurity("failed to write session metadata bytes".to_owned())
+            })?;
+            file.sync_all().map_err(|_| {
+                CoreError::FilesystemSecurity("failed to sync session metadata to disk".to_owned())
+            })?;
+            Ok(())
+        })();
+
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        Ok(tmp_path)
     }
 
     fn unique_temp_path(&self, session_id: &SessionId) -> PathBuf {
@@ -326,15 +450,33 @@ fn os_str_to_safe_str(raw: &OsStr) -> CoreResult<&str> {
     Ok(s)
 }
 
-fn verify_existing_base_dir(base_dir: &Path) -> CoreResult<()> {
-    let meta = fs::symlink_metadata(base_dir).map_err(|_| {
-        CoreError::RuntimeDirectory(
-            "XDG_RUNTIME_DIR directory does not exist or cannot be inspected".to_owned(),
-        )
-    })?;
+fn verify_existing_base_dir(base_dir: &Path, expected_uid: u32) -> CoreResult<()> {
+    let meta = match fs::symlink_metadata(base_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(CoreError::RuntimeDirectory(
+                "XDG_RUNTIME_DIR directory does not exist".to_owned(),
+            ));
+        }
+        Err(_) => {
+            return Err(CoreError::FilesystemSecurity(
+                "XDG_RUNTIME_DIR directory cannot be inspected".to_owned(),
+            ));
+        }
+    };
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(CoreError::FilesystemSecurity(
             "XDG_RUNTIME_DIR must be a real directory, not a symlink".to_owned(),
+        ));
+    }
+    if meta.uid() != expected_uid {
+        return Err(CoreError::FilesystemSecurity(
+            "XDG_RUNTIME_DIR is not owned by the current user".to_owned(),
+        ));
+    }
+    if (meta.mode() & FULL_MODE_MASK) != REQUIRED_DIR_MODE {
+        return Err(CoreError::FilesystemSecurity(
+            "XDG_RUNTIME_DIR must have exact 0700 permissions".to_owned(),
         ));
     }
     Ok(())
@@ -343,7 +485,7 @@ fn verify_existing_base_dir(base_dir: &Path) -> CoreResult<()> {
 fn ensure_private_dir(path: &Path, expected_uid: u32) -> CoreResult<()> {
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            match DirBuilder::new().mode(0o700).create(path) {
+            match DirBuilder::new().mode(REQUIRED_DIR_MODE).create(path) {
                 Ok(()) => {}
                 Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {}
                 Err(_) => {
@@ -377,9 +519,9 @@ fn verify_private_dir_meta(meta: &Metadata, expected_uid: u32) -> CoreResult<()>
             "runtime directory is not owned by the current user".to_owned(),
         ));
     }
-    if (meta.mode() & 0o077) != 0 {
+    if (meta.mode() & FULL_MODE_MASK) != REQUIRED_DIR_MODE {
         return Err(CoreError::FilesystemSecurity(
-            "runtime directory permissions are too permissive (expected 0700)".to_owned(),
+            "runtime directory must have exact 0700 permissions".to_owned(),
         ));
     }
     Ok(())
@@ -396,10 +538,114 @@ fn verify_regular_private_file(meta: &Metadata, expected_uid: u32) -> CoreResult
             "session metadata file is not owned by the current user".to_owned(),
         ));
     }
-    if (meta.mode() & 0o077) != 0 {
+    if (meta.mode() & FULL_MODE_MASK) != REQUIRED_FILE_MODE {
         return Err(CoreError::FilesystemSecurity(
-            "session metadata file permissions are too permissive (expected 0600)".to_owned(),
+            "session metadata file must have exact 0600 permissions".to_owned(),
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    use dpissoff_core::profile::ProfileName;
+    use dpissoff_core::session::RawSessionMetadata;
+
+    use super::*;
+
+    fn temp_test_dir(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("dpissoff-unit-{tag}-{}-{seq}", std::process::id()));
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
+        Ok(dir)
+    }
+
+    fn build_sample(id: SessionId, profile: &str) -> CoreResult<SessionMetadata> {
+        let pname = ProfileName::parse(profile)?;
+        SessionMetadata::try_new(RawSessionMetadata {
+            version: 1,
+            scope_unit: id.scope_unit(&pname),
+            session_id: id,
+            profile_name: pname.as_str().to_owned(),
+            dpissoff_pid: std::process::id(),
+            dpissoff_start_time_ticks: 1000,
+            app_pid: std::process::id() + 1,
+            app_start_time_ticks: 1001,
+            listen_v4: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41000)),
+            listen_v6: None,
+            started_at_unix: 1_760_000_000,
+        })
+    }
+
+    #[test]
+    fn rejects_wrong_expected_owner_uid_internally() -> Result<(), Box<dyn Error>> {
+        let dir = temp_test_dir("owner-unit")?;
+        let real_uid = current_non_root_euid()?;
+        let other_uid = if real_uid == 1 { 2 } else { 1 };
+        let paths = RuntimePaths::from_base_dir(dir.clone())?;
+        let store = RuntimeStore::with_verified_uid(paths, other_uid)?;
+        assert!(matches!(
+            store.ensure_layout(),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn with_verified_uid_rejects_root() {
+        let paths = RuntimePaths::from_base_dir(PathBuf::from("/run/user/1000"));
+        assert!(paths.is_ok());
+        if let Ok(p) = paths {
+            assert!(matches!(
+                RuntimeStore::with_verified_uid(p, 0),
+                Err(CoreError::RootForbidden)
+            ));
+        }
+    }
+
+    #[test]
+    fn reserve_session_retries_on_collision_and_halts_at_limit() -> Result<(), Box<dyn Error>> {
+        let dir = temp_test_dir("reserve-retry")?;
+        let paths = RuntimePaths::from_base_dir(dir.clone())?;
+        let store = RuntimeStore::with_paths(paths)?;
+
+        let first = SessionId::parse("11111111")?;
+        let second = SessionId::parse("22222222")?;
+        let seeded = build_sample(first.clone(), "discord")?;
+        store.create_session(&seeded)?;
+
+        let calls = AtomicUsize::new(0);
+        let (reserved, path) = store.reserve_session_with_generator(
+            || {
+                let idx = calls.fetch_add(1, AtomicOrdering::Relaxed);
+                if idx == 0 {
+                    Ok(first.clone())
+                } else {
+                    Ok(second.clone())
+                }
+            },
+            |id| build_sample(id, "firefox"),
+        )?;
+
+        assert_eq!(reserved.session_id(), &second);
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 2);
+        assert!(path.exists());
+
+        let exhausted = store
+            .reserve_session_with_generator(|| Ok(first.clone()), |id| build_sample(id, "curl"));
+        assert!(matches!(exhausted, Err(CoreError::SessionAlreadyExists(_))));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
