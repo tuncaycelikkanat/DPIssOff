@@ -3,7 +3,7 @@
 Bu dizin Architecture V2'ye ait mimari karar kayıtlarını (`ADR-V2-001`..`009`) ve ilk tasarımdaki (`ADR-0001`..`ADR-0011`, aktif repository dışında arşivlenmiştir) eski ADR'lerin kesin değerlendirmesini içerir.
 
 > [!NOTE]
-> Phase 1B gerçek Arch host doğrulaması (`13 PASS`, `4 PARTIAL`, `0 FAIL`) sonrasında V2 ADR statüleri güncellenmiştir. Yalnız `ADR-V2-008` kullanıcı lisans onayı (`OQ-08`) beklediği için **`PROPOSED`** (`REQUIRES USER DECISION`) durumundadır. Desteklenen statüler: `ACCEPTED`, `ACCEPTED WITH LIMITATIONS`, `PROPOSED`, `DEFERRED`, `SUPERSEDED`.
+> Phase 1B gerçek Arch host doğrulaması (`13 PASS`, `4 PARTIAL`, `0 FAIL`) ve `OQ-08` (`MIT OR Apache-2.0`) lisans onayı sonrasında tüm V2 ADR'leri (`ADR-V2-001`..`009`) kesinleştirilmiştir. Desteklenen statüler: `ACCEPTED`, `ACCEPTED WITH LIMITATIONS`, `PROPOSED`, `DEFERRED`, `SUPERSEDED`.
 
 ---
 
@@ -38,5 +38,5 @@ Bu dizin Architecture V2'ye ait mimari karar kayıtlarını (`ADR-V2-001`..`009`
 | `ADR-V2-005` | Yerel Proxy Güvenlik Modeli (`sock_diag` + SSRF) | **`ACCEPTED WITH LIMITATIONS`** | [0005-local-proxy-security-model.md](./0005-local-proxy-security-model.md) |
 | `ADR-V2-006` | Uygulama İzolasyonu Garantileri ve Sınırları | **`ACCEPTED WITH LIMITATIONS`** | [0006-application-isolation-guarantees.md](./0006-application-isolation-guarantees.md) |
 | `ADR-V2-007` | Hata ve Çökme Semantiği (`Fail-Open` vs `Fail-Closed`) | **`ACCEPTED`** | [0007-failure-semantics.md](./0007-failure-semantics.md) |
-| `ADR-V2-008` | Bağımlılık ve Açık Kaynak Lisans Stratejisi | **`PROPOSED`** *(User Decision)* | [0008-dependency-and-licensing-strategy.md](./0008-dependency-and-licensing-strategy.md) |
+| `ADR-V2-008` | Bağımlılık ve Açık Kaynak Lisans Stratejisi (`MIT OR Apache-2.0`) | **`ACCEPTED`** | [0008-dependency-and-licensing-strategy.md](./0008-dependency-and-licensing-strategy.md) |
 | `ADR-V2-009` | No-MITM, Sıfır Telemetri ve CLI-First İlkesi | **`ACCEPTED`** | [0009-no-mitm-zero-telemetry.md](./0009-no-mitm-zero-telemetry.md) |

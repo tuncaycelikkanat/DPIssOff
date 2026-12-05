@@ -37,6 +37,6 @@ Ayrıntılı analiz ve karar kayıtları kanonik belgelere işlenmiştir:
 - **`PARTIAL` PoC Disposition'ları ve Freeze Kapıları (`G1`–`G6`):** Ayrıntılar [docs/ARCHITECTURE_FREEZE.md](../docs/ARCHITECTURE_FREEZE.md) içindedir.
 
 ### Nihai 3 Düzeyli Hazırlık Kararı (Özet)
-1. **Architecture Freeze Readiness:** **`CONDITIONAL GO`** *(Yalnız `OQ-08` `MIT OR Apache-2.0` kullanıcı lisans onayı ve `G6` kalan risklerin kabulü beklenmektedir).*
-2. **Core Implementation Readiness:** **`CONDITIONAL GO`** *(Kullanıcı `OQ-08` onayı sonrası `feature/workspace-foundation` ile Milestone 1'e geçilebilir).*
+1. **Architecture Freeze Readiness:** **`CONDITIONAL GO`** *(`OQ-08` `MIT OR Apache-2.0` onaylandı; `G6` kalan risk kabulü bekleniyor).*
+2. **Core Implementation Readiness:** **`GO`** *(Kullanıcı `develop` birleştirmesi / Faz 3 başlangıç onayı sonrası `feature/workspace-foundation` ile Milestone 1'e geçilebilir).*
 3. **Production Release Readiness:** **`NO-GO`** *(Henüz üretim kodu yok; Alpha öncesi zorunlu `POC-07` multi-UID VM güvenlik kapısı ve tam test/güvenlik paketi tamamlanmalıdır).*

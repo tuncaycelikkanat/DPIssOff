@@ -28,7 +28,7 @@ flowchart LR
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- | :--- | :---: |
 | `T-V2-0.1` | V2 mimari, kapsam, güvenlik, PoC ve test dokümanlarının oluşturulması | — | `docs/*.md` | Tüm `REQ-V2-*` | `ARCH-001`..`DOC-001` | Tüm 14 bulgu ve 14 `REM-*` kararlı, linkler tutarlı, `audit/` değişmemiş | SHA-256 + link denetimi | `S` (Tamamlandı) |
 | `T-V2-0.2` | V2 ADR setinin ve eski ADR kararlarının kayıt altına alınması | `T-V2-0.1` | `docs/adr/*.md` | Tüm `REQ-V2-*` | `ARCH-002`, `ARCH-003` | 11 eski ADR değerlendirilmiş, 9 V2 ADR yazılmış | Doküman inceleme | `XS` (Tamamlandı) |
-| `T-V2-0.3` | Açık lisans kararının (`OQ-08`) seçilmesi (`MIT OR Apache-2.0` vs `GPL-3.0-or-later`) | `T-V2-0.2` | `docs/adr/0008-*` | `REQ-V2-S08` | `ARCH-002` | Lisans kararı proje sahibi tarafından onaylanır (`REQUIRES USER DECISION`) | Karar kaydı (`G5`) | `XS` (Kullanıcı Onayı Bekler) |
+| `T-V2-0.3` | Açık lisans kararının (`OQ-08`) seçilmesi (`MIT OR Apache-2.0`) | `T-V2-0.2` | `docs/adr/0008-*`, `LICENSE-MIT`, `LICENSE-APACHE`, `CONTRIBUTING.md` | `REQ-V2-S08` | `ARCH-002` | `MIT OR Apache-2.0` onaylandı, resmî lisans dosyaları ve katkı kuralı eklendi | Karar kaydı (`G5`) | `XS` (Tamamlandı) |
 
 ### Phase 1 — Proof of Concept (Tamamlandı: `13 PASS`, `4 PARTIAL`, `0 FAIL`)
 | Task ID | Description | Dependencies | Affected files | Related requirements | Related findings | Acceptance criteria | Validation method | Estimated effort |
@@ -38,11 +38,11 @@ flowchart LR
 | `T-V2-1.3` | Proxy güvenliği, SSRF/rebinding, multi-UID `sock_diag` ve dual-stack PoC'ları | `T-V2-0.1` | `research/poc/{security_access,ipv4_ipv6_dns}.py` | `REQ-V2-F05`, `REQ-V2-S02`, `REQ-V2-S03`, `REQ-V2-I02` | `SEC-001` | `POC-06`, `POC-08` `PASS`; `POC-07` `PARTIAL` (Alpha öncesi zorunlu VM kapısı) | `POC-06`, `POC-07`, `POC-08` | `S` (Tamamlandı) |
 | `T-V2-1.4` | Executor, half-close, server-first, timeout, Tokio `OQ-11` ve `netns` `tcpdump` PoC'ları | `T-V2-0.1` | `research/poc/{tcp_protocol,netns_lab_poc,rust_tokio_bench}` | `REQ-V2-F06`, `REQ-V2-F07`, `REQ-V2-S06`, `REQ-V2-I01` | `PROTO-001`, `PERF-001` | `POC-05`, `POC-10..13`, `POC-16`, `POC-17` gerçek hostta `PASS` | `POC-05`, `POC-10..13`, `POC-16`, `POC-17` | `M` (Tamamlandı) |
 
-### Phase 2 — Architecture Freeze (`CONDITIONAL GO` — `OQ-08` & `G6` Onayı Bekler)
+### Phase 2 — Architecture Freeze (`CONDITIONAL GO` — `G6` Risk Kabulü Onayı Bekler)
 | Task ID | Description | Dependencies | Affected files | Related requirements | Related findings | Acceptance criteria | Validation method | Estimated effort |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- | :--- | :---: |
 | `T-V2-2.1` | PoC bulgularına göre V2 doküman, güvenlik sözleşmesi, `TEST-V2-E01` ve ADR güncellemeleri | `T-V2-1.1`..`1.4` | `docs/*.md`, `docs/adr/*.md` | Tümü | Tümü | Çelişkiler giderilir, `TEST-V2-E01` revize edilir, ADR'ler güncellenir | Çapraz tutarlılık + link kontrolü | `XS` (Tamamlandı) |
-| `T-V2-2.2` | `OQ-08` lisans onayı + `G5`/`G6` Freeze Kapıları kapanışı | `T-V2-0.3`, `T-V2-2.1` | `docs/ARCHITECTURE_FREEZE.md`, `LICENSE*` | Tümü | Tümü | Proje sahibi `MIT OR Apache-2.0` ve `G6` risklerini onaylar | Freeze kontrol listesi | `XS` (Kullanıcı Onayı Bekler) |
+| `T-V2-2.2` | `OQ-08` (`MIT OR Apache-2.0`) kapanışı + `G6` kalan risk kabulü onayı | `T-V2-0.3`, `T-V2-2.1` | `docs/ARCHITECTURE_FREEZE.md`, `LICENSE-MIT`, `LICENSE-APACHE` | Tümü | Tümü | `OQ-08` tamamlandı; proje sahibi `G6` kalan riskleri ve `develop` birleştirmesini onaylar | Freeze kontrol listesi | `XS` (`G6` Onayı Bekler) |
 
 ### Phase 3 — Core Implementation
 | Task ID | Description | Dependencies | Affected files | Related requirements | Related findings | Acceptance criteria | Validation method | Estimated effort |
@@ -85,17 +85,17 @@ flowchart LR
 ## 3. Freeze Sonrası Kontrollü Uygulama Planı (`Milestone 1`–`Milestone 8`)
 
 > [!IMPORTANT]
-> **Uygulama Kapsam Sınırı:** Milestone 1–8 yalnızca Phase 2 `OQ-08` kullanıcı onayından sonra başlar. Faz 3–6 implementasyonu standart güvenli ağ programlama temelleri (SOCKS5 `CONNECT`, bounded parsing, TCP relay, timeout, launcher, sentetik `testkit/lab`) ile sınırlıdır; operasyonel DPI etkisizleştirme mekanizmaları gerçek üçüncü taraf ISS/uygulama ağlarına karşı test edilmez.
+> **Uygulama Kapsam Sınırı:** Milestone 1–8 yalnızca Phase 2 Freeze (`G6` & `develop` birleştirmesi) onayından sonra başlar. Faz 3–6 implementasyonu standart güvenli ağ programlama temelleri (SOCKS5 `CONNECT`, bounded parsing, TCP relay, timeout, launcher, sentetik `testkit/lab`) ile sınırlıdır; operasyonel DPI etkisizleştirme mekanizmaları gerçek üçüncü taraf ISS/uygulama ağlarına karşı test edilmez.
 
 ### Milestone 1 — Rust Workspace Foundation
 - **Goal:** 2-crate Cargo workspace (`dpissoff-core` + `dpissoff-cli`), derleme/lint disiplini ve test iskeletini kurmak (`T-V2-3.1`).
 - **Scope (Atomik Görevler):**
-  1. `T-V2-3.1a`: Onaylanan lisansa göre `LICENSE*` + kök `Cargo.toml` (`members = ["crates/dpissoff-core", "crates/dpissoff-cli"]`) + `rust-toolchain.toml` (`stable`).
-  2. `T-V2-3.1b`: `crates/dpissoff-core` (`#![forbid(unsafe_code)]`, sıfır I/O/Tokio) + `crates/dpissoff-cli` iskelet modülleri ve paylaşılan yapılandırılmış hata enum'ları (`CoreError`, `CliExitCode` `0..6`).
+  1. `T-V2-3.1a`: Mevcut `LICENSE-MIT` ve `LICENSE-APACHE` ile uyumlu kök `Cargo.toml` (`[workspace.package] license = "MIT OR Apache-2.0"`, `members = ["crates/dpissoff-core", "crates/dpissoff-cli"]`) + `rust-toolchain.toml` (`stable`).
+  2. `T-V2-3.1b`: `crates/dpissoff-core` (`#![forbid(unsafe_code)]`, sıfır I/O/Tokio, `license.workspace = true`) + `crates/dpissoff-cli` iskelet modülleri ve paylaşılan yapılandırılmış hata enum'ları (`CoreError`, `CliExitCode` `0..6`).
   3. `T-V2-3.1c`: `deny.toml` (`advisories`, `licenses`, `bans = ["rustls", "openssl", "native-tls", "zbus", "libnftables"]`, `sources`), `.github/workflows/ci.yml` (`fmt`, `clippy --all-targets -- -D warnings`, `test --locked`, `cargo deny check`).
   4. `T-V2-3.1d`: `fuzz/` iskeleti + sentetik test fixture dizini (`tests/fixtures/`, `pcap` yasağı) + rootless mock test yardımcıları.
-- **Dependencies:** `T-V2-2.2` (`OQ-08` lisans onayı & `G5`/`G6` kapanışı).
-- **Deliverables:** `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `deny.toml`, `LICENSE*`, `crates/dpissoff-{core,cli}`, `fuzz/`, `.github/workflows/ci.yml`.
+- **Dependencies:** `T-V2-2.2` (`OQ-08` tamamlandı; `G6` kalan risk kabulü ve branch merge onayı).
+- **Deliverables:** `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `deny.toml`, `crates/dpissoff-{core,cli}`, `fuzz/`, `.github/workflows/ci.yml`.
 - **Acceptance criteria:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace --locked`, `cargo deny check` sıfır uyarıyla geçer.
 - **Security requirements:** `REQ-V2-S04`, `REQ-V2-S08`, `#![forbid(unsafe_code)]` (`dpissoff-core`), `.unwrap()`/`.expect()` üretim kodunda yasak.
 - **Test requirements:** `TEST-V2-S09` + boş iskelet derleme/smoke testleri.

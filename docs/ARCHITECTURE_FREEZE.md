@@ -1,9 +1,9 @@
 # DPIssOff — Architecture Freeze Kapıları, Kararları ve Nihai Değerlendirme (`ARCHITECTURE_FREEZE`)
 
 > [!IMPORTANT]
-> **Architecture Freeze Statüsü — `CONDITIONAL GO` (Phase 2 Değerlendirmesi Tamamlandı; Kullanıcı `OQ-08` Lisans & `G6` Risk Onayı Bekleniyor).**
+> **Architecture Freeze Statüsü — `CONDITIONAL GO` (Phase 2 Değerlendirmesi Tamamlandı; `OQ-08` Lisans Kararı Kesinleşti, `G6` Risk Kabulü Onayı Bekleniyor).**
 >
-> Gerçek Arch Linux host PoC doğrulamaları (`13 PASS`, `4 PARTIAL`, `0 FAIL`, `0 BLOCKED`, `0 NOT RUN`) tamamlanmıştır ([aggregated_poc_status.json](../research/results/aggregated_poc_status.json)). Kullanıcı `OQ-08` açık kaynak lisansını (`MIT OR Apache-2.0` önerisi) ve `G6` kalan risklerini onaylayana kadar Freeze kesinleşmiş sayılmaz ve üretim koduna geçilmez.
+> Gerçek Arch Linux host PoC doğrulamaları (`13 PASS`, `4 PARTIAL`, `0 FAIL`, `0 BLOCKED`, `0 NOT RUN`) tamamlanmış ([aggregated_poc_status.json](../research/results/aggregated_poc_status.json)) ve proje sahibi `OQ-08` için **`MIT OR Apache-2.0`** çift lisansını onaylamıştır ([LICENSE-MIT](../LICENSE-MIT), [LICENSE-APACHE](../LICENSE-APACHE)). Yalnızca `G6` kalan risk kabulü ve branch birleştirme onayı beklenmektedir; henüz üretim kodu yazılmamıştır.
 
 ---
 
@@ -38,31 +38,33 @@ Desteklenen kapı statüleri: `SATISFIED` · `SATISFIED WITH ACCEPTED LIMITATION
 | **`G2`** | Güvenlik sınırları (`cross-UID vs same-UID`, SSRF, `euid=0`, no-MITM, `unsafe`) belgelenmiş ve mutabık kalınmış olmalı. | [SECURITY.md](./SECURITY.md) (10 maddelik MVP Security Contract) ve [THREAT_MODEL.md](./THREAT_MODEL.md) (5 saldırgan sınıfı matrisi). | Çok kullanıcılı VM yürütmesi (`G3` / Alpha kapısı). | Same-UID süreç izolasyonu garanti edilmez (`OUT OF SCOPE`); PoC ≠ üretim denetimi. | Yok. | **`SATISFIED`** |
 | **`G3`** | `POC-01..17` çalıştırılıp doğrulanmalı (başarısız olanlarda ADR revizyonu). *(Orijinal "17/17 PASS" beklentisi 4 kısmi çevre bağımlı PoC için dürüst disposition ile kaydedildi; kriter yapay gevşetilmedi.)* | `13 PASS` (`POC-03..06`, `08`, `10..17`), `4 PARTIAL` (`POC-01`, `02`, `07`, `09`), `0 FAIL`, Tokio `1.54.1` Run 1 & Run 2 (`256/256`, `7.17–7.18 MiB`). | Multi-UID VM (`POC-07`), gerçek Discord/Electron (`POC-01`/`02`/`09`), `1024` bağlantı & `veth` `split` tam `dpissoff-cli` ölçümleri. | `POC-17` yalnızca sentetik `lo` yakalamasıdır; PoC benchmark ≠ üretim kabul eşiği. | `POC-07`'nin Alpha öncesi zorunlu kapı olarak onaylanması (ve `01`/`02`/`09` M7 ertelemesi). | **`SATISFIED WITH ACCEPTED LIMITATIONS`** |
 | **`G4`** | Tüm `MUST` gereksinimleri rootless MVP test kapısına + `userns` CI runner gereksinimine bağlı olmalı; `TEST-V2-E01` fiziksel olarak tutarlı olmalı. | [TEST_STRATEGY.md](./TEST_STRATEGY.md) (`TEST-V2-E01` revize kaydı ve `TEST-V2-S02-VM` Alpha kapısı ayrımı). | Üretim test kodları (Faz 3+ kapsamı). | Kısıtlı sandbox runner'larda `netns` ayrı `unprivileged_userns_clone=1` CI runner'da koşulur. | Yok. | **`SATISFIED`** |
-| **`G5`** | Tüm MVP-etkili açık sorular kapatılmalı ve `LICENSE` seçimi proje sahibi tarafından onaylanmalı. | `OQ-09`, `OQ-11`, `OQ-15`, `OQ-V2-18` `RESOLVED`; `Cargo.lock` geçişli lisans uyumluluğu doğrulandı (`MIT OR Apache-2.0` uyumlu). | **`OQ-08` kullanıcı lisans onayı**; `OQ-V2-16` (Alpha VM blokajı); `OQ-01/02/12/13/17` (M4/M7). | `OQ-02`/`12`/`13` çekirdek implementasyonu bloklamaz. | **Kullanıcı Kararı: `OQ-08` için `MIT OR Apache-2.0` onayı.** | **`PARTIALLY SATISFIED`** |
-| **`G6`** | Kalan riskler (same-UID erişim, Node/updater kaçışı, UDP kapsam dışılığı, doğal fail-closed, PoC ≠ üretim) belgelenip onaylanmalı. | [SECURITY.md](./SECURITY.md) §6, [DISCORD_COMPATIBILITY.md](./DISCORD_COMPATIBILITY.md), [ARCHITECTURE_FREEZE.md](./ARCHITECTURE_FREEZE.md). | Proje sahibinin Phase 2 sign-off onayı. | Tüm bilinen MVP sınırlamaları dokümanlarda açıkça belirtilmiştir. | **Kullanıcı Kararı: Kalan MVP güvenlik/ürün risklerinin kabulü.** | **`PARTIALLY SATISFIED`** |
+| **`G5`** | Tüm MVP-etkili açık sorular kapatılmalı ve `LICENSE` seçimi proje sahibi tarafından onaylanmalı. | `OQ-08` (`MIT OR Apache-2.0`), `OQ-09`, `OQ-11`, `OQ-15`, `OQ-V2-18` `RESOLVED`; `LICENSE-MIT` + `LICENSE-APACHE` eklendi; `Cargo.lock` (`tokio 1.54.1`) geçişli lisans uyumluluğu doğrulandı. | `OQ-V2-16` (Alpha öncesi zorunlu multi-UID VM blokajı); `OQ-01/02/12/13/17` (M4/M7). | `OQ-02`/`12`/`13` çekirdek implementasyonu bloklamaz. | Yok (`OQ-08` kullanıcı kararı alındı; `OQ-V2-16` M7 Alpha kapısıdır). | **`SATISFIED WITH ACCEPTED LIMITATIONS`** |
+| **`G6`** | Kalan riskler (same-UID erişim, Node/updater kaçışı, UDP kapsam dışılığı, doğal fail-closed, PoC ≠ üretim) belgelenip onaylanmalı. | [SECURITY.md](./SECURITY.md) §6, [DISCORD_COMPATIBILITY.md](./DISCORD_COMPATIBILITY.md), [ARCHITECTURE_FREEZE.md](./ARCHITECTURE_FREEZE.md). | Proje sahibinin Phase 2 risk kabulü (`sign-off`) ve `develop` birleştirme onayı. | Tüm bilinen MVP sınırlamaları dokümanlarda açıkça belirtilmiştir. | **Kullanıcı Kararı: Kalan MVP güvenlik/ürün risklerinin kabulü ve Milestone 1 başlangıç onayı.** | **`PARTIALLY SATISFIED`** |
 
 ---
 
-## 3. Lisans Değerlendirmesi (`OQ-08` — `REQUIRES USER DECISION`)
+## 3. Lisans Kararı (`OQ-08` — `RESOLVED`: `MIT OR Apache-2.0`)
 
-- **Önerilen Lisans Modeli:** **`MIT OR Apache-2.0`** *(Rust ekosisteminin standart permissive dual-licensing modeli; kullanıcı ve katkıcıların ikisinden birini seçmesine izin verir).*
+- **Onaylanan Lisans Modeli:** **`MIT OR Apache-2.0`** *(kullanıcı tarafından `OQ-08` için onaylandı; çift lisanslı permissive Rust ekosistemi standardı)*.
+- **Depo ve Workspace Sözleşmesi:**
+  - Kök dizinde resmî, değiştirilmemiş [LICENSE-MIT](../LICENSE-MIT) (`Copyright (c) 2026 Tuncay Çelikkanat`) ve [LICENSE-APACHE](../LICENSE-APACHE) metinleri oluşturulmuştur (`ADR-V2-008` → **`ACCEPTED`**).
+  - Gelecekte oluşturulacak Cargo workspace için `[workspace.package] license = "MIT OR Apache-2.0"` SPDX ifadesi tanımlanmıştır.
+  - [CONTRIBUTING.md](../CONTRIBUTING.md) §4'te aksi açıkça belirtilmedikçe tüm katkıların aynı **`MIT OR Apache-2.0`** çift lisansı kapsamında sunulacağı kayıt altına alınmıştır.
 - **Bağımlılık & Geçişli Lisans Analizi (`research/poc/rust_tokio_bench/Cargo.toml` & `Cargo.lock`):**
-  - `tokio 1.54.1` (`MIT`), `bytes 1.12.2` (`MIT`), `libc 0.2.191`, `mio 1.2.5`, `socket2 0.6.5`, `signal-hook-registry 1.4.9`, `errno 0.3.15`, `pin-project-lite 0.2.19`, `proc-macro2 1.0.107`, `quote 1.0.47`, `syn 3.0.10` (`MIT OR Apache-2.0`), `unicode-ident 1.0.27` (`(MIT OR Apache-2.0) AND Unicode-3.0`), hedef platform dışı koşullu `wasi`/`windows-*` (`MIT`/`Apache-2.0`).
-  - MVP'de `libnftables` (`GPL-2.0-only`) olmadığı için copyleft çakışması yoktur (`ADR-V2-008`). `Apache-2.0` patent lisansı koruması ve `MIT` sadeliğini birlikte sunar; yalnızca telif bildirimi/lisans metni koruma yükümlülüğü getirir.
-- **Durum:** Kullanıcı onayı henüz alınmadığı için **`LICENSE-MIT` / `LICENSE-APACHE` oluşturulmamış** ve `ADR-V2-008` **`PROPOSED`** (`REQUIRES USER DECISION`) olarak bırakılmıştır.
+  - `tokio 1.54.1` (`MIT`), `bytes 1.12.2` (`MIT`), `libc 0.2.191`, `mio 1.2.5`, `socket2 0.6.5`, `signal-hook-registry 1.4.9`, `errno 0.3.15`, `pin-project-lite 0.2.19`, `proc-macro2 1.0.107`, `quote 1.0.47`, `syn 3.0.10` (`MIT OR Apache-2.0`), `unicode-ident 1.0.27` (`(MIT OR Apache-2.0) AND Unicode-3.0`), hedef platform dışı koşullu `wasi`/`windows-*` (`MIT`/`Apache-2.0`). Sıfır `GPL-2.0-only` veya copyleft çakışması vardır.
 
 ---
 
 ## 4. Nihai 3 Düzeyli Hazırlık Kararı
 
-> **Kritik Ayrım:** Architecture Freeze veya Core Implementation için koşullu onay mümkün iken, Production Release ayrı güvenlik ve uygulama test kapılarına tabidir.
+> **Kritik Ayrım:** Core Implementation için tüm teknik ön koşullar ve lisans kararı (`OQ-08`) tamamdır; Architecture Freeze son `G6` risk kabulünü beklerken Production Release ayrı güvenlik ve uygulama test kapılarına tabidir.
 
 | Değerlendirme Düzeyi | Karar | Gerekçe ve Şart |
 | :--- | :---: | :--- |
-| **1. Architecture Freeze Readiness** | **`CONDITIONAL GO`** | Teknik mimari (V2 2-crate, daemonsuz, rootless, `Tokio current_thread`), `TEST-V2-E01` revizyonu, 10 maddelik güvenlik sözleşmesi ve `ADR-V2-001..007,009` doğrulandı (`13 PASS`, `4 PARTIAL`, `0 FAIL`). **Tek eksik: `OQ-08` (`MIT OR Apache-2.0`) lisans seçimi ve `G6` kalan risk kabulü için kullanıcı onayı.** |
-| **2. Core Implementation Readiness** | **`CONDITIONAL GO`** | Kullanıcı `OQ-08` lisansını onayladığı anda Milestone 1 (`T-V2-3.1` — `feature/workspace-foundation` üzerinde 2-crate workspace, `deny.toml`, `LICENSE*`, CI) başlatılmaya hazırdır. |
-| **3. Production Release Readiness** | **`NO-GO`** | Henüz üretim kodu yoktur; Alpha/Release öncesi **zorunlu `POC-07` / `TEST-V2-S02-VM` multi-UID + `hidepid=2` güvenlik kapısı**, Milestone 1–8 testleri (`cargo fuzz`, `TEST-V2-P*`), ve Milestone 7 Discord/Electron kontrolleri tamamlanmadan yayın yapılamaz. |
+| **1. Architecture Freeze Readiness** | **`CONDITIONAL GO`** | Teknik mimari (`13 PASS`, `4 PARTIAL`, `0 FAIL`), `TEST-V2-E01` revizyonu, 10 maddelik güvenlik sözleşmesi, `ADR-V2-001..009` ve **`OQ-08` (`MIT OR Apache-2.0`)** tamamlandı. **Tek eksik: `G6` kalan risk kabulü onayı.** |
+| **2. Core Implementation Readiness** | **`GO`** | `OQ-08` lisansı kesinleştiği ve `LICENSE-MIT` / `LICENSE-APACHE` hazır olduğu için kullanıcı `develop` birleştirmesini ve Faz 3 başlangıcını onayladığı anda Milestone 1 (`T-V2-3.1` — `feature/workspace-foundation`) başlatılmaya hazırdır. |
+| **3. Production Release Readiness** | **`NO-GO`** | Henüz üretim kodu yoktur; Alpha/Release öncesi **zorunlu `POC-07` / `TEST-V2-S02-VM` multi-UID + `hidepid=2` güvenlik kapısı**, Milestone 1–8 testleri (`cargo fuzz`, `TEST-V2-P*`) ve Milestone 7 Discord/Electron kontrolleri tamamlanmadan yayın yapılamaz. |
 
 ### İlk İmplementasyon Aşaması (Onay Sonrası)
 - **Hedef Branch:** `feature/workspace-foundation` (`develop` üzerinden)
-- **İlk Görev:** `Milestone 1` (`T-V2-3.1a..d`: `Cargo.toml`, `crates/dpissoff-core`, `crates/dpissoff-cli`, `deny.toml`, `.github/workflows/ci.yml`, `LICENSE*`) — [DEVELOPMENT_ROADMAP.md](./DEVELOPMENT_ROADMAP.md) §3.
+- **İlk Görev:** `Milestone 1` (`T-V2-3.1a..d`: `Cargo.toml` `license = "MIT OR Apache-2.0"`, `crates/dpissoff-core`, `crates/dpissoff-cli`, `deny.toml`, `.github/workflows/ci.yml`) — [DEVELOPMENT_ROADMAP.md](./DEVELOPMENT_ROADMAP.md) §3.

@@ -51,7 +51,7 @@ Bu belge, gerçek Arch Linux host ortamında (`Linux 7.3.6-zen1-2-zen`, `x86_64`
 
 ---
 
-## 4. Lisans ve Architecture Freeze Geçiş Özeti
+## 4. Lisans Kararı (`OQ-08` Onaylandı) ve Architecture Freeze Geçiş Özeti
 
-- **Önerilen Lisans (`OQ-08`):** `MIT OR Apache-2.0` (`tokio 1.54.1` dahil tüm `Cargo.lock` geçişli bağımlılıkları `MIT`/`Apache-2.0`/`Unicode-3.0`/`ISC`/`BSD`/`Zlib` veya opsiyonel WASI/Windows stublarıyla tam uyumlu). Henüz kullanıcı onayı olmadığı için **`REQUIRES USER DECISION`** olarak bırakılmıştır (`LICENSE-*` oluşturulmadı).
+- **Benimsenen Lisans (`OQ-08` → `RESOLVED`):** Kullanıcı onayıyla **`MIT OR Apache-2.0`** çift lisansı benimsendi (`LICENSE-MIT`, `LICENSE-APACHE`, `ADR-V2-008` `ACCEPTED`; gelecek Cargo workspace SPDX değeri: `"MIT OR Apache-2.0"`). `tokio 1.54.1` dahil tüm `Cargo.lock` geçişli bağımlılıkları %100 uyumludur (copyleft çakışması `0`).
 - **Kanonik Freeze Kararı:** Tüm kapı değerlendirmeleri, güvenlik sözleşmesi ve 8 milestone implementasyon planı [docs/ARCHITECTURE_FREEZE.md](../docs/ARCHITECTURE_FREEZE.md) içindedir.

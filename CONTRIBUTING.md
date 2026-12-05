@@ -55,6 +55,7 @@ Rootless ağ izolasyon testleri için (`T-V2-3.7`):
 
 ## 4. Katkı Lisanslaması ve Güvenlik Bildirimi
 
-- **Lisans & DCO:** Proje lisansı (`OQ-08`, [docs/adr/0008-dependency-and-licensing-strategy.md](./docs/adr/0008-dependency-and-licensing-strategy.md)) için **`MIT OR Apache-2.0`** önerilmiştir ve kullanıcı onayı (`REQUIRES USER DECISION`) beklenmektedir. Ağır bir CLA yerine hafif **Developer Certificate of Origin (`Signed-off-by`)** modeli planlanmaktadır.
-- **Güvenlik Açıkları:** Güvenlik açıklarını herkese açık GitHub issue'su olarak **açmayın**. Süreç için [docs/SECURITY.md](./docs/SECURITY.md#6-ölçülebilir-güvenlik-garantileri-ve-bildirim-politikası) bölümünü izleyin.
+- **Çift Lisanslama (`MIT OR Apache-2.0` — `OQ-08` Onaylandı):** DPIssOff, [LICENSE-MIT](./LICENSE-MIT) veya [LICENSE-APACHE](./LICENSE-APACHE) (`SPDX: MIT OR Apache-2.0`) koşulları altında çift lisanslıdır (`ADR-V2-008`). Gelecekteki Cargo workspace yapılandırmasında (`Cargo.toml`) `license = "MIT OR Apache-2.0"` kullanılacaktır.
+- **Katkı Koşulu (Inbound = Outbound):** Aksi katkı sahibince açıkça belirtilmedikçe (Apache-2.0 Bölüm 5 anlamında), DPIssOff deposuna dahil edilmek üzere kasıtlı olarak gönderilen tüm katkılar ek şart veya kısıtlama olmaksızın aynı şekilde **`MIT OR Apache-2.0`** çift lisansı kapsamında sunulmuş kabul edilir. Hafif **Developer Certificate of Origin (`Signed-off-by`)** modeli planlanmaktadır.
+- **Güvenlik Açıkları:** Güvenlik açıklarını herkese açık GitHub issue'su olarak **açmayın**. Süreç için [docs/SECURITY.md](./docs/SECURITY.md#7-ölçülebilir-güvenlik-garantileri-ve-bildirim-politikası) bölümünü izleyin.
 - **Davranış Kuralları:** Teknik eleştiriler fikirlere ve koda yönelik olmalı, kişisel saldırı içermemelidir.

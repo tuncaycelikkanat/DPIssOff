@@ -125,7 +125,7 @@ Dizin `0700`, oturum JSON dosyaları `0600` izinle yazılır (`REQ-V2-I02`):
 ## 6. MVP (`v0.1`) Kabul Kapısı (Definition of Done)
 
 MVP (`v0.1`), şu şartların tümü sağlandığında yayınlanmaya hazır (Release Ready) sayılır:
-1. Faz 1 PoC kapısı (`13 PASS`, `4 PARTIAL`, `0 FAIL`) tamamlanmış; `OQ-08` kullanıcı lisans kararı ve Faz 2 Freeze (`G1`–`G6`) onaylanmış olmalıdır.
+1. Faz 1 PoC kapısı (`13 PASS`, `4 PARTIAL`, `0 FAIL`) tamamlanmış; `OQ-08` (`MIT OR Apache-2.0`) onaylanmış ve Faz 2 Freeze (`G1`–`G6`) kapatılmış olmalıdır.
 2. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` ve `cargo deny check` sıfır hata ile geçmelidir (`REQ-V2-S08`).
 3. [TEST_STRATEGY.md](./TEST_STRATEGY.md) içindeki tüm MVP rootless testleri (`TEST-V2-U01..U06`, `TEST-V2-F01..F04`, `TEST-V2-I01..I08`, `TEST-V2-E01..E06`, `TEST-V2-S01`, `TEST-V2-S03..S09`, `TEST-V2-R01..R05`, `TEST-V2-P01..P05`) yeşil olmalıdır.
 4. **Alpha Öncesi Zorunlu Güvenlik Kapısı (`POC-07` / `TEST-V2-S02-VM`):** Gerçek çok kullanıcılı VM ortamında (`UID 1000 vs UID 1001`, `NETLINK_SOCK_DIAG` fail-closed, `/proc` fallback ve `hidepid=2`) cross-UID erişim engeli doğrulaması tamamlanmalıdır. *(Bu test geçmeden cross-UID koruması doğrulanmış sayılmaz ve Alpha çıkışı yapılmaz.)*
