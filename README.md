@@ -1,0 +1,84 @@
+# DPIssOff
+
+> **Mind your own packets.**  
+> *Application-Selective DPI Circumvention for Linux.*
+
+> [!IMPORTANT]
+> **Proje Durumu — Proof of Concept Hazırlığı (Architecture V2):** Bu repository şu anda **Architecture V2** tasarım dokümantasyonunu ([docs/](./docs/README.md)) ve tarihsel denetim arşivini ([audit/](./audit/AUDIT_REPORT.md)) içermektedir. **Architecture Freeze henüz tamamlanmamıştır** ve henüz üretim kodu yazılmamıştır.
+
+---
+
+## DPIssOff Nedir?
+
+DPIssOff, Arch Linux (`x86_64`, `systemd`, `cgroup v2`) başta olmak üzere Linux sistemler için tasarlanan, **uygulama seçimine dayalı** ve açık kaynaklı bir DPI (Deep Packet Inspection) atlatma aracıdır.
+
+Architecture V2 MVP (`v0.1`) **rootless, daemonsuz ve oturum tabanlı** olarak tasarlanmıştır:
+- **Seçici Başlatma:** Seçilmeyen uygulamaların (Firefox, Steam, sistem servisleri vb.) ağ ayarlarına, DNS'ine veya trafiğine dokunulmaz.
+- **Oturum Başına İzole Proxy:** Her `dpissoff run <application>` çalıştırması kendi sürecinde ephemeral loopback SOCKS5 dinleyicisi (`127.0.0.1:0`, opsiyonel `[::1]:0`) açar, `systemd-run --user --scope --slice=app.slice` içinde uygulamayı başlatır ve oturum bitince kaynaklarını temizler.
+- **Stream Düzeyi Desync:** Yalnızca profilin `domains` listesiyle eşleşen `ClientHello` / HTTP istek çerçevelerine `tlsrec` ve `split` uygular; eşleşmeyen veya bilinmeyen protokolleri değiştirmeden relay eder (fail-open).
+
+### Ne Yapmaz?
+- **VPN veya anonimlik aracı değildir:** IP adresinizi gizlemez, dış sunucuya trafik yönlendirmez.
+- **TLS MITM yapmaz:** Sertifika üretmez/değiştirmez, şifreli içeriği çözmez veya okumaz.
+- **Telemetri içermez:** Parola, token, cookie, mesaj veya trafik verisi toplamaz/göndermez.
+- **MVP'de sistem değişikliği yapmaz:** Kalıcı daemon, privileged helper, `nftables`/firewall kuralı, routing veya sistem DNS değişikliği yoktur.
+
+---
+
+## Planlanan Mimari Özeti (Architecture V2 MVP)
+
+```mermaid
+flowchart LR
+    CLI["dpissoff run discord"] -->|"argv + --proxy-server"| SCOPE["systemd --user scope (app.slice)"]
+    SCOPE -->|"Loopback Ephemeral SOCKS5 :0"| PROXY["dpissoff Oturum Proxy (Rootless)"]
+    PROXY -->|"NETLINK_SOCK_DIAG UID + SSRF Filtresi"| CORE["dpissoff-core (Parser + Desync Planı)"]
+    CORE -->|"tlsrec / split veya Fail-Open"| NET["İnternet"]
+    OTHER["Diğer Uygulamalar"] -->|"Doğrudan (Dokunulmaz)"| NET
+```
+
+## Planlanan CLI Deneyimi (Örnek)
+
+```bash
+dpissoff run discord          # Discord'u scope içinde ve oturum SOCKS5 proxy'siyle başlatır
+dpissoff status               # Aktif oturumları listeler (ölü kayıtları budar)
+dpissoff stop discord         # Oturumu ve scope'u düzenli sonlandırır
+dpissoff profile validate discord
+dpissoff doctor --redact      # Salt-okunur ortam tanılaması (maskeli)
+```
+
+---
+
+## Bilinen Sınırlamalar (Architecture V2 MVP)
+
+- **Launcher-first:** Çalışmakta olan bir uygulamaya sonradan bağlanma (`attach`) desteklenmez; uygulama `dpissoff run` ile başlatılmalıdır.
+- **Proxy Flag Sınırı (`--proxy-server`):** MVP'de yalnızca `--proxy-server` bayrağını onurlandıran Chromium/Electron TCP akışları yakalanır; Node.js çekirdek modülleri, harici updater'lar veya proxy flag'i olmayan uygulamalar (örn. Firefox) kapsam dışındadır.
+- **UDP / Ses ve Görüntü:** MVP yalnızca TCP (`HTTP`/`HTTPS`/`WSS`) akışlarını işler; Discord sesli/görüntülü görüşme ve ekran paylaşımı (UDP) trafiğine dokunulmaz (hedef ağda UDP engelliyse MVP çözemez).
+- **Aynı-UID Güven Sınırı:** `NETLINK_SOCK_DIAG` yalnızca farklı Linux kullanıcılarının (`UID != owner`) erişimini engeller; aynı kullanıcı altındaki başka yerel süreçlere karşı uygulama kimliği doğrulaması sağlamaz.
+- **DNS:** MVP sistem resolver'ını (`getaddrinfo`) kullanır; sistem DNS ayarlarını değiştirmez.
+
+---
+
+## Doküman Haritası
+
+Tek aktif mimari kaynağı **[docs/](./docs/README.md)** dizinidir (`Architecture V2`):
+
+- **Giriş & Kapsam:** [docs/README.md](./docs/README.md) · [docs/PROJECT_SPECIFICATION.md](./docs/PROJECT_SPECIFICATION.md) · [docs/MVP_SPECIFICATION.md](./docs/MVP_SPECIFICATION.md) · [docs/OPEN_QUESTIONS.md](./docs/OPEN_QUESTIONS.md)
+- **Mimari & Yapı:** [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) · [docs/REPOSITORY_STRUCTURE.md](./docs/REPOSITORY_STRUCTURE.md) · [docs/AUDIT_REMEDIATION.md](./docs/AUDIT_REMEDIATION.md)
+- **İzolasyon & Uyumluluk:** [docs/APP_ISOLATION.md](./docs/APP_ISOLATION.md) · [docs/DISCORD_COMPATIBILITY.md](./docs/DISCORD_COMPATIBILITY.md)
+- **Güvenlik:** [docs/SECURITY.md](./docs/SECURITY.md) · [docs/THREAT_MODEL.md](./docs/THREAT_MODEL.md)
+- **PoC, Test, Yol Haritası & Freeze:** [docs/POC_PLAN.md](./docs/POC_PLAN.md) · [docs/TEST_STRATEGY.md](./docs/TEST_STRATEGY.md) · [docs/DEVELOPMENT_ROADMAP.md](./docs/DEVELOPMENT_ROADMAP.md) · [docs/TRACEABILITY_MATRIX.md](./docs/TRACEABILITY_MATRIX.md) · [docs/ARCHITECTURE_FREEZE.md](./docs/ARCHITECTURE_FREEZE.md)
+- **Kararlar & Katkı:** [docs/adr/README.md](./docs/adr/README.md) · [AGENTS.md](./AGENTS.md) · [CONTRIBUTING.md](./CONTRIBUTING.md)
+- **Tarihsel Denetim Arşivi (Salt-Okunur):** [audit/AUDIT_REPORT.md](./audit/AUDIT_REPORT.md) *(V1 tasarımı üzerine tarihsel denetimdir; aktif mimari talimatı değildir.)*
+
+---
+
+## English Summary
+
+**DPIssOff** (*"Mind your own packets"*) is a planned open-source, application-selective DPI circumvention tool for Linux (targeting Arch Linux `x86_64`, `systemd`, `cgroup v2`). Under **Architecture V2**, the MVP (`v0.1`) is designed as a **rootless, daemonless, session-based CLI launcher** with per-session ephemeral loopback SOCKS5 listeners, `NETLINK_SOCK_DIAG` cross-user UID verification, SSRF/DNS-rebinding filtering, and stream-level desync (`tlsrec`, `split`) without TLS MITM, external servers, or telemetry. Currently in the **Proof of Concept preparation phase**; Architecture Freeze is not yet complete and no production code exists yet.
+
+---
+
+## Yasal Uyarı ve Lisans
+
+- **Yasal Sorumluluk:** Ağ filtreleme atlatma araçlarının kullanımı ve dağıtımı yerel mevzuata tabi olabilir; bu yazılımın kullanımından doğan hukuki sorumluluk tamamen kullanıcıya aittir (`OQ-15`).
+- **Lisans:** Henüz kesinleştirilmedi (`OQ-08` — bkz. [docs/adr/0008-dependency-and-licensing-strategy.md](./docs/adr/0008-dependency-and-licensing-strategy.md)).
