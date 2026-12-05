@@ -97,7 +97,8 @@ def query_sock_diag_uid(
         else:
             return None
 
-        sockid = struct.pack("!HH", src_port, dst_port) + saddr + daddr + struct.pack("=IQ", 0, 0)
+        # INET_DIAG_NOCOOKIE = ~0ULL (0xFFFFFFFFFFFFFFFF) required for exact 4-tuple lookup
+        sockid = struct.pack("!HH", src_port, dst_port) + saddr + daddr + struct.pack("=IQ", 0, 0xFFFFFFFFFFFFFFFF)
         req = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 0, 0, 0xFFFFFFFF) + sockid
         nlmsg_len = 16 + len(req)
         hdr = struct.pack("=IHHII", nlmsg_len, SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST, 1, 0)
