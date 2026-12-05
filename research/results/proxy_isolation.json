@@ -1,0 +1,41 @@
+{
+  "suite": "proxy_isolation",
+  "pocs": {
+    "POC-02": {
+      "status": "PARTIAL",
+      "summary": "Synthetic Chromium TCP entered SOCKS5 while Node/UDP mocks bypassed directly; live Discord client not present/tested.",
+      "checks": {
+        "chromium_socks5_rc": 0,
+        "chromium_sni_captured_by_proxy": true,
+        "chromium_payload_intact": true,
+        "proxy_ignoring_node_tcp_bypassed_proxy": true,
+        "native_udp_bypassed_proxy": true,
+        "live_discord_tested": false
+      }
+    },
+    "POC-04": {
+      "status": "PASS",
+      "summary": "Independent ephemeral sessions had distinct ports, zero profile cross-talk, quota enforcement, and 0x07 command rejection.",
+      "checks": {
+        "distinct_ephemeral_ports": true,
+        "zero_profile_crosstalk": true,
+        "quota_enforced_when_full": true,
+        "udp_associate_reply_code": "0x7",
+        "bind_reply_code": "0x7",
+        "session_c_healthy_after_a_stopped": true
+      }
+    },
+    "POC-05": {
+      "status": "PARTIAL",
+      "summary": "3-app selectivity verified on loopback (App B bypassed proxies cleanly); netns/pcap baseline comparison blocked by unshare seccomp.",
+      "checks": {
+        "app_a_via_proxy_a": true,
+        "app_b_unselected_direct_and_unaffected": true,
+        "app_c_via_proxy_c": true,
+        "no_global_proxy_env_set": true,
+        "netns_unshare_rc": 1,
+        "netns_unshare_err": "unshare: unshare failed: Function not implemented"
+      }
+    }
+  }
+}
