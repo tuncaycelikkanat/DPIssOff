@@ -4,7 +4,7 @@
 > *Application-Selective DPI Circumvention for Linux.*
 
 > [!IMPORTANT]
-> **Proje Durumu — Faz 3 Core Implementation (`Milestone 1: Rust Workspace Foundation`):** Bu repository **Architecture V2** dokümantasyonunu ([docs/](./docs/README.md)), Phase 1/1B host PoC kanıtlarını (`13 PASS`, `4 PARTIAL`, `0 FAIL` — [research/POC_SUMMARY.md](./research/POC_SUMMARY.md)), **`MIT OR Apache-2.0`** çift lisansını ([LICENSE-MIT](./LICENSE-MIT), [LICENSE-APACHE](./LICENSE-APACHE)), **2-crate Rust workspace** altyapısını (`dpissoff-core` + `dpissoff-cli`) ve salt-okunur tarihsel denetim arşivini ([audit/](./audit/AUDIT_REPORT.md)) içerir. Architecture Freeze **`GO`**, Production Release **`NO-GO`** durumundadır (`run`/`stop`/`status`/`profile`/`doctor` henüz implemente edilmemiştir).
+> **Proje Durumu — Faz 3 Core Implementation (`Milestone 2: Configuration & Session Model`):** Bu repository **Architecture V2** dokümantasyonunu ([docs/](./docs/README.md)), Phase 1/1B host PoC kanıtlarını (`13 PASS`, `4 PARTIAL`, `0 FAIL` — [research/POC_SUMMARY.md](./research/POC_SUMMARY.md)), **`MIT OR Apache-2.0`** çift lisansını ([LICENSE-MIT](./LICENSE-MIT), [LICENSE-APACHE](./LICENSE-APACHE)), Milestone 1 workspace entegrasyonunu (`develop`) ve Milestone 2 yapılandırma/profil/oturum/runtime sınır modüllerini (`dpissoff-core` + `dpissoff-cli`, sentetik `tests/fixtures/*`, `fuzz/fuzz_targets/config_toml.rs`) içerir. Architecture Freeze **`GO`**, Production Release **`NO-GO`** durumundadır (`run`/`stop`/`status`/`profile`/`doctor` henüz implemente edilmemiştir).
 
 ---
 
@@ -36,19 +36,21 @@ flowchart LR
     OTHER["Diğer Uygulamalar"] -->|"Doğrudan (Dokunulmaz)"| NET
 ```
 
-## Geliştirme, Derleme ve Test (Milestone 1)
+## Geliştirme, Derleme ve Test (Milestone 2)
 
-- **Rust Gereksinimleri:** Edition `2024`, MSRV **`1.85`** ([Cargo.toml](./Cargo.toml), [rust-toolchain.toml](./rust-toolchain.toml); doğrulanan geliştirme ortamı `rustc 1.100.1` `stable`).
+- **Rust Gereksinimleri:** Edition `2024`, MSRV **`1.85`** ([Cargo.toml](./Cargo.toml), [rust-toolchain.toml](./rust-toolchain.toml); doğrulanan geliştirme ortamı `rustc 1.100.1` `stable` ve `rustc 1.85.0`).
 - **Sürüm Politikası:** Yayımlanmamış geliştirme ön-sürümü `0.1.0-dev`.
+- **Milestone 2 Bileşenleri:** `dpissoff-core` (`resource`, `config`, `profile`, `session`), `dpissoff-cli` (`runtime` `$XDG_RUNTIME_DIR` `0700`/`0600` atomik meta veri deposu), `tests/fixtures/{valid_config.toml,valid_discord_profile.toml}` ve izole `fuzz/fuzz_targets/config_toml.rs` (`libfuzzer-sys` + nightly gerektirir).
 
 ```bash
 # Derleme ve statik kalite kontrolleri
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo +1.85.0 test --workspace --locked
 cargo build --workspace --locked
 
-# Mevcut Milestone 1 CLI kullanımı (--help ve --version çalışır; alt komutlar henüz implemente edilmemiştir)
+# Mevcut CLI kullanımı (--help ve --version çalışır; alt komutlar henüz implemente edilmemiştir)
 cargo run --locked -p dpissoff-cli -- --help
 cargo run --locked -p dpissoff-cli -- --version
 ```
@@ -94,7 +96,7 @@ Tek aktif mimari kaynağı **[docs/](./docs/README.md)** dizinidir (`Architectur
 
 ## English Summary
 
-**DPIssOff** (*"Mind your own packets"*) is a planned open-source, application-selective DPI circumvention tool for Linux (targeting Arch Linux `x86_64`, `systemd`, `cgroup v2`). Under **Architecture V2**, the MVP (`v0.1`) is designed as a **rootless, daemonless, session-based CLI launcher** with per-session ephemeral loopback SOCKS5 listeners, `NETLINK_SOCK_DIAG` cross-user UID verification, SSRF/DNS-rebinding filtering, and stream-level desync (`tlsrec`, `split`) without TLS MITM, external servers, or telemetry. Currently in **Phase 3 Core Implementation (Milestone 1: Rust Workspace Foundation)** following completed Phase 2 Architecture Freeze (`13 PASS`, `4 PARTIAL`, `0 FAIL` on host PoC validation; dual-licensed under `MIT OR Apache-2.0`; 2-crate Cargo workspace `dpissoff-core` + `dpissoff-cli` with working `--help`/`--version` foundation). Session, launcher, and proxy subcommands are not implemented yet and Production Release remains `NO-GO`.
+**DPIssOff** (*"Mind your own packets"*) is a planned open-source, application-selective DPI circumvention tool for Linux (targeting Arch Linux `x86_64`, `systemd`, `cgroup v2`). Under **Architecture V2**, the MVP (`v0.1`) is designed as a **rootless, daemonless, session-based CLI launcher** with per-session ephemeral loopback SOCKS5 listeners, `NETLINK_SOCK_DIAG` cross-user UID verification, SSRF/DNS-rebinding filtering, and stream-level desync (`tlsrec`, `split`) without TLS MITM, external servers, or telemetry. Currently in **Phase 3 Core Implementation (`Milestone 2: Configuration & Session Model` on `feature/config-session-model`)** following completed Milestone 1 (`develop` integration) and Phase 2 Architecture Freeze (`13 PASS`, `4 PARTIAL`, `0 FAIL` on host PoC validation; dual-licensed under `MIT OR Apache-2.0`; typed TOML config/profile validation, bounded resource/timeout budgets, `SessionId`/`SessionMetadata`, and hardened `$XDG_RUNTIME_DIR` `0700`/`0600` persistence). Session, launcher, and proxy subcommands are not implemented yet and Production Release remains `NO-GO`.
 
 ---
 
