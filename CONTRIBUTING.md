@@ -1,7 +1,7 @@
 # DPIssOff'a Katkıda Bulunma Rehberi
 
 **Amaç:** DPIssOff geliştirme ortamını, derleme ve test iş akışını, kod stili ve commit kurallarını, katkı lisanslama sürecini ve güvenlik bildirimi yönlendirmesini özetler.  
-**Proje Durumu:** Phase 2 Architecture Freeze (`CONDITIONAL GO` — host PoC'ları tamamlandı, `OQ-08` kullanıcı lisans onayı bekleniyor; üretim kodu henüz yoktur).
+**Proje Durumu:** Faz 3 Core Implementation — Milestone 1 (`feature/workspace-foundation`; Architecture V2 Freeze tamamlandı, `MIT OR Apache-2.0`).
 
 ## İçindekiler
 - [1. Geliştirme Ortamı](#1-geliştirme-ortamı)
@@ -22,7 +22,7 @@ DPIssOff birincil olarak **Arch Linux (`x86_64`)** üzerinde geliştirilir:
 
 ## 2. Derleme ve Test İş Akışı
 
-*(Not: Depo Phase 2 Architecture Freeze aşamasındadır; `OQ-08` kullanıcı onayı sonrası `Milestone 1` `feature/workspace-foundation` ile `Cargo.toml` oluşturulduğunda aşağıdaki komutlar geçerli olacaktır.)*
+*(Faz 3 `Milestone 1` ile birlikte aşağıdaki workspace kontrolleri etkindir; `cargo deny check` aracı kurulu olan ortamlarda/CI'da çalıştırılır.)*
 
 ```bash
 cargo fmt --check

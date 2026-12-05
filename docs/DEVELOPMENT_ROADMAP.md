@@ -38,11 +38,11 @@ flowchart LR
 | `T-V2-1.3` | Proxy güvenliği, SSRF/rebinding, multi-UID `sock_diag` ve dual-stack PoC'ları | `T-V2-0.1` | `research/poc/{security_access,ipv4_ipv6_dns}.py` | `REQ-V2-F05`, `REQ-V2-S02`, `REQ-V2-S03`, `REQ-V2-I02` | `SEC-001` | `POC-06`, `POC-08` `PASS`; `POC-07` `PARTIAL` (Alpha öncesi zorunlu VM kapısı) | `POC-06`, `POC-07`, `POC-08` | `S` (Tamamlandı) |
 | `T-V2-1.4` | Executor, half-close, server-first, timeout, Tokio `OQ-11` ve `netns` `tcpdump` PoC'ları | `T-V2-0.1` | `research/poc/{tcp_protocol,netns_lab_poc,rust_tokio_bench}` | `REQ-V2-F06`, `REQ-V2-F07`, `REQ-V2-S06`, `REQ-V2-I01` | `PROTO-001`, `PERF-001` | `POC-05`, `POC-10..13`, `POC-16`, `POC-17` gerçek hostta `PASS` | `POC-05`, `POC-10..13`, `POC-16`, `POC-17` | `M` (Tamamlandı) |
 
-### Phase 2 — Architecture Freeze (`CONDITIONAL GO` — `G6` Risk Kabulü Onayı Bekler)
+### Phase 2 — Architecture Freeze (Tamamlandı — `GO`, `G6` Risk Kabulü Onaylandı)
 | Task ID | Description | Dependencies | Affected files | Related requirements | Related findings | Acceptance criteria | Validation method | Estimated effort |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- | :--- | :---: |
 | `T-V2-2.1` | PoC bulgularına göre V2 doküman, güvenlik sözleşmesi, `TEST-V2-E01` ve ADR güncellemeleri | `T-V2-1.1`..`1.4` | `docs/*.md`, `docs/adr/*.md` | Tümü | Tümü | Çelişkiler giderilir, `TEST-V2-E01` revize edilir, ADR'ler güncellenir | Çapraz tutarlılık + link kontrolü | `XS` (Tamamlandı) |
-| `T-V2-2.2` | `OQ-08` (`MIT OR Apache-2.0`) kapanışı + `G6` kalan risk kabulü onayı | `T-V2-0.3`, `T-V2-2.1` | `docs/ARCHITECTURE_FREEZE.md`, `LICENSE-MIT`, `LICENSE-APACHE` | Tümü | Tümü | `OQ-08` tamamlandı; proje sahibi `G6` kalan riskleri ve `develop` birleştirmesini onaylar | Freeze kontrol listesi | `XS` (`G6` Onayı Bekler) |
+| `T-V2-2.2` | `OQ-08` (`MIT OR Apache-2.0`) kapanışı + `G6` kalan risk kabulü onayı | `T-V2-0.3`, `T-V2-2.1` | `docs/ARCHITECTURE_FREEZE.md`, `LICENSE-MIT`, `LICENSE-APACHE` | Tümü | Tümü | `OQ-08` ve `G6` proje sahibi tarafından onaylandı | Freeze kontrol listesi | `XS` (Tamamlandı) |
 
 ### Phase 3 — Core Implementation
 | Task ID | Description | Dependencies | Affected files | Related requirements | Related findings | Acceptance criteria | Validation method | Estimated effort |
@@ -85,7 +85,7 @@ flowchart LR
 ## 3. Freeze Sonrası Kontrollü Uygulama Planı (`Milestone 1`–`Milestone 8`)
 
 > [!IMPORTANT]
-> **Uygulama Kapsam Sınırı:** Milestone 1–8 yalnızca Phase 2 Freeze (`G6` & `develop` birleştirmesi) onayından sonra başlar. Faz 3–6 implementasyonu standart güvenli ağ programlama temelleri (SOCKS5 `CONNECT`, bounded parsing, TCP relay, timeout, launcher, sentetik `testkit/lab`) ile sınırlıdır; operasyonel DPI etkisizleştirme mekanizmaları gerçek üçüncü taraf ISS/uygulama ağlarına karşı test edilmez.
+> **Uygulama Kapsam Sınırı:** Faz 3–6 implementasyonu standart güvenli ağ programlama temelleri (SOCKS5 `CONNECT`, bounded parsing, TCP relay, timeout, launcher, sentetik `testkit/lab`) ile sınırlıdır; operasyonel DPI etkisizleştirme mekanizmaları gerçek üçüncü taraf ISS/uygulama ağlarına karşı test edilmez.
 
 ### Milestone 1 — Rust Workspace Foundation
 - **Goal:** 2-crate Cargo workspace (`dpissoff-core` + `dpissoff-cli`), derleme/lint disiplini ve test iskeletini kurmak (`T-V2-3.1`).

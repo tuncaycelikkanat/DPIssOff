@@ -4,7 +4,7 @@
 > *Application-Selective DPI Circumvention for Linux.*
 
 > [!IMPORTANT]
-> **Aktif Mimari Tasarım — Phase 2 (`CONDITIONAL GO`):** Bu dizin (`docs/`), DPIssOff projesinin **tek aktif ve kanonik Architecture V2** dokümantasyonunu içerir. Eski Architecture V1 dokümanları aktif repository'den kaldırılıp arşivlenmiştir; [audit/](../audit/AUDIT_REPORT.md) ise tarihsel denetim referansı olarak salt-okunur korunmaktadır. Phase 1B PoC doğrulaması (`13 PASS`, `4 PARTIAL`, `0 FAIL`) ve `OQ-08` (`MIT OR Apache-2.0`) lisans seçimi tamamlanmıştır; Architecture Freeze son `G6` risk kabulünü beklemektedir ve henüz üretim kodu yazılmamıştır.
+> **Aktif Mimari Tasarım — Architecture Freeze Tamamlandı (`GO`):** Bu dizin (`docs/`), DPIssOff projesinin **tek aktif ve kanonik Architecture V2** dokümantasyonunu içerir. Eski Architecture V1 dokümanları aktif repository'den kaldırılıp arşivlenmiştir; [audit/](../audit/AUDIT_REPORT.md) ise tarihsel denetim referansı olarak salt-okunur korunmaktadır. Phase 1B PoC doğrulaması (`13 PASS`, `4 PARTIAL`, `0 FAIL`), `OQ-08` (`MIT OR Apache-2.0`) ve `G6` risk kabulü tamamlanmış olup Faz 3 Core Implementation (`Milestone 1`) başlatılmıştır.
 
 ---
 
@@ -14,7 +14,7 @@ DPIssOff Architecture V2, V1 mimarisindeki karmaşıklığı ve bağımsız tekn
 
 - **MVP (`v0.1`) Yapısı:** 2 crate (`dpissoff-core` + `dpissoff-cli`), tek `dpissoff` ikilisi; always-on daemon (`dpissoffd`), IPC crate (`dpissoff-ipc`), `dpissoff-helper`, `nftables` ve kalıcı sistem servisi **yoktur**.
 - **Oturum Başına İzole Proxy:** Her `dpissoff run <application>` çağrısı kendi sürecinde ephemeral loopback SOCKS5 dinleyicisi (`127.0.0.1:0` / `[::1]:0`) açar, `systemd-run --user --scope --slice=app.slice` ile uygulamayı başlatır ve `NETLINK_SOCK_DIAG` peer-UID kontrolü + SSRF filtresi uygular.
-- **Sert Doğrulama Sırası:** Faz 0 (Architecture V2) → Faz 1/1B (`13 PASS`, `4 PARTIAL`, `0 FAIL`, [POC_PLAN.md](./POC_PLAN.md)) → Faz 2 (`OQ-08` onaylandı; `G6` risk onayı bekler, [ARCHITECTURE_FREEZE.md](./ARCHITECTURE_FREEZE.md)) → Faz 3+ (`Milestone 1–8`, [DEVELOPMENT_ROADMAP.md](./DEVELOPMENT_ROADMAP.md)).
+- **Sert Doğrulama Sırası:** Faz 0 (Architecture V2) → Faz 1/1B (`13 PASS`, `4 PARTIAL`, `0 FAIL`, [POC_PLAN.md](./POC_PLAN.md)) → Faz 2 (Architecture Freeze **`GO`**, [ARCHITECTURE_FREEZE.md](./ARCHITECTURE_FREEZE.md)) → Faz 3+ (`Milestone 1–8`, [DEVELOPMENT_ROADMAP.md](./DEVELOPMENT_ROADMAP.md)).
 
 ---
 

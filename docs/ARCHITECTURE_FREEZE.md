@@ -1,9 +1,9 @@
 # DPIssOff — Architecture Freeze Kapıları, Kararları ve Nihai Değerlendirme (`ARCHITECTURE_FREEZE`)
 
 > [!IMPORTANT]
-> **Architecture Freeze Statüsü — `CONDITIONAL GO` (Phase 2 Değerlendirmesi Tamamlandı; `OQ-08` Lisans Kararı Kesinleşti, `G6` Risk Kabulü Onayı Bekleniyor).**
+> **Architecture Freeze Statüsü — `GO` (Phase 2 Tamamlandı: `OQ-08` `MIT OR Apache-2.0` ve `G6` Risk Kabulü Onaylandı; Production Release `NO-GO`).**
 >
-> Gerçek Arch Linux host PoC doğrulamaları (`13 PASS`, `4 PARTIAL`, `0 FAIL`, `0 BLOCKED`, `0 NOT RUN`) tamamlanmış ([aggregated_poc_status.json](../research/results/aggregated_poc_status.json)) ve proje sahibi `OQ-08` için **`MIT OR Apache-2.0`** çift lisansını onaylamıştır ([LICENSE-MIT](../LICENSE-MIT), [LICENSE-APACHE](../LICENSE-APACHE)). Yalnızca `G6` kalan risk kabulü ve branch birleştirme onayı beklenmektedir; henüz üretim kodu yazılmamıştır.
+> Gerçek Arch Linux host PoC doğrulamaları (`13 PASS`, `4 PARTIAL`, `0 FAIL`, `0 BLOCKED`, `0 NOT RUN`) tamamlanmış ([aggregated_poc_status.json](../research/results/aggregated_poc_status.json)), proje sahibi `OQ-08` (`MIT OR Apache-2.0`: [LICENSE-MIT](../LICENSE-MIT), [LICENSE-APACHE](../LICENSE-APACHE)) lisans kararını ve `G6` kalan risk kabulünü onaylamıştır. Alpha/Release zorunlu `POC-07` (`TEST-V2-S02-VM`) güvenlik kapısı ve Milestone 1–8 kalitesi sıkı şekilde korunarak Faz 3 (Milestone 1 — Rust Workspace Foundation) başlamaya hazırdır.
 
 ---
 
@@ -39,7 +39,7 @@ Desteklenen kapı statüleri: `SATISFIED` · `SATISFIED WITH ACCEPTED LIMITATION
 | **`G3`** | `POC-01..17` çalıştırılıp doğrulanmalı (başarısız olanlarda ADR revizyonu). *(Orijinal "17/17 PASS" beklentisi 4 kısmi çevre bağımlı PoC için dürüst disposition ile kaydedildi; kriter yapay gevşetilmedi.)* | `13 PASS` (`POC-03..06`, `08`, `10..17`), `4 PARTIAL` (`POC-01`, `02`, `07`, `09`), `0 FAIL`, Tokio `1.54.1` Run 1 & Run 2 (`256/256`, `7.17–7.18 MiB`). | Multi-UID VM (`POC-07`), gerçek Discord/Electron (`POC-01`/`02`/`09`), `1024` bağlantı & `veth` `split` tam `dpissoff-cli` ölçümleri. | `POC-17` yalnızca sentetik `lo` yakalamasıdır; PoC benchmark ≠ üretim kabul eşiği. | `POC-07`'nin Alpha öncesi zorunlu kapı olarak onaylanması (ve `01`/`02`/`09` M7 ertelemesi). | **`SATISFIED WITH ACCEPTED LIMITATIONS`** |
 | **`G4`** | Tüm `MUST` gereksinimleri rootless MVP test kapısına + `userns` CI runner gereksinimine bağlı olmalı; `TEST-V2-E01` fiziksel olarak tutarlı olmalı. | [TEST_STRATEGY.md](./TEST_STRATEGY.md) (`TEST-V2-E01` revize kaydı ve `TEST-V2-S02-VM` Alpha kapısı ayrımı). | Üretim test kodları (Faz 3+ kapsamı). | Kısıtlı sandbox runner'larda `netns` ayrı `unprivileged_userns_clone=1` CI runner'da koşulur. | Yok. | **`SATISFIED`** |
 | **`G5`** | Tüm MVP-etkili açık sorular kapatılmalı ve `LICENSE` seçimi proje sahibi tarafından onaylanmalı. | `OQ-08` (`MIT OR Apache-2.0`), `OQ-09`, `OQ-11`, `OQ-15`, `OQ-V2-18` `RESOLVED`; `LICENSE-MIT` + `LICENSE-APACHE` eklendi; `Cargo.lock` (`tokio 1.54.1`) geçişli lisans uyumluluğu doğrulandı. | `OQ-V2-16` (Alpha öncesi zorunlu multi-UID VM blokajı); `OQ-01/02/12/13/17` (M4/M7). | `OQ-02`/`12`/`13` çekirdek implementasyonu bloklamaz. | Yok (`OQ-08` kullanıcı kararı alındı; `OQ-V2-16` M7 Alpha kapısıdır). | **`SATISFIED WITH ACCEPTED LIMITATIONS`** |
-| **`G6`** | Kalan riskler (same-UID erişim, Node/updater kaçışı, UDP kapsam dışılığı, doğal fail-closed, PoC ≠ üretim) belgelenip onaylanmalı. | [SECURITY.md](./SECURITY.md) §6, [DISCORD_COMPATIBILITY.md](./DISCORD_COMPATIBILITY.md), [ARCHITECTURE_FREEZE.md](./ARCHITECTURE_FREEZE.md). | Proje sahibinin Phase 2 risk kabulü (`sign-off`) ve `develop` birleştirme onayı. | Tüm bilinen MVP sınırlamaları dokümanlarda açıkça belirtilmiştir. | **Kullanıcı Kararı: Kalan MVP güvenlik/ürün risklerinin kabulü ve Milestone 1 başlangıç onayı.** | **`PARTIALLY SATISFIED`** |
+| **`G6`** | Kalan riskler (same-UID erişim, Node/updater kaçışı, UDP kapsam dışılığı, doğal fail-closed, PoC ≠ üretim) belgelenip onaylanmalı. | [SECURITY.md](./SECURITY.md) §6, [DISCORD_COMPATIBILITY.md](./DISCORD_COMPATIBILITY.md), Proje sahibi Phase 2 `G6` risk kabulü (`sign-off`) kaydı. | Alpha öncesi zorunlu VM testi (`POC-07`) ve M7 uygulama kontrolleri. | Tüm bilinen MVP sınırlamaları proje sahibi tarafından kabul edildi; eksik güvenlik testleri ve Alpha/Release kapıları kaldırılmadı. | Yok (Proje sahibi onayladı). | **`SATISFIED`** |
 
 ---
 
@@ -61,9 +61,9 @@ Desteklenen kapı statüleri: `SATISFIED` · `SATISFIED WITH ACCEPTED LIMITATION
 
 | Değerlendirme Düzeyi | Karar | Gerekçe ve Şart |
 | :--- | :---: | :--- |
-| **1. Architecture Freeze Readiness** | **`CONDITIONAL GO`** | Teknik mimari (`13 PASS`, `4 PARTIAL`, `0 FAIL`), `TEST-V2-E01` revizyonu, 10 maddelik güvenlik sözleşmesi, `ADR-V2-001..009` ve **`OQ-08` (`MIT OR Apache-2.0`)** tamamlandı. **Tek eksik: `G6` kalan risk kabulü onayı.** |
-| **2. Core Implementation Readiness** | **`GO`** | `OQ-08` lisansı kesinleştiği ve `LICENSE-MIT` / `LICENSE-APACHE` hazır olduğu için kullanıcı `develop` birleştirmesini ve Faz 3 başlangıcını onayladığı anda Milestone 1 (`T-V2-3.1` — `feature/workspace-foundation`) başlatılmaya hazırdır. |
-| **3. Production Release Readiness** | **`NO-GO`** | Henüz üretim kodu yoktur; Alpha/Release öncesi **zorunlu `POC-07` / `TEST-V2-S02-VM` multi-UID + `hidepid=2` güvenlik kapısı**, Milestone 1–8 testleri (`cargo fuzz`, `TEST-V2-P*`) ve Milestone 7 Discord/Electron kontrolleri tamamlanmadan yayın yapılamaz. |
+| **1. Architecture Freeze Readiness** | **`GO`** | Teknik mimari (`13 PASS`, `4 PARTIAL`, `0 FAIL`), `TEST-V2-E01` revizyonu, 10 maddelik güvenlik sözleşmesi, `ADR-V2-001..009`, `OQ-08` (`MIT OR Apache-2.0`) ve **`G6` kalan risk kabulü** proje sahibi tarafından onaylandı. |
+| **2. Core Implementation Readiness** | **`GO`** | `develop` üzerinde `docs/architecture-freeze` birleştirmesi ve **`feature/workspace-foundation`** üzerinde **Milestone 1 (`T-V2-3.1`)** hemen yürütülmektedir. |
+| **3. Production Release Readiness** | **`NO-GO`** | Üretim kodu henüz başlangıç aşamasındadır; Alpha/Release öncesi **zorunlu `POC-07` / `TEST-V2-S02-VM` multi-UID + `hidepid=2` güvenlik kapısı**, Milestone 1–8 testleri ve Milestone 7 Discord/Electron kontrolleri tamamlanmadan yayın yapılamaz. |
 
 ### İlk İmplementasyon Aşaması (Onay Sonrası)
 - **Hedef Branch:** `feature/workspace-foundation` (`develop` üzerinden)
