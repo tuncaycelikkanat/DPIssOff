@@ -2,6 +2,7 @@
 //! Pure, I/O-free core library foundation for DPIssOff.
 
 pub mod error;
+pub mod resource;
 
 pub use error::{CoreError, CoreResult, ExitCode};
 

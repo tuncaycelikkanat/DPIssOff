@@ -42,6 +42,25 @@ pub enum CoreError {
     RootForbidden,
     /// Effective UID verification could not be completed (fail-closed).
     PrivilegeCheckFailed,
+    /// Configuration or profile schema version is unsupported.
+    UnsupportedConfigVersion {
+        /// Version integer encountered in input.
+        found: u64,
+        /// Version integer supported by this release.
+        expected: u32,
+    },
+    /// Application profile failed validation (`docs/MVP_SPECIFICATION.md`).
+    InvalidProfile(String),
+    /// Session identifier failed strict format validation (`8` lowercase hex chars).
+    InvalidSessionId(String),
+    /// Resource or timeout budget is outside canonical bounds (`REQ-V2-S06`).
+    InvalidResourceBudget(String),
+    /// Persisted session metadata is malformed or violates invariants.
+    InvalidMetadata(String),
+    /// Runtime environment directory (`XDG_RUNTIME_DIR`) is missing or invalid.
+    RuntimeDirectory(String),
+    /// Runtime filesystem ownership or mode boundary check failed (`0700`/`0600`).
+    FilesystemSecurity(String),
 }
 
 impl CoreError {
@@ -50,10 +69,17 @@ impl CoreError {
     pub const fn exit_code(&self) -> ExitCode {
         match self {
             Self::InvalidArgument(_) => ExitCode::UsageError,
-            Self::InvalidConfig(_) => ExitCode::ConfigError,
-            Self::NotImplemented(_) | Self::RootForbidden | Self::PrivilegeCheckFailed => {
-                ExitCode::RuntimeError
-            }
+            Self::InvalidConfig(_)
+            | Self::UnsupportedConfigVersion { .. }
+            | Self::InvalidProfile(_)
+            | Self::InvalidSessionId(_)
+            | Self::InvalidResourceBudget(_)
+            | Self::InvalidMetadata(_) => ExitCode::ConfigError,
+            Self::RuntimeDirectory(_) => ExitCode::EnvironmentUnavailable,
+            Self::NotImplemented(_)
+            | Self::RootForbidden
+            | Self::PrivilegeCheckFailed
+            | Self::FilesystemSecurity(_) => ExitCode::RuntimeError,
         }
     }
 }
@@ -73,6 +99,16 @@ impl fmt::Display for CoreError {
             Self::PrivilegeCheckFailed => {
                 write!(f, "failed to verify effective user id (fail-closed)")
             }
+            Self::UnsupportedConfigVersion { found, expected } => write!(
+                f,
+                "unsupported schema version {found} (expected version {expected})"
+            ),
+            Self::InvalidProfile(msg) => write!(f, "invalid profile: {msg}"),
+            Self::InvalidSessionId(msg) => write!(f, "invalid session id: {msg}"),
+            Self::InvalidResourceBudget(msg) => write!(f, "invalid resource budget: {msg}"),
+            Self::InvalidMetadata(msg) => write!(f, "invalid session metadata: {msg}"),
+            Self::RuntimeDirectory(msg) => write!(f, "runtime directory error: {msg}"),
+            Self::FilesystemSecurity(msg) => write!(f, "filesystem security error: {msg}"),
         }
     }
 }
