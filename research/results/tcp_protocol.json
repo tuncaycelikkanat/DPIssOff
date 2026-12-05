@@ -1,0 +1,60 @@
+{
+  "suite": "tcp_protocol",
+  "pocs": {
+    "POC-10": {
+      "status": "PASS",
+      "summary": "Half-close delivered 4096B response after client EOF with 0 byte loss; stalled half-close reaped on timeout with 0 FD leak.",
+      "checks": {
+        "half_close_4k_intact": true,
+        "stalled_half_close_reap_ms": 351.91,
+        "fd_before": 11,
+        "fd_after": 11
+      }
+    },
+    "POC-11": {
+      "status": "PASS",
+      "summary": "Server-speaks-first banner arrived in 0.06 ms (< 50 ms) without waiting for 2000 ms peek timeout.",
+      "checks": {
+        "banner_received": true,
+        "first_byte_latency_ms": 0.06,
+        "bidirectional_after_banner_ok": true,
+        "fastpath_counter": 1
+      }
+    },
+    "POC-12": {
+      "status": "PASS",
+      "summary": "Handshake/idle timeouts, upstream refused (0x05), partial reads, 256 KiB backpressure, TCP RST, and 0 FD leak verified.",
+      "checks": {
+        "handshake_timeout_closed": true,
+        "upstream_refused_0x05": true,
+        "partial_rw_intact": true,
+        "backpressure_256k_bytes": 262144,
+        "tcp_rst_handled": true,
+        "idle_timeout_closed": true,
+        "fd_start": 11,
+        "fd_end": 11
+      }
+    },
+    "POC-16": {
+      "status": "PASS",
+      "summary": "Bounded <=16 KiB TLS/HTTP parsing, 200 malformed inputs (0 exceptions), and SHA-256 byte-exact fail-open relay verified (NOT a DPI efficacy proof).",
+      "checks": {
+        "synthetic_tls_sni_ok": true,
+        "synthetic_http_host_ok": true,
+        "oversized_16kib_bounded": true,
+        "malformed_200_exceptions": 0,
+        "fail_open_binary_sha256_match": true,
+        "proves_wire_segments_or_isp_dpi": false
+      }
+    },
+    "POC-17": {
+      "status": "BLOCKED",
+      "summary": "unshare --user --map-root-user --net failed in sandbox (Function not implemented); veth + tcpdump wire observation requires userns-enabled host.",
+      "checks": {
+        "unshare_rc": 1,
+        "unshare_stderr": "unshare: unshare failed: Function not implemented",
+        "wire_tcpdump_ran": false
+      }
+    }
+  }
+}

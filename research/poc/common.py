@@ -611,11 +611,12 @@ class LocalTestSocks5Proxy:
         t2 = asyncio.create_task(pump(u_reader, c_writer))
         done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
         if pending:
-            _, still_pending = await asyncio.wait(pending, timeout=self.cfg.half_close_timeout)
+            done2, still_pending = await asyncio.wait(pending, timeout=self.cfg.half_close_timeout)
             for p in still_pending:
                 p.cancel()
             if still_pending:
                 await asyncio.gather(*still_pending, return_exceptions=True)
+            await asyncio.gather(*done2, return_exceptions=True)
         await asyncio.gather(*done, return_exceptions=True)
 
 
