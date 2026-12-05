@@ -14,8 +14,8 @@ V1'de MVP kapısında VM gerektiren testlerin yer alması teslim kapısını kil
    - **Integration (`TEST-V2-I*`):** Localhost soketleri, enjekte `UidProvider` trait'i (`euid == 0` ve farklı UID mantığı), `systemd --user` scope veya mock launcher, root gerektirmez.
    - **Rootless `netns` E2E (`TEST-V2-E*`, `TEST-V2-P*`):** `unshare --user --map-root-user --net` ile 3'lü `netns` lab + `dpi-sim` + `tcpdump` baseline karşılaştırması.
    - *CI Runner Notu (`EXP-04` Dersi):* `EXP-04` bazı kısıtlı sandbox/container runner'larda `unshare` syscalls'ının `Function not implemented` ile kapalı olabileceğini göstermiştir. CI iş akışında `unprivileged_userns_clone=1` destekleyen standart Linux runner kullanılmalı; kapalı ortamlarda `netns` katmanı açıkça `SKIPPED (no userns)` olarak ayrılıp host/CI runner üzerinde koşulmalıdır.
-2. **Genişletilmiş / Çok Kullanıcılı VM Kapısı (İsteğe Bağlı `v0.1` Ek Doğrulaması & Faz 7 Zorunlusu):**
-   - Gerçek çok kullanıcılı (`UID 1000` vs `UID 1001`) `TEST-V2-S02-VM`, gerçek kernel PID wrap-around ve Faz 7 `dpissoff-helper` (`nft flush ruleset` `EPERM`, `O_NOFOLLOW`, `firewalld`/`UFW`) testleri izole QEMU / `virtme-ng` VM'de koşulur.
+2. **Genişletilmiş / Çok Kullanıcılı VM Kapısı (Alpha Öncesi Zorunlu Güvenlik Kapısı & Faz 7):**
+   - Gerçek çok kullanıcılı (`UID 1000` vs `UID 1001`, `/proc` fallback ve `hidepid=2`) **`TEST-V2-S02-VM`** testi (`POC-07`) **Alpha çıkışı öncesi zorunlu güvenlik kapısıdır** (`MANDATORY SECURITY GATE BEFORE ALPHA`). Gerçek kernel PID wrap-around ve Faz 7 `dpissoff-helper` (`nft flush ruleset` `EPERM`, `O_NOFOLLOW`, `firewalld`/`UFW`) testleri de izole QEMU / `virtme-ng` VM'de koşulur.
 
 ---
 
@@ -61,14 +61,14 @@ V1'de MVP kapısında VM gerektiren testlerin yer alması teslim kapısını kil
 
 | ID | Hedef | Ortam | İlgili `REQ` |
 | :--- | :--- | :---: | :--- |
-| `TEST-V2-E01` | `netns` + `dpi-sim` (`stateless`) bypass (`tlsrec`, `split`) + seçilmeyen süreç `pcap` baseline ile **%100 byte/segment özdeş** | Rootless `netns` | `REQ-V2-F07`, `REQ-V2-I01` |
+| `TEST-V2-E01` | `netns` + `dpi-sim` (`stateless`) bypass (`tlsrec`, `split`) + seçilmeyen süreçte doğrudan yol, `0` proxy kabulü, sıfır env/sistem mutasyonu ve bozulmamış payload (revize kriter) | Rootless `netns` | `REQ-V2-F07`, `REQ-V2-I01` |
 | `TEST-V2-E02` | Paralel iki profil (`profilA` `tlsrec` vs `profilB` `split`) farklı `domains` politikasını karıştırmaz (`ARCH-001` çözümü) | Rootless `netns` | `REQ-V2-F04`, `REQ-V2-I01` |
 | `TEST-V2-E03` | Alt süreçlerin (`fork`/`exec`) scope'ta kalması ve `cgroup.events` (`populated=0`) ile temizlenmesi | Rootless `systemd` | `REQ-V2-F09` |
 | `TEST-V2-E04` | Tam IPv4 + IPv6 (`[::1]:0`, `fd00::/64`) eşdeğer bypass + IPv6 kapalı hostta zarif fallback | Rootless `netns` | `REQ-V2-F05` |
 | `TEST-V2-E05` | `dpissoff stop` sonrası yeni bağlantıların proxy'siz doğrudan baseline'a dönmesi | Rootless `netns` | `REQ-V2-F10`, `REQ-V2-I03` |
 | `TEST-V2-E06` | PID reuse simülasyonu (farklı `start_time` enjekte edilmiş runtime JSON ile sahte `SIGTERM` yok) | Rootless (`TEST-V2-E06-VM` opsiyonel) | `REQ-V2-I03` |
 | `TEST-V2-S01` | `euid == 0` reddi (`UidProvider` unit/integration + opsiyonel `unshare -r`) | Rootless | `REQ-V2-S01` |
-| `TEST-V2-S02` | `NETLINK_SOCK_DIAG` peer-UID kontrolü, `/proc/net/tcp{,6}` fallback, lookup hatasında fail-closed (`TEST-V2-S02-VM`: `UID 1000 vs 1001`) | Rootless + Opsiyonel VM | `REQ-V2-S02`, `REQ-V2-I02` |
+| `TEST-V2-S02` | `NETLINK_SOCK_DIAG` peer-UID kontrolü, `/proc/net/tcp{,6}` fallback, lookup hatasında fail-closed (`TEST-V2-S02-VM`: `UID 1000 vs 1001` Alpha öncesi zorunlu) | Rootless + **Zorunlu Alpha VM** | `REQ-V2-S02`, `REQ-V2-I02` |
 | `TEST-V2-S03` | SSRF CIDR (`127/8`, `169.254/16`, RFC1918, ULA, `::ffff:127.0.0.1`), port allowlist ve DNS rebinding reddi | Rootless | `REQ-V2-S03` |
 | `TEST-V2-S04` | Loopback-only bind doğrulaması (`0.0.0.0` ve `::` reddi) | Rootless | `REQ-V2-S02` |
 | `TEST-V2-S05` | Shell injection yasağı (`exec` metakarakter reddi, `sh -c` çağrılmaması) | Rootless | `REQ-V2-S05` |
@@ -78,3 +78,18 @@ V1'de MVP kapısında VM gerektiren testlerin yer alması teslim kapısını kil
 | `TEST-V2-S09` | `cargo deny check` + MVP ikilisinde `rustls`/`openssl`/`zbus` bulunmaması | CI | `REQ-V2-S04`, `REQ-V2-S08` |
 | `TEST-V2-R01..R05` | `SIGTERM`, `SIGINT`, `SIGKILL` stale JSON budama, uygulama çökmesi (`populated=0`), ağ kaybı / IP değişimi sonrası temizlik | Rootless | `REQ-V2-F10`, `REQ-V2-I03` |
 | `TEST-V2-P01..P05` | Idle RSS, aktif 256/1024 bağlantı `VmHWM`/FD/thread, 100 Mbit/s CPU/throughput oranı, p95 gecikme, başlatma/durdurma süresi | Rootless `netns` | `REQ-V2-S06` |
+
+---
+
+## 4. Test Kriteri Revizyon Kaydı (`TEST-V2-E01` / `POC-05`)
+
+- **Eski kriter:** Seçilmeyen uygulamanın paralel `pcap` akışının segment sayısı, uzunlukları, TCP options ve ham ağ baytları itibarıyla baseline ile **`%100` byte/paket özdeş** olması (`POC_PLAN.md` `POC-05`, ilk `TEST-V2-E01` satırı).
+- **Teknik problem:** Ayrı TCP bağlantılarında **TCP sequence/acknowledgment numaraları, ephemeral kaynak portlar, zamanlama, kernel scheduling ve socket buffering/offload birleştirmeleri** doğal ve meşru olarak değişir. Bu alanların birebir aynı kalmasını zorunlu tutmak teknik olarak gerçekçi değildir ve uygulama seçiciliğini değil kernel determinizmini ölçmeye çalışır.
+- **Yeni kriter:**
+  1. Seçilen oturum (`App A` / `App C`) trafiği kendi ephemeral proxy'si üzerinden beklenen stratejiyle geçer.
+  2. Seçilmeyen süreç (`App B`) doğrudan beklenen hedef IP:port'a proxy'siz bağlanır; proxy dinleyicileri bu süreçten **`0` bağlantı kabul eder**.
+  3. Sistem ağ ayarları, `/etc/resolv.conf`, `ALL_PROXY`/`HTTPS_PROXY` env ve başka profillerin ortamı değişmez.
+  4. Uygulama katmanı payload içeriği (`ClientHello` / HTTP gövdesi SHA-256) ve hedef bağlantısı standart davranışla bozulmadan iletilir; seçilen oturum durdurulduğunda seçilmeyen sürecin akışları etkilenmez.
+- **Gerekçe:** Gerçek ağ yığınında deterministik olmayan L3/L4 başlık alanlarını dışlayarak DPIssOff'un gerçek sorumluluğu olan gözlemlenebilir uygulama seçiciliğini, doğrudan bağlantı yolunu ve yapılandırma izolasyonunu ölçmek.
+- **Güvenlik etkisi:** Seçilmeyen uygulamaya proxy/env sızıntısı olmadığı doğrudan doğrulanır; güvenlik kapsamı gevşetilmez (aynı-UID süreçlerin *kasten* loopback port keşfetme sınırı ise ayrı olarak `SECURITY.md` §6 ve `POC-07` kapsamında belgelenmiştir). *Not: Bu revizyon başarısız bir testi geçirmek için kriter gevşetmesi değildir; `POC-05` düzeltme sonrası gerçek host `netns` ortamında `PASS` vermiştir.*
+- **İlgili deneysel kanıt:** `POC-05` ([proxy_isolation.json](../research/results/host/proxy_isolation.json), [netns_lab_poc.json](../research/results/host/netns_lab_poc.json)) ve `POC-17` (izole `netns` + `tcpdump` 4 sentetik loopback paketi gözlemi).
