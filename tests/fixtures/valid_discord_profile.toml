@@ -1,0 +1,10 @@
+# Synthetic application profile fixture (zero real user data / captures).
+version = 1
+name = "discord"
+exec = "/usr/bin/discord"
+args = ["--no-sandbox"]
+kind = "chromium"
+domains = ["discord.com", "*.discord.com", "*.discordapp.com", "*.discord.gg"]
+strategies = ["tlsrec:sni", "split:sni+2"]
+ports = [443]
+lockfile = "SingletonLock"

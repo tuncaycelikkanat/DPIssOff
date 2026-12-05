@@ -6,16 +6,14 @@ mod cli;
 use std::io::Write;
 use std::process::ExitCode;
 
-use dpissoff_core::{
-    CoreResult, ExitCode as CoreExitCode, ensure_non_root_euid, parse_proc_status_euid,
-};
+use dpissoff_cli::runtime::current_non_root_euid;
+use dpissoff_core::{CoreResult, ExitCode as CoreExitCode};
 
 use crate::cli::{Command, help_text, parse_args, version_text};
 
 fn check_non_root() -> CoreResult<()> {
-    let status = std::fs::read_to_string("/proc/self/status").ok();
-    let euid = status.as_deref().and_then(parse_proc_status_euid);
-    ensure_non_root_euid(euid)
+    let _uid = current_non_root_euid()?;
+    Ok(())
 }
 
 fn run() -> CoreExitCode {
