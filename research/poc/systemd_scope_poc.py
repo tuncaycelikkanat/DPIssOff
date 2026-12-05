@@ -34,6 +34,18 @@ def _read_cgroup_populated(relpath: str) -> str | None:
     return None
 
 
+def _read_cgroup_procs(relpath: str) -> list[int]:
+    p = Path("/sys/fs/cgroup") / relpath.lstrip("/") / "cgroup.procs"
+    try:
+        return [int(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return []
+
+
+def _pid_alive(pid: int) -> bool:
+    return Path(f"/proc/{pid}").exists()
+
+
 def run_systemd_scope_poc() -> dict:
     probe = subprocess.run(
         ["systemd-run", "--user", "--scope", "--slice=app.slice", "--", "true"],
@@ -59,7 +71,9 @@ def run_systemd_scope_poc() -> dict:
         unit_a = f"dpissoff-poc-a-{secrets.token_hex(4)}.scope"
         unit_b = f"dpissoff-poc-b-{secrets.token_hex(4)}.scope"
 
-        # Script A: spawns a forked child that outlives parent briefly, writes both PIDs
+        # Script A spawns a forked child that outlives parent briefly, then parent exits.
+        # systemd-run --scope returns when the parent exits, while the scope remains
+        # populated until the surviving child also exits.
         script_a = (
             "import json, os, pathlib, subprocess, sys, time\n"
             "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2.5)'])\n"
@@ -76,11 +90,11 @@ def run_systemd_scope_poc() -> dict:
             text=True,
         )
 
-        # Independent Scope B
+        # Independent Scope B kept alive longer than Scope A + bounded poll window
         proc_b = subprocess.Popen(
             [
                 "systemd-run", "--user", "--scope", "--slice=app.slice",
-                f"--unit={unit_b}", "--", sys.executable, "-c", "import time; time.sleep(3.5)",
+                f"--unit={unit_b}", "--", sys.executable, "-c", "import time; time.sleep(10.0)",
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -98,6 +112,10 @@ def run_systemd_scope_poc() -> dict:
                     "status": "FAIL",
                     "reason": "scope A did not write PID metadata",
                     "stderr_a": proc_a.stderr.read() if proc_a.stderr else "",
+                    "pocs": {
+                        "POC-01": {"status": "FAIL"},
+                        "POC-03": {"status": "FAIL"},
+                    },
                 }
 
             pids = json.loads(info_a.read_text(encoding="utf-8"))
@@ -109,12 +127,23 @@ def run_systemd_scope_poc() -> dict:
             child_same_scope = cg_p == cg_c and cg_p is not None
             pop_while_alive = _read_cgroup_populated(cg_p) if cg_p else None
 
-            # Wait for scope A parent+child to exit naturally
+            # Wait for scope A main process to exit
             proc_a.wait(timeout=6.0)
-            time.sleep(0.2)
-            pop_after_exit = _read_cgroup_populated(cg_p) if cg_p else None
+            child_alive_after_parent_exit = _pid_alive(c_pid)
+            pop_right_after_parent_exit = _read_cgroup_populated(cg_p) if cg_p else None
 
-            # Verify independent scope B is still active after A finished
+            # Bounded polling for scope A cgroup.events to transition populated 1 -> 0 or collect
+            poll_timeout_s = 6.0
+            poll_start = time.monotonic()
+            poll_deadline = poll_start + poll_timeout_s
+            pop_after_exit = pop_right_after_parent_exit
+            while pop_after_exit == "1" and time.monotonic() < poll_deadline:
+                time.sleep(0.05)
+                pop_after_exit = _read_cgroup_populated(cg_p) if cg_p else None
+            cleanup_elapsed_ms = round((time.monotonic() - poll_start) * 1000.0, 2)
+            remaining_pids = _read_cgroup_procs(cg_p) if (cg_p and pop_after_exit == "1") else []
+
+            # Verify independent scope B remained active throughout A's lifecycle
             scope_b_still_running = proc_b.poll() is None
 
             # Stop scope B cleanly
@@ -135,7 +164,12 @@ def run_systemd_scope_poc() -> dict:
                     "in_app_slice": in_app_slice,
                     "child_inherited_same_scope": child_same_scope,
                     "populated_while_alive": pop_while_alive,
+                    "child_alive_after_parent_exit": child_alive_after_parent_exit,
+                    "populated_right_after_parent_exit": pop_right_after_parent_exit if pop_right_after_parent_exit is not None else "collected",
                     "populated_after_exit_or_collected": pop_after_exit if pop_after_exit is not None else "collected",
+                    "cleanup_elapsed_ms": cleanup_elapsed_ms,
+                    "cleanup_poll_timeout_ms": int(poll_timeout_s * 1000),
+                    "remaining_pids_on_timeout": remaining_pids,
                     "independent_scope_b_unaffected": scope_b_still_running,
                     "cgroup_depth_levels": len([x for x in (cg_p or "").split("/") if x]),
                 },
@@ -157,11 +191,20 @@ def run_systemd_scope_poc() -> dict:
 
 def main() -> int:
     out = run_systemd_scope_poc()
-    res_path = Path(__file__).resolve().parent.parent / "results" / "systemd_scope_poc.json"
+    results_root = Path(
+        os.environ.get("DPISSOFF_RESULTS_DIR")
+        or str(Path(__file__).resolve().parent.parent / "results")
+    )
+    res_path = results_root / "systemd_scope_poc.json"
     res_path.parent.mkdir(parents=True, exist_ok=True)
     res_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(out, indent=2))
-    return 0
+    status = out.get("status")
+    if status == "PASS":
+        return 0
+    if status == "BLOCKED":
+        return 2
+    return 1
 
 
 if __name__ == "__main__":
