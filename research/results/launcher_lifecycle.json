@@ -31,7 +31,7 @@
       "checks": {
         "SIGINT": {
           "rc": 0,
-          "elapsed_ms": 15.35,
+          "elapsed_ms": 15.33,
           "dir_mode": "0o700",
           "file_mode": "0o600",
           "listener_alive_before": true,
@@ -40,7 +40,7 @@
         },
         "SIGTERM": {
           "rc": 0,
-          "elapsed_ms": 15.32,
+          "elapsed_ms": 15.33,
           "dir_mode": "0o700",
           "file_mode": "0o600",
           "listener_alive_before": true,

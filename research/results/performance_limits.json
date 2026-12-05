@@ -14,19 +14,19 @@
       "measurements": {
         "startup_ms": {
           "runs": 5,
-          "median": 55.19,
-          "min": 53.55,
-          "max": 56.77
+          "median": 51.65,
+          "min": 50.9,
+          "max": 53.29
         },
         "shutdown_ms": {
           "runs": 5,
-          "median": 1.11,
-          "min": 1.09,
+          "median": 15.31,
+          "min": 1.12,
           "max": 15.34
         },
         "idle": {
-          "vm_rss_mib": 25.1,
-          "vm_hwm_mib": 25.1,
+          "vm_rss_mib": 25.15,
+          "vm_hwm_mib": 25.15,
           "base_fds": 7,
           "threads": 1,
           "idle_cpu_ticks_300ms": 0
@@ -35,8 +35,8 @@
           {
             "concurrent_connections": 10,
             "opened_ok": 10,
-            "vm_rss_mib": 25.2,
-            "vm_hwm_mib": 25.2,
+            "vm_rss_mib": 25.25,
+            "vm_hwm_mib": 25.25,
             "fds": 27,
             "expected_fd_approx": 27,
             "threads": 1
@@ -44,8 +44,8 @@
           {
             "concurrent_connections": 50,
             "opened_ok": 50,
-            "vm_rss_mib": 25.97,
-            "vm_hwm_mib": 25.97,
+            "vm_rss_mib": 26.02,
+            "vm_hwm_mib": 26.02,
             "fds": 107,
             "expected_fd_approx": 107,
             "threads": 1
@@ -53,8 +53,8 @@
           {
             "concurrent_connections": 100,
             "opened_ok": 100,
-            "vm_rss_mib": 27.0,
-            "vm_hwm_mib": 27.0,
+            "vm_rss_mib": 27.05,
+            "vm_hwm_mib": 27.05,
             "fds": 207,
             "expected_fd_approx": 207,
             "threads": 1
@@ -62,8 +62,8 @@
           {
             "concurrent_connections": 256,
             "opened_ok": 256,
-            "vm_rss_mib": 29.89,
-            "vm_hwm_mib": 29.89,
+            "vm_rss_mib": 29.93,
+            "vm_hwm_mib": 29.93,
             "fds": 519,
             "expected_fd_approx": 519,
             "threads": 1
@@ -73,25 +73,25 @@
         "fds_final_before_stop": 7,
         "connect_latency_ms": {
           "runs": 30,
-          "baseline_direct_p50": 0.104,
-          "baseline_direct_p95": 0.144,
-          "proxy_p50": 0.311,
-          "proxy_p95": 0.457
+          "baseline_direct_p50": 0.107,
+          "baseline_direct_p95": 0.158,
+          "proxy_p50": 0.308,
+          "proxy_p95": 0.421
         },
         "throughput_16mib_mbps": {
           "runs": 3,
-          "baseline_direct_median": 7550.4,
+          "baseline_direct_median": 7753.8,
           "baseline_direct_min_max": [
-            7502.9,
-            7887.8
+            7213.5,
+            8214.3
           ],
-          "proxy_median": 3947.9,
+          "proxy_median": 3796.1,
           "proxy_min_max": [
-            3788.3,
-            4058.6
+            3441.3,
+            3877.2
           ],
-          "proxy_vs_baseline_pct": 52.29,
-          "proxy_active_cpu_ticks_total": 10
+          "proxy_vs_baseline_pct": 48.96,
+          "proxy_active_cpu_ticks_total": 9
         }
       },
       "limitations": [

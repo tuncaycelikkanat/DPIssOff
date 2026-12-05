@@ -6,9 +6,9 @@
       "summary": "Half-close delivered 4096B response after client EOF with 0 byte loss; stalled half-close reaped on timeout with 0 FD leak.",
       "checks": {
         "half_close_4k_intact": true,
-        "stalled_half_close_reap_ms": 351.91,
-        "fd_before": 11,
-        "fd_after": 11
+        "stalled_half_close_reap_ms": 351.74,
+        "fd_before": 9,
+        "fd_after": 9
       }
     },
     "POC-11": {
@@ -31,8 +31,8 @@
         "backpressure_256k_bytes": 262144,
         "tcp_rst_handled": true,
         "idle_timeout_closed": true,
-        "fd_start": 11,
-        "fd_end": 11
+        "fd_start": 9,
+        "fd_end": 9
       }
     },
     "POC-16": {
