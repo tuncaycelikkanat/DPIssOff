@@ -6,7 +6,7 @@
     "chromium_delegated_dns_atyp_0x03": true,
     "proxy_parsed_http_host": true,
     "unselected_direct_fetch_ok": true,
-    "proxy_accepted_connections": 11
+    "proxy_accepted_connections": 10
   },
   "limitations": [
     "Validates Chromium --proxy-server=socks5:// behavior on local HTTP only.",
@@ -22,5 +22,17 @@
       "status": "PASS",
       "chromium_remote_dns": true
     }
+  },
+  "environment": {
+    "kind": "host",
+    "kernel": "7.3.6-zen1-2-zen",
+    "arch": "x86_64",
+    "cpu_count": 18,
+    "python_version": "3.14.10",
+    "rust_installed": true,
+    "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "systemd_user_available": true,
+    "userns_available": true,
+    "chromium_available": true
   }
 }

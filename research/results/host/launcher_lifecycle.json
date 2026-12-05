@@ -1,21 +1,33 @@
 {
   "suite": "launcher_lifecycle",
+  "environment": {
+    "kind": "host",
+    "kernel": "7.3.6-zen1-2-zen",
+    "arch": "x86_64",
+    "cpu_count": 18,
+    "python_version": "3.14.10",
+    "rust_installed": true,
+    "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "systemd_user_available": true,
+    "userns_available": true,
+    "chromium_available": true
+  },
   "pocs": {
     "POC-01": {
       "status": "PARTIAL",
-      "summary": "Rootless argv/no-shell/env-scope/single-instance verified; systemd-run user bus and /usr/bin/discord unavailable in sandbox.",
+      "summary": "Rootless argv/no-shell/env-scope/single-instance and systemd-run --user --scope verified; /usr/bin/discord not installed on host.",
       "checks": {
         "argv_metachar_literal_preserved": true,
         "no_all_proxy_env_leak": true,
         "canonicalize_and_lockfile_single_instance_exit6": true,
         "systemd_user_scope_rc": 0,
-        "systemd_user_scope_err": "Running as unit: run-p26519-i23676.scope; invocation ID: 4fcb01ef5a65468ca0e474c68ae53ecd",
+        "systemd_user_scope_err": "Running as unit: run-p30862-i3600.scope; invocation ID: c9d5a15728b04f4f8525df4c14fae870",
         "usr_bin_discord_present": false
       }
     },
     "POC-03": {
       "status": "PARTIAL",
-      "summary": "pidfd_open parent/child tracking and /proc start-time verified; systemd user cgroup.events blocked without user D-Bus.",
+      "summary": "pidfd_open parent/child tracking and /proc start-time verified; systemd --user cgroup.events is tested by systemd_scope_poc.py.",
       "checks": {
         "parent_start_time_recorded": true,
         "parent_pidfd_signaled_exit": true,
@@ -31,7 +43,7 @@
       "checks": {
         "SIGINT": {
           "rc": 0,
-          "elapsed_ms": 15.33,
+          "elapsed_ms": 15.38,
           "dir_mode": "0o700",
           "file_mode": "0o600",
           "listener_alive_before": true,
@@ -40,7 +52,7 @@
         },
         "SIGTERM": {
           "rc": 0,
-          "elapsed_ms": 15.47,
+          "elapsed_ms": 15.29,
           "dir_mode": "0o700",
           "file_mode": "0o600",
           "listener_alive_before": true,

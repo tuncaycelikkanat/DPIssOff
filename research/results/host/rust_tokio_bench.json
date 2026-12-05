@@ -1,14 +1,15 @@
 {
   "suite": "rust_tokio_bench",
   "status": "PASS",
+  "targets_met": true,
   "tokio_runtime": "current_thread + max_blocking_threads(16)",
   "measurements": {
-    "startup_median_ms": 0.73,
-    "shutdown_median_ms": 0.65,
+    "startup_median_ms": 0.66,
+    "shutdown_median_ms": 0.85,
     "peak_threads_under_32_blocking": 17,
     "idle": {
-      "vm_rss_mib": 2.83,
-      "vm_hwm_mib": 2.83,
+      "vm_rss_mib": 2.82,
+      "vm_hwm_mib": 2.82,
       "base_fds": 10,
       "threads": 1,
       "idle_cpu_ticks_250ms": 0
@@ -17,8 +18,8 @@
       {
         "concurrent_connections": 10,
         "opened_ok": 10,
-        "vm_rss_mib": 3.00,
-        "vm_hwm_mib": 3.00,
+        "vm_rss_mib": 2.99,
+        "vm_hwm_mib": 2.99,
         "fds": 30,
         "expected_fd_approx": 30,
         "threads": 1
@@ -26,8 +27,8 @@
       {
         "concurrent_connections": 50,
         "opened_ok": 50,
-        "vm_rss_mib": 3.68,
-        "vm_hwm_mib": 3.68,
+        "vm_rss_mib": 3.67,
+        "vm_hwm_mib": 3.67,
         "fds": 110,
         "expected_fd_approx": 110,
         "threads": 1
@@ -44,8 +45,8 @@
       {
         "concurrent_connections": 256,
         "opened_ok": 256,
-        "vm_rss_mib": 7.18,
-        "vm_hwm_mib": 7.18,
+        "vm_rss_mib": 7.17,
+        "vm_hwm_mib": 7.17,
         "fds": 522,
         "expected_fd_approx": 522,
         "threads": 1
@@ -53,16 +54,16 @@
     ],
     "fds_after_scaling": 10,
     "connect_latency_ms": {
-      "direct_p50": 0.012,
-      "direct_p95": 0.018,
-      "proxy_roundtrip_p50": 0.054,
-      "proxy_roundtrip_p95": 0.063
+      "direct_p50": 0.028,
+      "direct_p95": 0.045,
+      "proxy_roundtrip_p50": 0.143,
+      "proxy_roundtrip_p95": 0.385
     },
     "throughput_16mib_mbps": {
-      "direct_median": 22232.9,
-      "proxy_median": 7503.0,
-      "proxy_vs_baseline_pct": 33.75,
-      "proxy_active_cpu_ticks_total": 3
+      "direct_median": 10424.9,
+      "proxy_median": 3292.8,
+      "proxy_vs_baseline_pct": 31.59,
+      "proxy_active_cpu_ticks_total": 7
     }
   }
 }

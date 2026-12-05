@@ -1,32 +1,49 @@
 {
   "suite": "performance_limits",
+  "environment": {
+    "kind": "host",
+    "kernel": "7.3.6-zen1-2-zen",
+    "arch": "x86_64",
+    "cpu_count": 18,
+    "python_version": "3.14.10",
+    "rust_installed": true,
+    "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "systemd_user_available": true,
+    "userns_available": true,
+    "chromium_available": true
+  },
   "pocs": {
     "POC-13": {
       "status": "PARTIAL",
-      "summary": "Python asyncio PoC concurrency, FD scaling (2*C), latency, throughput, and cleanup measured; Rust/Tokio OQ-11 RSS check requires rustc/cargo.",
+      "summary": "Python asyncio PoC concurrency, FD scaling (2*C), latency, throughput, and cleanup measured; Rust/Tokio OQ-11 RSS and blocking-thread pool limits are measured separately by rust_tokio_bench.",
       "environment": {
+        "kind": "host",
         "kernel": "7.3.6-zen1-2-zen",
         "arch": "x86_64",
         "cpu_count": 18,
         "python_version": "3.14.10",
-        "rust_installed": false
+        "rust_installed": true,
+        "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "systemd_user_available": true,
+        "userns_available": true,
+        "chromium_available": true
       },
       "measurements": {
         "startup_ms": {
           "runs": 5,
-          "median": 43.18,
-          "min": 41.83,
-          "max": 44.11
+          "median": 47.68,
+          "min": 47.29,
+          "max": 48.77
         },
         "shutdown_ms": {
           "runs": 5,
-          "median": 7.31,
-          "min": 7.24,
-          "max": 15.29
+          "median": 15.28,
+          "min": 1.11,
+          "max": 15.3
         },
         "idle": {
-          "vm_rss_mib": 25.16,
-          "vm_hwm_mib": 25.16,
+          "vm_rss_mib": 26.62,
+          "vm_hwm_mib": 26.62,
           "base_fds": 7,
           "threads": 1,
           "idle_cpu_ticks_300ms": 0
@@ -35,8 +52,8 @@
           {
             "concurrent_connections": 10,
             "opened_ok": 10,
-            "vm_rss_mib": 25.26,
-            "vm_hwm_mib": 25.26,
+            "vm_rss_mib": 26.73,
+            "vm_hwm_mib": 26.73,
             "fds": 27,
             "expected_fd_approx": 27,
             "threads": 1
@@ -44,8 +61,8 @@
           {
             "concurrent_connections": 50,
             "opened_ok": 50,
-            "vm_rss_mib": 26.05,
-            "vm_hwm_mib": 26.05,
+            "vm_rss_mib": 27.48,
+            "vm_hwm_mib": 27.48,
             "fds": 107,
             "expected_fd_approx": 107,
             "threads": 1
@@ -53,8 +70,8 @@
           {
             "concurrent_connections": 100,
             "opened_ok": 100,
-            "vm_rss_mib": 27.07,
-            "vm_hwm_mib": 27.07,
+            "vm_rss_mib": 28.51,
+            "vm_hwm_mib": 28.51,
             "fds": 207,
             "expected_fd_approx": 207,
             "threads": 1
@@ -62,41 +79,41 @@
           {
             "concurrent_connections": 256,
             "opened_ok": 256,
-            "vm_rss_mib": 29.95,
-            "vm_hwm_mib": 29.95,
+            "vm_rss_mib": 31.41,
+            "vm_hwm_mib": 31.41,
             "fds": 519,
             "expected_fd_approx": 519,
             "threads": 1
           }
         ],
         "fds_after_scaling": 7,
-        "fds_final_before_stop": 7,
+        "fds_final_before_stop": 9,
         "connect_latency_ms": {
           "runs": 30,
-          "baseline_direct_p50": 0.108,
-          "baseline_direct_p95": 0.155,
-          "proxy_p50": 0.302,
-          "proxy_p95": 0.484
+          "baseline_direct_p50": 0.107,
+          "baseline_direct_p95": 0.153,
+          "proxy_p50": 0.299,
+          "proxy_p95": 0.472
         },
         "throughput_16mib_mbps": {
           "runs": 3,
-          "baseline_direct_median": 7366.9,
+          "baseline_direct_median": 7672.2,
           "baseline_direct_min_max": [
-            7301.7,
-            7475.4
+            7575.1,
+            7833.7
           ],
-          "proxy_median": 3401.7,
+          "proxy_median": 3211.4,
           "proxy_min_max": [
-            3336.2,
-            3670.2
+            3122.9,
+            3720.4
           ],
-          "proxy_vs_baseline_pct": 46.18,
-          "proxy_active_cpu_ticks_total": 9
+          "proxy_vs_baseline_pct": 41.86,
+          "proxy_active_cpu_ticks_total": 10
         }
       },
       "limitations": [
-        "Python 3.14 asyncio RSS/CPU reflects PoC interpreter overhead, NOT production Rust/Tokio performance.",
-        "OQ-11 (Rust Tokio current_thread vs mio RSS and max_blocking_threads(16)) could not run because rustc/cargo are not installed."
+        "Python 3.14.10 asyncio RSS/CPU reflects PoC interpreter overhead, NOT production Rust/Tokio performance.",
+        "Rust/Tokio OQ-11 metrics are recorded in rust_tokio_bench.json."
       ]
     }
   }

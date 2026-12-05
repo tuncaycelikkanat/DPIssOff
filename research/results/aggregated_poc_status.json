@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "counts": {
-    "PASS": 10,
+    "PASS": 13,
     "PARTIAL": 4,
-    "FAIL": 3,
+    "FAIL": 0,
     "BLOCKED": 0,
     "NOT RUN": 0
   },
@@ -30,8 +30,8 @@
         "usr_bin_discord_wrapper_inspection"
       ],
       "evidence_references": [
-        "research/results/host/launcher_lifecycle.json",
-        "research/results/host/systemd_scope_poc.json"
+        "research/results/launcher_lifecycle.json",
+        "research/results/systemd_scope_poc.json"
       ],
       "environment": "host",
       "final_status": "PARTIAL",
@@ -60,8 +60,8 @@
         "live_discord_client"
       ],
       "evidence_references": [
-        "research/results/host/proxy_isolation.json",
-        "research/results/host/chromium_proxy_poc.json"
+        "research/results/proxy_isolation.json",
+        "research/results/chromium_proxy_poc.json"
       ],
       "environment": "host",
       "final_status": "PARTIAL",
@@ -83,21 +83,18 @@
         "parent_start_time_recorded",
         "parent_pidfd_signaled_exit",
         "child_survived_parent_exit",
-        "child_pidfd_signaled_exit"
-      ],
-      "failed_checks": [
+        "child_pidfd_signaled_exit",
         "systemd_cgroup_events_cleanup"
       ],
+      "failed_checks": [],
       "blocked_checks": [],
       "evidence_references": [
-        "research/results/host/launcher_lifecycle.json",
-        "research/results/host/systemd_scope_poc.json"
+        "research/results/launcher_lifecycle.json",
+        "research/results/systemd_scope_poc.json"
       ],
       "environment": "host",
-      "final_status": "FAIL",
-      "remaining_limitations": [
-        "Host systemd_scope_poc reported populated_after_exit_or_collected='1'; fixed in systemd_scope_poc.py (re-run ./research/run_phase1b.sh on host to verify)."
-      ]
+      "final_status": "PASS",
+      "remaining_limitations": []
     },
     "POC-04": {
       "poc_id": "POC-04",
@@ -119,7 +116,7 @@
       "failed_checks": [],
       "blocked_checks": [],
       "evidence_references": [
-        "research/results/host/proxy_isolation.json"
+        "research/results/proxy_isolation.json"
       ],
       "environment": "host",
       "final_status": "PASS",
@@ -141,21 +138,18 @@
         "loopback_app_a_via_proxy_a",
         "loopback_app_b_unselected_direct",
         "loopback_app_c_via_proxy_c",
-        "no_global_proxy_env_set"
-      ],
-      "failed_checks": [
+        "no_global_proxy_env_set",
         "isolated_netns_selectivity"
       ],
+      "failed_checks": [],
       "blocked_checks": [],
       "evidence_references": [
-        "research/results/host/proxy_isolation.json",
-        "research/results/host/netns_lab_poc.json"
+        "research/results/proxy_isolation.json",
+        "research/results/netns_lab_poc.json"
       ],
       "environment": "host",
-      "final_status": "FAIL",
-      "remaining_limitations": [
-        "Host netns_lab_poc failed (rc=FAIL, err='File \"<string>\", line 1\\n    \\\\nimport asyncio, json, subprocess, sys\\\\nsys.path.insert(0, \\'/home/tuncay/Projects/DPIssOff/'); fixed via netns_inner.py (re-run ./research/run_phase1b.sh on host to verify)."
-      ]
+      "final_status": "PASS",
+      "remaining_limitations": []
     },
     "POC-06": {
       "poc_id": "POC-06",
@@ -175,7 +169,7 @@
       "failed_checks": [],
       "blocked_checks": [],
       "evidence_references": [
-        "research/results/host/security_access.json"
+        "research/results/security_access.json"
       ],
       "environment": "host",
       "final_status": "PASS",
@@ -204,7 +198,7 @@
         "cross_user_multi_uid_vm_tested"
       ],
       "evidence_references": [
-        "research/results/host/security_access.json"
+        "research/results/security_access.json"
       ],
       "environment": "host",
       "final_status": "PARTIAL",
@@ -226,7 +220,7 @@
       "failed_checks": [],
       "blocked_checks": [],
       "evidence_references": [
-        "research/results/host/ipv4_ipv6_dns.json"
+        "research/results/ipv4_ipv6_dns.json"
       ],
       "environment": "host",
       "final_status": "PASS",
@@ -261,8 +255,8 @@
         "real_electron_async_dns"
       ],
       "evidence_references": [
-        "research/results/host/ipv4_ipv6_dns.json",
-        "research/results/host/chromium_proxy_poc.json"
+        "research/results/ipv4_ipv6_dns.json",
+        "research/results/chromium_proxy_poc.json"
       ],
       "environment": "host",
       "final_status": "PARTIAL",
@@ -286,7 +280,7 @@
       "failed_checks": [],
       "blocked_checks": [],
       "evidence_references": [
-        "research/results/host/tcp_protocol.json"
+        "research/results/tcp_protocol.json"
       ],
       "environment": "host",
       "final_status": "PASS",
@@ -312,7 +306,7 @@
       "failed_checks": [],
       "blocked_checks": [],
       "evidence_references": [
-        "research/results/host/tcp_protocol.json"
+        "research/results/tcp_protocol.json"
       ],
       "environment": "host",
       "final_status": "PASS",
@@ -342,7 +336,7 @@
       "failed_checks": [],
       "blocked_checks": [],
       "evidence_references": [
-        "research/results/host/tcp_protocol.json"
+        "research/results/tcp_protocol.json"
       ],
       "environment": "host",
       "final_status": "PASS",
@@ -372,7 +366,7 @@
       "failed_checks": [],
       "blocked_checks": [],
       "evidence_references": [
-        "research/results/host/performance_limits.json",
+        "research/results/performance_limits.json",
         "research/results/host/rust_std_bench.json",
         "research/results/host/rust_tokio_bench.json"
       ],
@@ -396,7 +390,7 @@
       "failed_checks": [],
       "blocked_checks": [],
       "evidence_references": [
-        "research/results/host/launcher_lifecycle.json"
+        "research/results/launcher_lifecycle.json"
       ],
       "environment": "host",
       "final_status": "PASS",
@@ -422,7 +416,7 @@
       "failed_checks": [],
       "blocked_checks": [],
       "evidence_references": [
-        "research/results/host/launcher_lifecycle.json"
+        "research/results/launcher_lifecycle.json"
       ],
       "environment": "host",
       "final_status": "PASS",
@@ -448,7 +442,7 @@
       "failed_checks": [],
       "blocked_checks": [],
       "evidence_references": [
-        "research/results/host/tcp_protocol.json"
+        "research/results/tcp_protocol.json"
       ],
       "environment": "host",
       "final_status": "PASS",
@@ -464,22 +458,20 @@
         "inner_tcp_poc10_poc11_pass",
         "tcpdump_wire_capture"
       ],
-      "passed_checks": [],
-      "failed_checks": [
+      "passed_checks": [
         "unshare_userns_netns_lo_up",
         "inner_tcp_poc10_poc11_pass",
         "tcpdump_wire_capture"
       ],
+      "failed_checks": [],
       "blocked_checks": [],
       "evidence_references": [
-        "research/results/host/netns_lab_poc.json",
-        "research/results/host/tcp_protocol.json"
+        "research/results/netns_lab_poc.json",
+        "research/results/tcp_protocol.json"
       ],
       "environment": "host",
-      "final_status": "FAIL",
-      "remaining_limitations": [
-        "Host netns_lab_poc failed wire observation (lo_up=False, tcpdump_rc=124, err='File \"<string>\", line 1\\n    \\\\nimport asyncio, json, subprocess, sys\\\\nsys.path.insert(0, \\'/home/tuncay/Projects/DPIssOff/'); fixed via netns_inner.py (re-run on host)."
-      ]
+      "final_status": "PASS",
+      "remaining_limitations": []
     }
   }
 }
