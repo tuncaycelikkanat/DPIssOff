@@ -22,3 +22,17 @@ path = "fuzz_targets/config_toml.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "profile_toml"
+path = "fuzz_targets/profile_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_metadata_json"
+path = "fuzz_targets/session_metadata_json.rs"
+test = false
+doc = false
+bench = false

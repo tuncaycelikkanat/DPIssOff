@@ -432,6 +432,11 @@ mod tests {
 
     #[test]
     fn rejects_oversized_and_control_char_inputs() {
+        let prefix = "version = 1\n# ";
+        let exact_max = format!("{prefix}{}", "a".repeat(MAX_CONFIG_BYTES - prefix.len()));
+        assert_eq!(exact_max.len(), MAX_CONFIG_BYTES);
+        assert!(parse_config_toml(&exact_max).is_ok());
+
         let huge = format!("version = 1\n# {}\n", "a".repeat(MAX_CONFIG_BYTES + 1));
         assert!(matches!(
             parse_config_toml(&huge),
@@ -441,5 +446,63 @@ mod tests {
             parse_config_toml("version = 1\nlog_level = \"info\u{001b}[31m\"\n"),
             Err(CoreError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn rejects_malformed_deep_nesting_integer_bounds_and_sanitizes_errors() {
+        for malformed in [
+            "version = \"unclosed",
+            "version = 1\n[broken",
+            "version = 1\nbind_v4 = = \"127.0.0.1\"",
+            "not_a_table",
+            "version = 1\n\0",
+        ] {
+            let err = parse_config_toml(malformed).err();
+            assert!(err.is_some(), "expected error for malformed TOML");
+            if let Some(e) = err {
+                assert!(!e.to_string().chars().any(char::is_control));
+            }
+        }
+
+        // Duplicate keys across TOML syntax forms must fail cleanly.
+        assert!(matches!(
+            parse_config_toml("version = 1\nbind_v4 = \"127.0.0.1\"\nbind_v4 = \"127.0.0.1\"\n"),
+            Err(CoreError::InvalidConfig(_))
+        ));
+
+        // Deeply nested inline tables / arrays must never overflow stack or panic.
+        let deep_array = format!(
+            "version = 1\nmax_connections = {}{}",
+            "[".repeat(256),
+            "]".repeat(256)
+        );
+        assert!(matches!(
+            parse_config_toml(&deep_array),
+            Err(CoreError::InvalidConfig(_))
+        ));
+
+        // Integer boundaries outside canonical u16/u32/u64 or allowed ranges.
+        for bad_int in [
+            "version = -1\n",
+            "version = 9223372036854775807\n",
+            "version = -9223372036854775808\n",
+            "version = 1\nmax_connections = -1\n",
+            "version = 1\nmax_connections = 65536\n",
+            "version = 1\nidle_timeout_ms = -5\n",
+            "version = 1\nidle_timeout_ms = 9223372036854775807\n",
+        ] {
+            assert!(
+                parse_config_toml(bad_int).is_err(),
+                "expected error for {bad_int}"
+            );
+        }
+
+        // Unknown keys with escape/secret content must be sanitized in Display output.
+        let secret_input = "version = 1\n\"bad\u{001b}[31mKEY_SECRET_VAL\" = \"SUPER_SECRET\"\n";
+        if let Err(err) = parse_config_toml(secret_input) {
+            let msg = err.to_string();
+            assert!(!msg.chars().any(char::is_control));
+            assert!(!msg.contains("SUPER_SECRET"));
+        }
     }
 }

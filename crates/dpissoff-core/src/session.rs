@@ -448,4 +448,57 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn enforces_session_json_boundaries_nesting_duplicates_and_safe_errors() -> CoreResult<()> {
+        let base_json = SessionMetadata::try_new(sample_raw_metadata()?)?.to_json_pretty()?;
+        let padding_len = MAX_SESSION_METADATA_BYTES - base_json.len();
+        let exact_max = format!("{}{}", " ".repeat(padding_len), base_json);
+        assert_eq!(exact_max.len(), MAX_SESSION_METADATA_BYTES);
+        assert!(SessionMetadata::from_json_str(&exact_max).is_ok());
+
+        let oversized = format!(" {exact_max}");
+        assert_eq!(oversized.len(), MAX_SESSION_METADATA_BYTES + 1);
+        assert!(matches!(
+            SessionMetadata::from_json_str(&oversized),
+            Err(CoreError::InvalidMetadata(_))
+        ));
+
+        for malformed in [
+            "",
+            "{",
+            "[]",
+            "{\"version\":1}\0",
+            &format!("{base_json} trailing"),
+            "{\"version\":1,\"version\":1}",
+            "{\"version\":18446744073709551615}",
+            "{\"version\":-1}",
+        ] {
+            let err = SessionMetadata::from_json_str(malformed).err();
+            assert!(err.is_some(), "expected error for {malformed}");
+            if let Some(e) = err {
+                assert!(!e.to_string().chars().any(char::is_control));
+            }
+        }
+
+        // Deeply nested JSON object must be rejected cleanly by serde_json recursion limit.
+        let deep_json = format!(
+            "{{\"version\":1,\"nested\":{}{}}}",
+            "{\"a\":".repeat(256),
+            "1".to_owned() + &"}".repeat(256)
+        );
+        assert!(matches!(
+            SessionMetadata::from_json_str(&deep_json),
+            Err(CoreError::InvalidMetadata(_))
+        ));
+
+        // Control characters & sensitive tokens inside invalid JSON must never leak to Display.
+        let leaky = "{\"version\":1,\"bad\u{001b}[31m\":\"TOP_SECRET_VALUE\"}";
+        if let Err(err) = SessionMetadata::from_json_str(leaky) {
+            let msg = err.to_string();
+            assert!(!msg.chars().any(char::is_control));
+            assert!(!msg.contains("TOP_SECRET_VALUE"));
+        }
+        Ok(())
+    }
 }

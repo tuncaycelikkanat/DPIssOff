@@ -651,4 +651,58 @@ mod tests {
             Err(CoreError::InvalidProfile(_))
         ));
     }
+
+    #[test]
+    fn enforces_profile_size_boundary_nesting_int_bounds_and_safe_errors() {
+        let base = SAMPLE_PROFILE.trim();
+        let comment_prefix = "\n# ";
+        let exact_max = format!(
+            "{base}{comment_prefix}{}",
+            "x".repeat(MAX_PROFILE_BYTES - base.len() - comment_prefix.len())
+        );
+        assert_eq!(exact_max.len(), MAX_PROFILE_BYTES);
+        assert!(parse_profile_toml(&exact_max).is_ok());
+
+        let oversized = format!("{exact_max}y");
+        assert_eq!(oversized.len(), MAX_PROFILE_BYTES + 1);
+        assert!(matches!(
+            parse_profile_toml(&oversized),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        for malformed in [
+            "version = 1\nname = \"discord\n",
+            "version = 1\nports = [443\n",
+            "version = 1\0",
+            "version = 1\nname = \"discord\"\nname = \"discord\"\nexec = \"/usr/bin/discord\"\nkind = \"chromium\"\nstrategies = [\"tlsrec:sni\"]\nports = [443]\n",
+        ] {
+            assert!(matches!(
+                parse_profile_toml(malformed),
+                Err(CoreError::InvalidProfile(_))
+            ));
+        }
+
+        let deep_nest = format!("version = 1\nargs = {}{}", "[".repeat(256), "]".repeat(256));
+        assert!(matches!(
+            parse_profile_toml(&deep_nest),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        for bad_int in [
+            "version = -1\n",
+            "version = 9223372036854775807\n",
+            "version = 1\nname = \"a\"\nexec = \"/usr/bin/a\"\nkind = \"generic\"\nstrategies = [\"split:1\"]\nports = [-1]\n",
+            "version = 1\nname = \"a\"\nexec = \"/usr/bin/a\"\nkind = \"generic\"\nstrategies = [\"split:1\"]\nports = [65536]\n",
+            "version = 1\nname = \"a\"\nexec = \"/usr/bin/a\"\nkind = \"generic\"\nstrategies = [\"split:1\"]\nports = [9223372036854775807]\n",
+        ] {
+            assert!(parse_profile_toml(bad_int).is_err());
+        }
+
+        let control_key = "version = 1\n\"bad\u{001b}[31mKEY\" = \"SECRET_PAYLOAD\"\n";
+        if let Err(err) = parse_profile_toml(control_key) {
+            let msg = err.to_string();
+            assert!(!msg.chars().any(char::is_control));
+            assert!(!msg.contains("SECRET_PAYLOAD"));
+        }
+    }
 }
