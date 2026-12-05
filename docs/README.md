@@ -4,7 +4,7 @@
 > *Application-Selective DPI Circumvention for Linux.*
 
 > [!IMPORTANT]
-> **Aktif Mimari Tasarım:** Bu dizin (`docs/`), DPIssOff projesinin **tek aktif ve kanonik Architecture V2** dokümantasyonunu içerir. Eski Architecture V1 dokümanları aktif repository'den kaldırılıp arşivlenmiştir; [audit/](../audit/AUDIT_REPORT.md) dizini ise tarihsel denetim referansı olarak salt-okunur korunmaktadır. Henüz Architecture Freeze tamamlanmamış ve üretim kodu yazılmamıştır.
+> **Aktif Mimari Tasarım — Phase 2 (`CONDITIONAL GO`):** Bu dizin (`docs/`), DPIssOff projesinin **tek aktif ve kanonik Architecture V2** dokümantasyonunu içerir. Eski Architecture V1 dokümanları aktif repository'den kaldırılıp arşivlenmiştir; [audit/](../audit/AUDIT_REPORT.md) ise tarihsel denetim referansı olarak salt-okunur korunmaktadır. Phase 1B PoC doğrulaması (`13 PASS`, `4 PARTIAL`, `0 FAIL`) tamamlanmıştır; Architecture Freeze `OQ-08` kullanıcı lisans onayı beklemektedir (`CONDITIONAL GO`) ve henüz üretim kodu yazılmamıştır.
 
 ---
 
@@ -14,7 +14,7 @@ DPIssOff Architecture V2, V1 mimarisindeki karmaşıklığı ve bağımsız tekn
 
 - **MVP (`v0.1`) Yapısı:** 2 crate (`dpissoff-core` + `dpissoff-cli`), tek `dpissoff` ikilisi; always-on daemon (`dpissoffd`), IPC crate (`dpissoff-ipc`), `dpissoff-helper`, `nftables` ve kalıcı sistem servisi **yoktur**.
 - **Oturum Başına İzole Proxy:** Her `dpissoff run <application>` çağrısı kendi sürecinde ephemeral loopback SOCKS5 dinleyicisi (`127.0.0.1:0` / `[::1]:0`) açar, `systemd-run --user --scope --slice=app.slice` ile uygulamayı başlatır ve `NETLINK_SOCK_DIAG` peer-UID kontrolü + SSRF filtresi uygular.
-- **Sert Doğrulama Sırası:** Faz 0 (Architecture V2) → Faz 1 (PoC doğrulaması, [POC_PLAN.md](./POC_PLAN.md)) → Faz 2 (Architecture Freeze, [ARCHITECTURE_FREEZE.md](./ARCHITECTURE_FREEZE.md)) → Faz 3+ (Core implementasyon).
+- **Sert Doğrulama Sırası:** Faz 0 (Architecture V2) → Faz 1/1B (`13 PASS`, `4 PARTIAL`, `0 FAIL`, [POC_PLAN.md](./POC_PLAN.md)) → Faz 2 (`CONDITIONAL GO` — `OQ-08` onayı bekler, [ARCHITECTURE_FREEZE.md](./ARCHITECTURE_FREEZE.md)) → Faz 3+ (`Milestone 1–8`, [DEVELOPMENT_ROADMAP.md](./DEVELOPMENT_ROADMAP.md)).
 
 ---
 

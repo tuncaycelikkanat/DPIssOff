@@ -1,7 +1,7 @@
 # AGENTS.md — DPIssOff Yapay Zekâ Geliştirici ve Mühendislik Kuralları
 
 **Amaç:** Bu dosya, DPIssOff deposunu okuyacak, PoC hazırlayacak, kodlayacak veya inceleyecek tüm yapay zekâ ajanları ve geliştiriciler için **bağlayıcı** mimari, güvenlik ve süreç kurallarını içerir.  
-**Aktif Aşama:** Faz 0 → Faz 1 (**Proof of Concept hazırlığı**)
+**Aktif Aşama:** Faz 2 (**Architecture Freeze — `CONDITIONAL GO`, `OQ-08` kullanıcı lisans onayı bekleniyor**)
 
 ---
 
@@ -10,9 +10,9 @@
 1. **Tek aktif mimari kaynağı [`docs/`](./docs/README.md) dizinidir (Architecture V2).**
 2. **[`audit/`](./audit/AUDIT_REPORT.md) tarihsel referanstır (salt-okunur).** Denetim raporlarındaki eski V1 tasarım kararlarını veya önerilerini aktif gereksinim olarak kullanma; `audit/` dosyalarını değiştirme.
 3. **Eski V1 mimari kararlarını geçerli talimat olarak kullanma.** V1 dokümanları aktif repository'den kaldırılmış ve arşivlenmiştir.
-4. **Mevcut aşama Proof of Concept hazırlığıdır ([docs/POC_PLAN.md](./docs/POC_PLAN.md)).**
-5. **Architecture Freeze henüz tamamlanmamıştır ([docs/ARCHITECTURE_FREEZE.md](./docs/ARCHITECTURE_FREEZE.md)).** Kesinleşmemiş (`PROPOSED`) mimari kararları kesinleşmiş gibi sunma.
-6. **Üretim kodlamasına başlanmamalıdır.** Faz 1 (`POC-01`..`POC-17`) ve Faz 2 Architecture Freeze (`G1`–`G6` kapıları + `OQ-08`) tamamlanmadan `Cargo.toml` veya üretim `.rs` kodu yazma.
+4. **Phase 1 & 1B PoC doğrulaması tamamlanmıştır ([research/POC_SUMMARY.md](./research/POC_SUMMARY.md) — `13 PASS`, `4 PARTIAL`, `0 FAIL`).**
+5. **Architecture Freeze (`CONDITIONAL GO`) henüz kullanıcı `OQ-08` onayı almamıştır ([docs/ARCHITECTURE_FREEZE.md](./docs/ARCHITECTURE_FREEZE.md)).**
+6. **Üretim kodlamasına başlanmamalıdır.** `OQ-08` lisans onayı ve Phase 2 Freeze (`G1`–`G6`) kullanıcı tarafından kesinleştirilmeden kök `Cargo.toml` veya üretim `.rs` kodu yazma (ilk implementasyon görevi onay sonrası `feature/workspace-foundation` üzerinde `Milestone 1` olacaktır).
 7. **MVP (`v0.1`) rootless, daemonless ve application-first olarak tasarlanmıştır** (`dpissoff-core` + `dpissoff-cli`, tek `dpissoff` ikilisi, oturum başına ephemeral loopback SOCKS5).
 8. **Privileged helper, kalıcı daemon (`dpissoffd`), IPC (`dpissoff-ipc`), `nftables`, `Global Mode`, `UDP/NFQUEUE` ve GUI MVP kapsamı dışındadır** (Faz 7'ye ertelenmiştir).
 9. **Deneyler yalnızca kontrollü ve izinli test ortamlarında gerçekleştirilmelidir** (localhost, mock servisler, sentetik trafik, izole `netns` veya VM; proje dışında geçici dizinde).

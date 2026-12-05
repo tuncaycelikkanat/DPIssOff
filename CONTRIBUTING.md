@@ -1,7 +1,7 @@
 # DPIssOff'a Katkıda Bulunma Rehberi
 
 **Amaç:** DPIssOff geliştirme ortamını, derleme ve test iş akışını, kod stili ve commit kurallarını, katkı lisanslama sürecini ve güvenlik bildirimi yönlendirmesini özetler.  
-**Proje Durumu:** Proof of Concept hazırlığı (Architecture V2 — Architecture Freeze henüz tamamlanmamıştır; üretim kodu henüz yoktur).
+**Proje Durumu:** Phase 2 Architecture Freeze (`CONDITIONAL GO` — host PoC'ları tamamlandı, `OQ-08` kullanıcı lisans onayı bekleniyor; üretim kodu henüz yoktur).
 
 ## İçindekiler
 - [1. Geliştirme Ortamı](#1-geliştirme-ortamı)
@@ -22,7 +22,7 @@ DPIssOff birincil olarak **Arch Linux (`x86_64`)** üzerinde geliştirilir:
 
 ## 2. Derleme ve Test İş Akışı
 
-*(Not: Depo şu anda Faz 0 → Faz 1 PoC hazırlık aşamasındadır; Faz 2 Architecture Freeze sonrasında `Cargo.toml` oluşturulduğunda aşağıdaki komutlar geçerli olacaktır.)*
+*(Not: Depo Phase 2 Architecture Freeze aşamasındadır; `OQ-08` kullanıcı onayı sonrası `Milestone 1` `feature/workspace-foundation` ile `Cargo.toml` oluşturulduğunda aşağıdaki komutlar geçerli olacaktır.)*
 
 ```bash
 cargo fmt --check
@@ -55,6 +55,6 @@ Rootless ağ izolasyon testleri için (`T-V2-3.7`):
 
 ## 4. Katkı Lisanslaması ve Güvenlik Bildirimi
 
-- **Lisans & DCO:** Proje lisansı (`OQ-08`, [docs/adr/0008-dependency-and-licensing-strategy.md](./docs/adr/0008-dependency-and-licensing-strategy.md)) Faz 2 Architecture Freeze öncesinde (`MIT OR Apache-2.0` veya `GPL-3.0-or-later`) kesinleştirilecektir. Ağır bir CLA yerine hafif **Developer Certificate of Origin (`Signed-off-by`)** modeli planlanmaktadır.
+- **Lisans & DCO:** Proje lisansı (`OQ-08`, [docs/adr/0008-dependency-and-licensing-strategy.md](./docs/adr/0008-dependency-and-licensing-strategy.md)) için **`MIT OR Apache-2.0`** önerilmiştir ve kullanıcı onayı (`REQUIRES USER DECISION`) beklenmektedir. Ağır bir CLA yerine hafif **Developer Certificate of Origin (`Signed-off-by`)** modeli planlanmaktadır.
 - **Güvenlik Açıkları:** Güvenlik açıklarını herkese açık GitHub issue'su olarak **açmayın**. Süreç için [docs/SECURITY.md](./docs/SECURITY.md#6-ölçülebilir-güvenlik-garantileri-ve-bildirim-politikası) bölümünü izleyin.
 - **Davranış Kuralları:** Teknik eleştiriler fikirlere ve koda yönelik olmalı, kişisel saldırı içermemelidir.
