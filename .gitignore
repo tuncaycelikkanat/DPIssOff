@@ -72,3 +72,8 @@ packaging/arch/src/
 *.src.tar.gz
 /dist/
 /out/
+
+# === Fuzzing Çıktıları ===
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/target/
