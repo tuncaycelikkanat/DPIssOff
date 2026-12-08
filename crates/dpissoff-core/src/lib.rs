@@ -1,7 +1,12 @@
 #![forbid(unsafe_code)]
 //! Pure, I/O-free core library foundation for DPIssOff.
 
+pub mod config;
 pub mod error;
+pub mod profile;
+pub mod resource;
+pub mod session;
+mod toml_util;
 
 pub use error::{CoreError, CoreResult, ExitCode};
 

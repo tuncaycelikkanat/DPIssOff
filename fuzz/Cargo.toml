@@ -1,6 +1,38 @@
 # Standalone fuzz workspace intentionally isolated from the stable workspace.
-# Real `cargo-fuzz` targets (config_toml, tls_client_hello, http_request, socks5_request)
-# will be added in Milestones 2 and 3 when the corresponding parsers are implemented.
+# Run with nightly Rust + `cargo-fuzz` (`cargo +nightly fuzz run config_toml`).
+[package]
+name = "dpissoff-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
 [workspace]
 resolver = "3"
-members = []
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+dpissoff-core = { path = "../crates/dpissoff-core" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "config_toml"
+path = "fuzz_targets/config_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "profile_toml"
+path = "fuzz_targets/profile_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_metadata_json"
+path = "fuzz_targets/session_metadata_json.rs"
+test = false
+doc = false
+bench = false
