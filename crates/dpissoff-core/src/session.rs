@@ -501,4 +501,40 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn rejects_serde_json_advisory_regression_payloads() {
+        // RUSTSEC-2026-0649: "$serde_json::private::RawValue" injection must fail closed
+        // under strongly typed RawSessionMetadata with #[serde(deny_unknown_fields)].
+        let raw_value_injection = r#"{"$serde_json::private::RawValue":"1,\"role\":\"admin\""}"#;
+        assert!(matches!(
+            SessionMetadata::from_json_str(raw_value_injection),
+            Err(CoreError::InvalidMetadata(_))
+        ));
+
+        // RUSTSEC-2026-0650: Deeply nested "$serde_json::private::RawValue" payloads must
+        // be rejected cleanly without stack overflow or panic.
+        let mut nested = "1".to_owned();
+        for _ in 0..8 {
+            let inner = format!("{}{nested}{}", "[".repeat(40), "]".repeat(40))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{inner}"}}"#);
+        }
+        assert!(matches!(
+            SessionMetadata::from_json_str(&nested),
+            Err(CoreError::InvalidMetadata(_))
+        ));
+
+        // RUSTSEC-2026-0659: Non-ASCII object keys must be rejected cleanly with valid UTF-8
+        // and no control characters in Display.
+        let non_ascii_key = "{\"éx\":1}";
+        let err = SessionMetadata::from_json_str(non_ascii_key).err();
+        assert!(matches!(err, Some(CoreError::InvalidMetadata(_))));
+        if let Some(e) = err {
+            let msg = e.to_string();
+            assert!(std::str::from_utf8(msg.as_bytes()).is_ok());
+            assert!(!msg.chars().any(char::is_control));
+        }
+    }
 }

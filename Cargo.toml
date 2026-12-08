@@ -20,7 +20,7 @@ publish = false
 [workspace.dependencies]
 dpissoff-core = { path = "crates/dpissoff-core" }
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
-serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 toml-span = { version = "0.7.2", default-features = false }
 
 [workspace.lints.rust]
