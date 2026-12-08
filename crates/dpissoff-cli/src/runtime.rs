@@ -9,6 +9,10 @@
 //! - Explicitly prevents `lstat`-vs-`open` target swaps (`dev`/`ino` check) on read.
 //! - Same-UID local attackers share access to `$XDG_RUNTIME_DIR` and `sessions/`;
 //!   isolating same-UID adversaries is outside the MVP threat model (`docs/THREAT_MODEL.md`).
+//! - Concurrent lifecycle synchronization between same-UID `update_session` and
+//!   `remove_session` calls, along with orphaned `.tmp-*` / stale session pruning,
+//!   belongs to Milestone 5 (`T-V2-4.1`, `T-V2-4.2`). Best-effort temp-file cleanup
+//!   on error paths intentionally avoids masking the primary failure.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
@@ -199,7 +203,12 @@ impl RuntimeStore {
     {
         for _attempt in 0..MAX_SESSION_ID_RESERVATION_ATTEMPTS {
             let candidate_id = next_id()?;
-            let metadata = build_metadata(candidate_id)?;
+            let metadata = build_metadata(candidate_id.clone())?;
+            if metadata.session_id() != &candidate_id {
+                return Err(CoreError::InvalidMetadata(
+                    "session metadata builder returned mismatched session_id".to_owned(),
+                ));
+            }
             match self.create_session(&metadata) {
                 Ok(path) => return Ok((metadata, path)),
                 Err(CoreError::SessionAlreadyExists(_)) => continue,
@@ -479,6 +488,35 @@ fn verify_existing_base_dir(base_dir: &Path, expected_uid: u32) -> CoreResult<()
             "XDG_RUNTIME_DIR must have exact 0700 permissions".to_owned(),
         ));
     }
+    for ancestor in base_dir.ancestors().skip(1) {
+        let anc_meta = fs::metadata(ancestor).map_err(|_| {
+            CoreError::FilesystemSecurity(
+                "XDG_RUNTIME_DIR ancestor directory cannot be inspected".to_owned(),
+            )
+        })?;
+        if !anc_meta.is_dir() {
+            return Err(CoreError::FilesystemSecurity(
+                "XDG_RUNTIME_DIR ancestor path is not a directory".to_owned(),
+            ));
+        }
+        let anc_uid = anc_meta.uid();
+        // Allow root (0), the verified user, or Linux's user-namespace overflow UID (65534)
+        // for OS root-owned ancestors like `/` or sticky `/tmp` when running inside rootless
+        // user namespaces.
+        if anc_uid != 0 && anc_uid != 65_534 && anc_uid != expected_uid {
+            return Err(CoreError::FilesystemSecurity(
+                "XDG_RUNTIME_DIR ancestor is owned by another non-root user".to_owned(),
+            ));
+        }
+        let anc_mode = anc_meta.mode();
+        let world_writable = (anc_mode & 0o002) != 0;
+        let sticky = (anc_mode & 0o1000) != 0;
+        if world_writable && !sticky {
+            return Err(CoreError::FilesystemSecurity(
+                "XDG_RUNTIME_DIR ancestor is world-writable without sticky bit".to_owned(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -644,6 +682,19 @@ mod tests {
         let exhausted = store
             .reserve_session_with_generator(|| Ok(first.clone()), |id| build_sample(id, "curl"));
         assert!(matches!(exhausted, Err(CoreError::SessionAlreadyExists(_))));
+
+        // Builder returning a mismatched SessionId must fail immediately without creating a file.
+        let mismatch = store.reserve_session_with_generator(
+            || SessionId::parse("33333333"),
+            |_ignored| build_sample(SessionId::parse("44444444")?, "discord"),
+        );
+        assert!(matches!(mismatch, Err(CoreError::InvalidMetadata(_))));
+        assert!(
+            !store
+                .paths()
+                .session_file(&SessionId::parse("44444444")?)
+                .exists()
+        );
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
