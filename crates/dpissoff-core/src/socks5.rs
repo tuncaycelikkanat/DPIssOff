@@ -100,8 +100,12 @@ impl Socks5Command {
 pub enum Socks5ReplyCode {
     /// Connection succeeded (`0x00`).
     Succeeded = 0x00,
+    /// General SOCKS server failure (`0x01`, internal quota/task abort).
+    GeneralFailure = 0x01,
     /// Connection not allowed by ruleset (`0x02`, SSRF or port policy denial).
     ConnectionNotAllowed = 0x02,
+    /// Host unreachable / DNS resolution timeout or failure (`0x04`).
+    HostUnreachable = 0x04,
     /// Command not supported (`0x07`, e.g. `BIND` or `UDP ASSOCIATE`).
     CommandNotSupported = 0x07,
     /// Address type not supported (`0x08`).

@@ -12,6 +12,7 @@ pub mod resource;
 pub mod session;
 pub mod socks5;
 pub mod ssrf;
+pub mod strategy;
 pub mod tls;
 mod toml_util;
 
