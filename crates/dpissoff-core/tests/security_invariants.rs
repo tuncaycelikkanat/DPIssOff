@@ -13,8 +13,12 @@ use dpissoff_core::resource::{
     DEFAULT_HALF_CLOSE_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_INITIAL_PEEK_TIMEOUT_MS,
     DEFAULT_MAX_CONNECTIONS, DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT_MS,
     DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS, DNS_CONCURRENCY_LIMIT, MAX_BLOCKING_THREADS,
-    MAX_PENDING_HANDSHAKES, PEEK_BUFFER_BYTES, ResourceBudget, TimeoutBudget,
-    effective_max_connections_for_nofile,
+    MAX_DNS_TIMEOUT_MS, MAX_HALF_CLOSE_TIMEOUT_MS, MAX_IDLE_TIMEOUT_MS,
+    MAX_INITIAL_PEEK_TIMEOUT_MS, MAX_PENDING_HANDSHAKES, MAX_SOCKS5_HANDSHAKE_TIMEOUT_MS,
+    MAX_UPSTREAM_CONNECT_TIMEOUT_MS, MIN_DNS_TIMEOUT_MS, MIN_HALF_CLOSE_TIMEOUT_MS,
+    MIN_IDLE_TIMEOUT_MS, MIN_INITIAL_PEEK_TIMEOUT_MS, MIN_SOCKS5_HANDSHAKE_TIMEOUT_MS,
+    MIN_UPSTREAM_CONNECT_TIMEOUT_MS, PEEK_BUFFER_BYTES, ResourceBudget, TimeoutBudget,
+    effective_max_connections_for_nofile, required_fds_for_connections,
 };
 use dpissoff_core::socks5::{Socks5ReplyCode, parse_request};
 use dpissoff_core::ssrf::{
@@ -231,10 +235,27 @@ fn req_v2_s06_resource_budget_and_timeout_invariants() -> Result<(), Box<dyn Err
 
     let min_viable = effective_max_connections_for_nofile(1024, 66)?;
     assert_eq!(min_viable.effective_max_connections, 1);
-    assert!(matches!(
-        effective_max_connections_for_nofile(1024, 64),
-        Err(CoreError::InvalidResourceBudget(_))
-    ));
+    assert_eq!(min_viable.required_fds, 66);
+    for insufficient_nofile in [0_u64, 64, 65] {
+        assert!(matches!(
+            effective_max_connections_for_nofile(1024, insufficient_nofile),
+            Err(CoreError::InvalidResourceBudget(_))
+        ));
+        assert!(matches!(
+            budget.adjust_for_nofile(insufficient_nofile),
+            Err(CoreError::InvalidResourceBudget(_))
+        ));
+    }
+    for bad_max in [0_u16, 1025, u16::MAX] {
+        assert!(matches!(
+            required_fds_for_connections(bad_max),
+            Err(CoreError::InvalidResourceBudget(_))
+        ));
+        assert!(matches!(
+            effective_max_connections_for_nofile(bad_max, 4096),
+            Err(CoreError::InvalidResourceBudget(_))
+        ));
+    }
 
     let timeouts = TimeoutBudget::default();
     assert_eq!(
@@ -250,16 +271,104 @@ fn req_v2_s06_resource_budget_and_timeout_invariants() -> Result<(), Box<dyn Err
     assert_eq!(timeouts.half_close_ms(), DEFAULT_HALF_CLOSE_TIMEOUT_MS);
     assert_eq!(timeouts.idle_ms(), DEFAULT_IDLE_TIMEOUT_MS);
 
+    // Exact minimum and maximum boundaries pass for all six timeouts.
+    assert!(
+        TimeoutBudget::try_new(
+            MIN_SOCKS5_HANDSHAKE_TIMEOUT_MS,
+            MIN_DNS_TIMEOUT_MS,
+            MIN_UPSTREAM_CONNECT_TIMEOUT_MS,
+            MIN_INITIAL_PEEK_TIMEOUT_MS,
+            MIN_HALF_CLOSE_TIMEOUT_MS,
+            MIN_IDLE_TIMEOUT_MS,
+        )
+        .is_ok()
+    );
+    assert!(
+        TimeoutBudget::try_new(
+            MAX_SOCKS5_HANDSHAKE_TIMEOUT_MS,
+            MAX_DNS_TIMEOUT_MS,
+            MAX_UPSTREAM_CONNECT_TIMEOUT_MS,
+            MAX_INITIAL_PEEK_TIMEOUT_MS,
+            MAX_HALF_CLOSE_TIMEOUT_MS,
+            MAX_IDLE_TIMEOUT_MS,
+        )
+        .is_ok()
+    );
+
+    // Out-of-range (0, min - 1, max + 1, u64::MAX) rejected for every timeout field.
+    for invalid_hs in [
+        0_u64,
+        MIN_SOCKS5_HANDSHAKE_TIMEOUT_MS - 1,
+        MAX_SOCKS5_HANDSHAKE_TIMEOUT_MS + 1,
+        u64::MAX,
+    ] {
+        assert!(matches!(
+            TimeoutBudget::try_new(invalid_hs, 5_000, 10_000, 2_000, 30_000, 300_000),
+            Err(CoreError::InvalidResourceBudget(_))
+        ));
+    }
+    for invalid_dns in [
+        0_u64,
+        MIN_DNS_TIMEOUT_MS - 1,
+        MAX_DNS_TIMEOUT_MS + 1,
+        u64::MAX,
+    ] {
+        assert!(matches!(
+            TimeoutBudget::try_new(5_000, invalid_dns, 10_000, 2_000, 30_000, 300_000),
+            Err(CoreError::InvalidResourceBudget(_))
+        ));
+    }
+    for invalid_conn in [
+        0_u64,
+        MIN_UPSTREAM_CONNECT_TIMEOUT_MS - 1,
+        MAX_UPSTREAM_CONNECT_TIMEOUT_MS + 1,
+        u64::MAX,
+    ] {
+        assert!(matches!(
+            TimeoutBudget::try_new(5_000, 5_000, invalid_conn, 2_000, 30_000, 300_000),
+            Err(CoreError::InvalidResourceBudget(_))
+        ));
+    }
+    for invalid_peek in [
+        0_u64,
+        MIN_INITIAL_PEEK_TIMEOUT_MS - 1,
+        MAX_INITIAL_PEEK_TIMEOUT_MS + 1,
+        u64::MAX,
+    ] {
+        assert!(matches!(
+            TimeoutBudget::try_new(5_000, 5_000, 10_000, invalid_peek, 30_000, 300_000),
+            Err(CoreError::InvalidResourceBudget(_))
+        ));
+    }
+    for invalid_half in [
+        0_u64,
+        MIN_HALF_CLOSE_TIMEOUT_MS - 1,
+        MAX_HALF_CLOSE_TIMEOUT_MS + 1,
+        u64::MAX,
+    ] {
+        assert!(matches!(
+            TimeoutBudget::try_new(5_000, 5_000, 10_000, 2_000, invalid_half, 300_000),
+            Err(CoreError::InvalidResourceBudget(_))
+        ));
+    }
+    for invalid_idle in [
+        0_u64,
+        MIN_IDLE_TIMEOUT_MS - 1,
+        MAX_IDLE_TIMEOUT_MS + 1,
+        u64::MAX,
+    ] {
+        assert!(matches!(
+            TimeoutBudget::try_new(5_000, 5_000, 10_000, 2_000, 30_000, invalid_idle),
+            Err(CoreError::InvalidResourceBudget(_))
+        ));
+    }
+
     assert!(matches!(
         ResourceBudget::try_new(0, timeouts),
         Err(CoreError::InvalidResourceBudget(_))
     ));
     assert!(matches!(
         ResourceBudget::try_new(ABSOLUTE_MAX_CONNECTIONS + 1, timeouts),
-        Err(CoreError::InvalidResourceBudget(_))
-    ));
-    assert!(matches!(
-        TimeoutBudget::try_new(1, 5_000, 10_000, 2_000, 30_000, 300_000),
         Err(CoreError::InvalidResourceBudget(_))
     ));
 
