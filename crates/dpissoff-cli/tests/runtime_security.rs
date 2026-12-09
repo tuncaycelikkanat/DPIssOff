@@ -139,17 +139,35 @@ fn rejects_untrusted_missing_wrong_owner_or_non_0700_base_dir_without_chmod()
 
     fs::set_permissions(dir.path(), Permissions::from_mode(0o700))?;
 
-    // A 0700 base_dir nested inside a world-writable non-sticky (0777) ancestor must be rejected.
+    // A 0700 base_dir nested inside a world-writable (0777) or group-writable (0775)
+    // non-sticky ancestor must be rejected.
     let nested_parent = dir.path().join("untrusted_parent");
     let nested_base = nested_parent.join("runtime_0700");
     fs::create_dir_all(&nested_base)?;
     fs::set_permissions(&nested_base, Permissions::from_mode(0o700))?;
-    fs::set_permissions(&nested_parent, Permissions::from_mode(0o777))?;
     let nested_paths = RuntimePaths::from_base_dir(nested_base)?;
     let nested_store = RuntimeStore::with_paths(nested_paths)?;
-    let res = nested_store.ensure_layout();
-    let _ = fs::set_permissions(&nested_parent, Permissions::from_mode(0o700));
-    assert!(matches!(res, Err(CoreError::FilesystemSecurity(_))));
+    for unsafe_parent_mode in [0o777_u32, 0o775] {
+        fs::set_permissions(&nested_parent, Permissions::from_mode(unsafe_parent_mode))?;
+        let res = nested_store.ensure_layout();
+        let observed = fs::symlink_metadata(&nested_parent)?.permissions().mode() & 0o7777;
+        let _ = fs::set_permissions(&nested_parent, Permissions::from_mode(0o700));
+        assert!(
+            matches!(res, Err(CoreError::FilesystemSecurity(_))),
+            "expected parent mode {unsafe_parent_mode:o} rejection"
+        );
+        assert_eq!(observed, unsafe_parent_mode);
+    }
+
+    // A symlinked ancestor directory must be rejected.
+    let sym_parent = dir.path().join("sym_parent");
+    symlink(&nested_parent, &sym_parent)?;
+    let sym_anc_paths = RuntimePaths::from_base_dir(sym_parent.join("runtime_0700"))?;
+    let sym_anc_store = RuntimeStore::with_paths(sym_anc_paths)?;
+    assert!(matches!(
+        sym_anc_store.ensure_layout(),
+        Err(CoreError::FilesystemSecurity(_))
+    ));
     Ok(())
 }
 

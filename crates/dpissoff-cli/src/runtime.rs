@@ -488,34 +488,87 @@ fn verify_existing_base_dir(base_dir: &Path, expected_uid: u32) -> CoreResult<()
             "XDG_RUNTIME_DIR must have exact 0700 permissions".to_owned(),
         ));
     }
+    let root_mapped = fs::read_to_string("/proc/self/uid_map")
+        .map(|s| is_root_mapped_in_userns(&s))
+        .unwrap_or(true);
+    let overflow_uid = if root_mapped {
+        None
+    } else {
+        read_overflow_uid()
+    };
+
     for ancestor in base_dir.ancestors().skip(1) {
-        let anc_meta = fs::metadata(ancestor).map_err(|_| {
+        let anc_meta = fs::symlink_metadata(ancestor).map_err(|_| {
             CoreError::FilesystemSecurity(
                 "XDG_RUNTIME_DIR ancestor directory cannot be inspected".to_owned(),
             )
         })?;
-        if !anc_meta.is_dir() {
+        if anc_meta.file_type().is_symlink() || !anc_meta.is_dir() {
             return Err(CoreError::FilesystemSecurity(
-                "XDG_RUNTIME_DIR ancestor path is not a directory".to_owned(),
+                "XDG_RUNTIME_DIR ancestor path must be a real directory, not a symlink".to_owned(),
             ));
         }
-        let anc_uid = anc_meta.uid();
-        // Allow root (0), the verified user, or Linux's user-namespace overflow UID (65534)
-        // for OS root-owned ancestors like `/` or sticky `/tmp` when running inside rootless
-        // user namespaces.
-        if anc_uid != 0 && anc_uid != 65_534 && anc_uid != expected_uid {
-            return Err(CoreError::FilesystemSecurity(
-                "XDG_RUNTIME_DIR ancestor is owned by another non-root user".to_owned(),
-            ));
+        check_ancestor_trust(
+            anc_meta.uid(),
+            anc_meta.mode(),
+            expected_uid,
+            root_mapped,
+            overflow_uid,
+        )?;
+    }
+    Ok(())
+}
+
+/// Returns `true` when UID `0` is mapped in `/proc/self/uid_map` (standard multi-user host
+/// or privileged userns). Fails closed (`true`) on malformed input.
+fn is_root_mapped_in_userns(uid_map: &str) -> bool {
+    let mut any_entry = false;
+    for line in uid_map.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(inside), Some(_outside), Some(len)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if parts.next().is_some() {
+            continue;
         }
-        let anc_mode = anc_meta.mode();
-        let world_writable = (anc_mode & 0o002) != 0;
-        let sticky = (anc_mode & 0o1000) != 0;
-        if world_writable && !sticky {
-            return Err(CoreError::FilesystemSecurity(
-                "XDG_RUNTIME_DIR ancestor is world-writable without sticky bit".to_owned(),
-            ));
+        if let (Ok(inside_uid), Ok(range_len)) = (inside.parse::<u32>(), len.parse::<u32>()) {
+            any_entry = true;
+            if inside_uid == 0 && range_len > 0 {
+                return true;
+            }
         }
+    }
+    !any_entry
+}
+
+fn read_overflow_uid() -> Option<u32> {
+    fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+fn check_ancestor_trust(
+    anc_uid: u32,
+    anc_mode: u32,
+    expected_uid: u32,
+    root_mapped: bool,
+    unmapped_overflow_uid: Option<u32>,
+) -> CoreResult<()> {
+    let is_owner_trusted = anc_uid == 0
+        || anc_uid == expected_uid
+        || (!root_mapped && Some(anc_uid) == unmapped_overflow_uid);
+    if !is_owner_trusted {
+        return Err(CoreError::FilesystemSecurity(
+            "XDG_RUNTIME_DIR ancestor is owned by an untrusted UID".to_owned(),
+        ));
+    }
+    let writable_by_group_or_other = (anc_mode & 0o022) != 0;
+    let sticky = (anc_mode & 0o1000) != 0;
+    if writable_by_group_or_other && !sticky {
+        return Err(CoreError::FilesystemSecurity(
+            "XDG_RUNTIME_DIR ancestor is group/world-writable without sticky bit".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -698,5 +751,37 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn ancestor_trust_enforces_userns_root_mapping_and_group_write_bits() {
+        assert!(is_root_mapped_in_userns(
+            "         0          0 4294967295\n"
+        ));
+        assert!(!is_root_mapped_in_userns(
+            "      1000       1000          1\n"
+        ));
+        assert!(is_root_mapped_in_userns(""));
+
+        // Standard mapped-root host: UID 65534 (nobody) is untrusted on ancestors.
+        assert!(matches!(
+            check_ancestor_trust(65_534, 0o1777, 1000, true, None),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+        assert!(check_ancestor_trust(0, 0o755, 1000, true, None).is_ok());
+
+        // Unmapped-root userns: overflow UID allowed only when root is unmapped AND sticky if writable.
+        assert!(check_ancestor_trust(65_534, 0o1777, 1000, false, Some(65_534)).is_ok());
+        assert!(matches!(
+            check_ancestor_trust(65_534, 0o0777, 1000, false, Some(65_534)),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+
+        // Group-writable without sticky bit must always be rejected.
+        assert!(matches!(
+            check_ancestor_trust(1000, 0o0775, 1000, true, None),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+        assert!(check_ancestor_trust(1000, 0o1775, 1000, true, None).is_ok());
     }
 }
