@@ -18,7 +18,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use dpissoff_core::access::AccessDenial;
-use dpissoff_core::protocol::ParseStatus;
+use dpissoff_core::protocol::{ParseStatus, ProtocolError};
 use dpissoff_core::resource::{
     MAX_PENDING_HANDSHAKES, NofileAdjustment, ResourceBudget, TimeoutBudget,
 };
@@ -42,6 +42,10 @@ pub enum ProxyError {
     HandshakeQuotaExhausted,
     /// Local peer UID verification failed or denied cross-user access (`REQ-V2-S02`).
     AccessDenied(AccessDenial),
+    /// SOCKS5 request command is unsupported in MVP (`0x07`).
+    UnsupportedCommand,
+    /// SOCKS5 request address type (`ATYP`) is unsupported (`0x08`).
+    UnsupportedAddressType,
     /// SOCKS5 greeting/request framing was incomplete, oversized, or malformed.
     ProtocolRejected,
     /// Target resolution or SSRF validation rejected the destination.
@@ -57,6 +61,8 @@ impl ProxyError {
     pub const fn socks5_reply_code(self) -> Option<Socks5ReplyCode> {
         match self {
             Self::ResolutionFailed(err) => Some(err.reply_code()),
+            Self::UnsupportedCommand => Some(Socks5ReplyCode::CommandNotSupported),
+            Self::UnsupportedAddressType => Some(Socks5ReplyCode::AddressTypeNotSupported),
             Self::ConnectionQuotaExhausted
             | Self::HandshakeQuotaExhausted
             | Self::ProtocolRejected => Some(Socks5ReplyCode::GeneralFailure),
@@ -79,6 +85,8 @@ impl fmt::Display for ProxyError {
             Self::ConnectionQuotaExhausted => f.write_str("proxy connection quota exhausted"),
             Self::HandshakeQuotaExhausted => f.write_str("proxy pending-handshake quota exhausted"),
             Self::AccessDenied(err) => err.fmt(f),
+            Self::UnsupportedCommand => f.write_str("SOCKS5 command is not supported"),
+            Self::UnsupportedAddressType => f.write_str("SOCKS5 address type is not supported"),
             Self::ProtocolRejected => f.write_str("SOCKS5 protocol payload rejected"),
             Self::ResolutionFailed(err) => err.fmt(f),
         }
@@ -257,6 +265,18 @@ impl<P: PeerUidProvider, B: DnsLookupBackend> ProxyAdmissionController<P, B> {
         &self.quotas
     }
 
+    /// Cross-user local peer UID authorizer.
+    #[must_use]
+    pub const fn authorizer(&self) -> &LocalPeerAuthorizer<P> {
+        &self.authorizer
+    }
+
+    /// Bounded DNS and post-DNS SSRF target resolver.
+    #[must_use]
+    pub const fn resolver(&self) -> &BoundedResolver<B> {
+        &self.resolver
+    }
+
     /// Enforces bounded quotas and fail-closed peer UID authorization on an accepted connection.
     ///
     /// On any authorization failure, both [`ConnectionPermit`] and [`HandshakePermit`] are
@@ -288,6 +308,15 @@ impl<P: PeerUidProvider, B: DnsLookupBackend> ProxyAdmissionController<P, B> {
     pub async fn evaluate_socks5_request(&self, raw: &[u8]) -> Result<SocketAddr, ProxyError> {
         let req = match parse_request(raw) {
             Ok(ParseStatus::Complete { value, .. }) => value,
+            Err(ProtocolError::Unsupported {
+                detail: "unsupported SOCKS5 address type (ATYP)",
+                ..
+            }) => {
+                return Err(ProxyError::UnsupportedAddressType);
+            }
+            Err(ProtocolError::Unsupported { .. }) => {
+                return Err(ProxyError::UnsupportedCommand);
+            }
             Ok(ParseStatus::Incomplete { .. }) | Err(_) => {
                 return Err(ProxyError::ProtocolRejected);
             }
@@ -485,7 +514,32 @@ mod tests {
                 Some(Socks5ReplyCode::ConnectionNotAllowed)
             );
 
-            // Oversized request slice fails closed with ProtocolRejected.
+            // Unknown command byte (`0x09`) maps to `0x07`, unknown ATYP (`0x09`) maps to `0x08`,
+            // and oversized request slices fail closed with ProtocolRejected (`0x01`).
+            assert_eq!(
+                ok_ctrl
+                    .evaluate_socks5_request(&[
+                        0x05, 0x09, 0x00, 0x01, 93, 184, 216, 34, 0x01, 0xBB
+                    ])
+                    .await,
+                Err(ProxyError::UnsupportedCommand)
+            );
+            assert_eq!(
+                ProxyError::UnsupportedCommand.socks5_reply_code(),
+                Some(Socks5ReplyCode::CommandNotSupported)
+            );
+            assert_eq!(
+                ok_ctrl
+                    .evaluate_socks5_request(&[
+                        0x05, 0x01, 0x00, 0x09, 93, 184, 216, 34, 0x01, 0xBB
+                    ])
+                    .await,
+                Err(ProxyError::UnsupportedAddressType)
+            );
+            assert_eq!(
+                ProxyError::UnsupportedAddressType.socks5_reply_code(),
+                Some(Socks5ReplyCode::AddressTypeNotSupported)
+            );
             assert_eq!(
                 ok_ctrl
                     .evaluate_socks5_request(&vec![0x00; MAX_SOCKS5_REQUEST_BYTES + 1])
@@ -494,12 +548,17 @@ mod tests {
             );
         });
 
+        assert_eq!(ok_ctrl.authorizer().expected_uid(), 1000);
+        assert_eq!(ok_ctrl.resolver().available_dns_permits(), 16);
+
         for err in [
             ProxyError::NonLoopbackBindForbidden,
             ProxyError::ResourceBudgetExceeded,
             ProxyError::ConnectionQuotaExhausted,
             ProxyError::HandshakeQuotaExhausted,
             ProxyError::AccessDenied(AccessDenial::UidMismatch),
+            ProxyError::UnsupportedCommand,
+            ProxyError::UnsupportedAddressType,
             ProxyError::ProtocolRejected,
             ProxyError::ResolutionFailed(ResolverError::DnsTimeout),
         ] {
