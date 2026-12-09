@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::future::pending;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -61,8 +62,11 @@ fn quota_permits_release_on_error_and_timeout_cancellation() -> Result<(), Box<d
             usize::from(MAX_PENDING_HANDSHAKES)
         );
 
-        // Deterministic timeout cancellation over `pending()` releases held permits immediately.
-        let timed_out = tokio::time::timeout(Duration::from_millis(1), async {
+        // Deterministic timeout cancellation over `pending()` releases held permits immediately,
+        // with AtomicBool proving both permits were acquired before expiration.
+        let acquired = Arc::new(AtomicBool::new(false));
+        let acquired_clone = acquired.clone();
+        let timed_out = tokio::time::timeout(Duration::from_millis(25), async {
             let _conn = conn_sem.clone().try_acquire_owned()?;
             let _hs = hs_sem.clone().try_acquire_owned()?;
             assert_eq!(
@@ -73,11 +77,13 @@ fn quota_permits_release_on_error_and_timeout_cancellation() -> Result<(), Box<d
                 hs_sem.available_permits(),
                 usize::from(MAX_PENDING_HANDSHAKES) - 1
             );
+            acquired_clone.store(true, Ordering::SeqCst);
             pending::<()>().await;
             Ok::<(), Box<dyn Error>>(())
         })
         .await;
         assert!(timed_out.is_err());
+        assert!(acquired.load(Ordering::SeqCst));
         assert_eq!(
             conn_sem.available_permits(),
             usize::from(budget.max_connections())
@@ -124,6 +130,19 @@ fn connection_quota_saturation_rejects_excess_and_recovers_cleanly() -> Result<(
         drop(held);
         assert_eq!(conn_sem.available_permits(), cap);
     }
+
+    // Pending-handshake quota (`MAX_PENDING_HANDSHAKES = 64`) also saturates and recovers cleanly.
+    let hs_cap = usize::from(MAX_PENDING_HANDSHAKES);
+    let hs_sem = Arc::new(Semaphore::new(hs_cap));
+    let mut held_hs = Vec::with_capacity(hs_cap);
+    for _ in 0..hs_cap {
+        held_hs.push(hs_sem.clone().try_acquire_owned()?);
+    }
+    assert_eq!(hs_sem.available_permits(), 0);
+    assert!(hs_sem.clone().try_acquire_owned().is_err());
+    drop(held_hs);
+    assert_eq!(hs_sem.available_permits(), hs_cap);
+
     Ok(())
 }
 
@@ -148,11 +167,20 @@ fn blocking_dns_permit_remains_held_until_blocking_task_finishes() -> Result<(),
             let _ = done_tx.send(());
         });
 
-        // Wait deterministically until the blocking task owns the permit, then verify an
-        // outer timeout does not release the permit prematurely.
+        // Wait deterministically until the blocking task owns the permit, verify an outer
+        // timeout does not release it prematurely, and verify full DNS_CONCURRENCY_LIMIT saturation.
         started_rx.recv_timeout(Duration::from_secs(5))?;
         let waiter = tokio::time::timeout(Duration::from_millis(5), handle).await;
         assert!(waiter.is_err());
+        assert_eq!(dns_sem.available_permits(), DNS_CONCURRENCY_LIMIT - 1);
+
+        let mut remaining_dns = Vec::with_capacity(DNS_CONCURRENCY_LIMIT - 1);
+        for _ in 0..(DNS_CONCURRENCY_LIMIT - 1) {
+            remaining_dns.push(dns_sem.clone().try_acquire_owned()?);
+        }
+        assert_eq!(dns_sem.available_permits(), 0);
+        assert!(dns_sem.clone().try_acquire_owned().is_err());
+        drop(remaining_dns);
         assert_eq!(dns_sem.available_permits(), DNS_CONCURRENCY_LIMIT - 1);
 
         // Unblock the blocking closure; explicit `drop(held_permit)` precedes `done_tx.send(())`,
@@ -190,6 +218,14 @@ fn safe_rustix_rlimit_nofile_reconciles_with_resource_budget() -> Result<(), Box
             }
         }
     }
+
+    // Assert exact clamping behavior against RLIMIT_NOFILE = 1024 (`1024 - 64 = 960 -> 480 connections`).
+    let clamped_max = max_budget.adjust_for_nofile(1024)?;
+    assert_eq!(clamped_max.effective_max_connections, 480);
+    assert!(clamped_max.clamped);
+    let unclamped_default = default_budget.adjust_for_nofile(1024)?;
+    assert_eq!(unclamped_default.effective_max_connections, 256);
+    assert!(!unclamped_default.clamped);
 
     // Also reconcile safely against the current host/sandbox RLIMIT_NOFILE without assuming a fixed value.
     let limit = getrlimit(Resource::Nofile);

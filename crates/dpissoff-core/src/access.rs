@@ -121,7 +121,7 @@ where
             continue;
         }
         if !seen_header {
-            if !trimmed.starts_with("sl ") {
+            if !trimmed.starts_with("sl ") && !trimmed.starts_with("sl\t") {
                 return PeerUidLookup::LookupFailed;
             }
             seen_header = true;
@@ -160,6 +160,9 @@ where
         let Some(uid_str) = cols.next() else {
             return PeerUidLookup::LookupFailed;
         };
+        if uid_str.is_empty() || !uid_str.bytes().all(|b| b.is_ascii_digit()) {
+            return PeerUidLookup::LookupFailed;
+        }
         let Ok(uid) = uid_str.parse::<u32>() else {
             return PeerUidLookup::LookupFailed;
         };
@@ -185,7 +188,11 @@ where
 
 fn parse_proc_v4(col: &str) -> Option<SocketAddrV4> {
     let (ip_hex, port_hex) = col.split_once(':')?;
-    if ip_hex.len() != 8 || port_hex.len() != 4 {
+    if ip_hex.len() != 8
+        || port_hex.len() != 4
+        || !ip_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        || !port_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     let ip_word = u32::from_str_radix(ip_hex, 16).ok()?;
@@ -198,7 +205,11 @@ fn parse_proc_v4(col: &str) -> Option<SocketAddrV4> {
 
 fn parse_proc_v6(col: &str) -> Option<SocketAddrV6> {
     let (ip_hex, port_hex) = col.split_once(':')?;
-    if ip_hex.len() != 32 || port_hex.len() != 4 {
+    if ip_hex.len() != 32
+        || port_hex.len() != 4
+        || !ip_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        || !port_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     let port = u16::from_str_radix(port_hex, 16).ok()?;

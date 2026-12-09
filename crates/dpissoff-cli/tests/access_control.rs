@@ -120,7 +120,30 @@ fn req_v2_s02_proc_net_tcp_and_tcp6_fallback_parsing() {
         Err(AccessDenial::PeerNotFound)
     );
 
-    // ACC-001 regressions: empty, headerless, truncated, or malformed procfs tables must fail
+    // Lowercase hex and tab-separated header remain valid; directionality must not match
+    // proxy's own row (`local == proxy, remote == peer`) as the peer socket.
+    let lowercase_v4_table = format!(
+        "sl\tlocal_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n\
+         0: {} {} 01 00000000:00000000 00:00000000 00000000  1000  0 101\n",
+        proc_v4_token(peer_v4).to_ascii_lowercase(),
+        proc_v4_token(proxy_v4).to_ascii_lowercase(),
+    );
+    assert_eq!(
+        parse_proc_net_tcp_uid(&lowercase_v4_table, proxy_v4, peer_v4),
+        PeerUidLookup::Found(1000)
+    );
+    let proxy_only_v4 = format!(
+        "{PROC_TCP_HEADER}\n\
+         0: {} {} 01 00000000:00000000 00:00000000 00000000  1000  0 101\n",
+        proc_v4_token(proxy_v4),
+        proc_v4_token(peer_v4),
+    );
+    assert_eq!(
+        parse_proc_net_tcp_uid(&proxy_only_v4, proxy_v4, peer_v4),
+        PeerUidLookup::NotFound
+    );
+
+    // ACC-001 regressions: empty, headerless, truncated, signed, or malformed procfs tables must fail
     // closed (`LookupFailed`), even if a valid matching row also exists in the same table.
     for bad_v4_table in [
         "".to_owned(),
@@ -143,6 +166,19 @@ fn req_v2_s02_proc_net_tcp_and_tcp6_fallback_parsing() {
             "{PROC_TCP_HEADER}\n\
              0: {} {} 01 00000000:00000000 00:00000000 00000000  not_uid  0 101\n",
             proc_v4_token(peer_v4),
+            proc_v4_token(proxy_v4),
+        ),
+        // Signed `+1000` UID must be rejected fail-closed.
+        format!(
+            "{PROC_TCP_HEADER}\n\
+             0: {} {} 01 00000000:00000000 00:00000000 00000000  +1000  0 101\n",
+            proc_v4_token(peer_v4),
+            proc_v4_token(proxy_v4),
+        ),
+        // Signed `+` hex address must be rejected fail-closed.
+        format!(
+            "{PROC_TCP_HEADER}\n\
+             0: +100007F:C822 {} 01 00000000:00000000 00:00000000 00000000  1000  0 101\n",
             proc_v4_token(proxy_v4),
         ),
         // Truncated non-matching row alongside valid matching row -> LookupFailed.
@@ -179,7 +215,7 @@ fn req_v2_s02_proc_net_tcp_and_tcp6_fallback_parsing() {
         assert_eq!(verify_peer_uid(1000, res), Err(AccessDenial::LookupFailed));
     }
 
-    // IPv6 loopback `/proc/net/tcp6` exact 4-tuple check + malformed failure.
+    // IPv6 loopback `/proc/net/tcp6` exact 4-tuple, directionality, hidepid=2, and malformed failure.
     let proxy_v6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 41001, 0, 0);
     let peer_v6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 52000, 0, 0);
     let tcp6_table = format!(
@@ -192,6 +228,16 @@ fn req_v2_s02_proc_net_tcp_and_tcp6_fallback_parsing() {
         parse_proc_net_tcp6_uid(&tcp6_table, proxy_v6, peer_v6),
         PeerUidLookup::Found(1000)
     );
+    let tcp6_lowercase = format!(
+        "{PROC_TCP6_HEADER}\n\
+         0: {} {} 01 00000000:00000000 00:00000000 00000000  1000        0 202\n",
+        proc_v6_token(peer_v6).to_ascii_lowercase(),
+        proc_v6_token(proxy_v6).to_ascii_lowercase(),
+    );
+    assert_eq!(
+        parse_proc_net_tcp6_uid(&tcp6_lowercase, proxy_v6, peer_v6),
+        PeerUidLookup::Found(1000)
+    );
     assert_eq!(
         parse_proc_net_tcp6_uid(
             &tcp6_table,
@@ -200,10 +246,60 @@ fn req_v2_s02_proc_net_tcp_and_tcp6_fallback_parsing() {
         ),
         PeerUidLookup::NotFound
     );
-    assert_eq!(
-        parse_proc_net_tcp6_uid("malformed without header", proxy_v6, peer_v6),
-        PeerUidLookup::LookupFailed
+    // Proxy's own IPv6 socket row (`local == proxy, remote == peer`) must not match as peer.
+    let proxy_only_v6 = format!(
+        "{PROC_TCP6_HEADER}\n\
+         0: {} {} 01 00000000:00000000 00:00000000 00000000  1000        0 202\n",
+        proc_v6_token(proxy_v6),
+        proc_v6_token(peer_v6),
     );
+    assert_eq!(
+        parse_proc_net_tcp6_uid(&proxy_only_v6, proxy_v6, peer_v6),
+        PeerUidLookup::NotFound
+    );
+    // Valid hidepid=2 header-only `/proc/net/tcp6` -> NotFound -> fail-closed PeerNotFound.
+    assert_eq!(
+        parse_proc_net_tcp6_uid(&format!("{PROC_TCP6_HEADER}\n"), proxy_v6, peer_v6),
+        PeerUidLookup::NotFound
+    );
+
+    for bad_v6_table in [
+        "".to_owned(),
+        "malformed without header".to_owned(),
+        format!(
+            "{PROC_TCP6_HEADER}\n\
+             0: {} {} 01 00000000:00000000 00:00000000 00000000  1000  0 202\n\
+             1: {} {} 01 00000000:00000000 00:00000000 00000000  1001  0 203\n",
+            proc_v6_token(peer_v6),
+            proc_v6_token(proxy_v6),
+            proc_v6_token(peer_v6),
+            proc_v6_token(proxy_v6),
+        ),
+        format!(
+            "{PROC_TCP6_HEADER}\n\
+             0: {} {} 01 00000000:00000000 00:00000000 00000000  +1000  0 202\n",
+            proc_v6_token(peer_v6),
+            proc_v6_token(proxy_v6),
+        ),
+        format!(
+            "{PROC_TCP6_HEADER}\n\
+             0: {} {} 01 00000000:00000000 00:00000000 00000000  1000  0 202\n\
+             1: 00000000000000000000000001000000:CB20\n",
+            proc_v6_token(peer_v6),
+            proc_v6_token(proxy_v6),
+        ),
+        format!(
+            "{PROC_TCP6_HEADER}\n\
+             0: +0000000000000000000000001000000:CB20 {} 01 00000000:00000000 00:00000000 00000000  1000  0 202\n",
+            proc_v6_token(proxy_v6),
+        ),
+    ] {
+        assert_eq!(
+            parse_proc_net_tcp6_uid(&bad_v6_table, proxy_v6, peer_v6),
+            PeerUidLookup::LookupFailed,
+            "expected LookupFailed for malformed IPv6 procfs table: {bad_v6_table:?}"
+        );
+    }
 }
 
 #[test]
@@ -255,18 +351,24 @@ fn req_v2_s02_s06_access_denial_and_cancellation_release_quota_permits()
         assert_eq!(hs_sem.available_permits(), max_hs);
 
         // ACC-002: deterministic task abort cancellation using oneshot handshake (timer-free).
-        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (entered_tx, entered_rx) = oneshot::channel::<bool>();
         let task = tokio::spawn({
             let conn_sem = conn_sem.clone();
             let hs_sem = hs_sem.clone();
             async move {
-                let _conn = conn_sem.try_acquire_owned().ok();
-                let _hs = hs_sem.try_acquire_owned().ok();
-                let _ = entered_tx.send(());
+                let Ok(_conn) = conn_sem.try_acquire_owned() else {
+                    let _ = entered_tx.send(false);
+                    return;
+                };
+                let Ok(_hs) = hs_sem.try_acquire_owned() else {
+                    let _ = entered_tx.send(false);
+                    return;
+                };
+                let _ = entered_tx.send(true);
                 pending::<()>().await;
             }
         });
-        entered_rx.await?;
+        assert!(entered_rx.await?);
         assert_eq!(conn_sem.available_permits(), max_conns - 1);
         assert_eq!(hs_sem.available_permits(), max_hs - 1);
         task.abort();
