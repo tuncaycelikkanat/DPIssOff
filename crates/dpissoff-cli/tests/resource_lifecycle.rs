@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
+use std::future::pending;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use dpissoff_core::CoreError;
 use dpissoff_core::resource::{
-    DNS_CONCURRENCY_LIMIT, MAX_BLOCKING_THREADS, MAX_PENDING_HANDSHAKES, ResourceBudget,
+    ABSOLUTE_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS, DNS_CONCURRENCY_LIMIT, MAX_BLOCKING_THREADS,
+    MAX_PENDING_HANDSHAKES, ResourceBudget, TimeoutBudget,
 };
 use rustix::process::{Resource, getrlimit};
 use tokio::runtime::Builder;
@@ -58,24 +61,19 @@ fn quota_permits_release_on_error_and_timeout_cancellation() -> Result<(), Box<d
             usize::from(MAX_PENDING_HANDSHAKES)
         );
 
-        // Saturation rejects additional acquisitions deterministically, and timeout
-        // cancellation drops the pending future's permits cleanly.
-        let mut held = Vec::with_capacity(usize::from(MAX_PENDING_HANDSHAKES));
-        for _ in 0..MAX_PENDING_HANDSHAKES {
-            held.push(hs_sem.clone().try_acquire_owned()?);
-        }
-        assert_eq!(hs_sem.available_permits(), 0);
-        assert!(hs_sem.clone().try_acquire_owned().is_err());
-        drop(held);
-        assert_eq!(
-            hs_sem.available_permits(),
-            usize::from(MAX_PENDING_HANDSHAKES)
-        );
-
-        let timed_out = tokio::time::timeout(Duration::from_millis(10), async {
+        // Deterministic timeout cancellation over `pending()` releases held permits immediately.
+        let timed_out = tokio::time::timeout(Duration::from_millis(1), async {
             let _conn = conn_sem.clone().try_acquire_owned()?;
             let _hs = hs_sem.clone().try_acquire_owned()?;
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(
+                conn_sem.available_permits(),
+                usize::from(budget.max_connections()) - 1
+            );
+            assert_eq!(
+                hs_sem.available_permits(),
+                usize::from(MAX_PENDING_HANDSHAKES) - 1
+            );
+            pending::<()>().await;
             Ok::<(), Box<dyn Error>>(())
         })
         .await;
@@ -96,6 +94,40 @@ fn quota_permits_release_on_error_and_timeout_cancellation() -> Result<(), Box<d
 }
 
 #[test]
+fn connection_quota_saturation_rejects_excess_and_recovers_cleanly() -> Result<(), Box<dyn Error>> {
+    let budgets = [
+        ResourceBudget::default(),
+        ResourceBudget::try_new(ABSOLUTE_MAX_CONNECTIONS, TimeoutBudget::default())?,
+    ];
+    assert_eq!(budgets[0].max_connections(), DEFAULT_MAX_CONNECTIONS);
+    assert_eq!(budgets[1].max_connections(), ABSOLUTE_MAX_CONNECTIONS);
+
+    for budget in budgets {
+        let cap = usize::from(budget.max_connections());
+        let conn_sem = Arc::new(Semaphore::new(cap));
+        let mut held = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            held.push(conn_sem.clone().try_acquire_owned()?);
+        }
+        assert_eq!(conn_sem.available_permits(), 0);
+        assert!(conn_sem.clone().try_acquire_owned().is_err());
+
+        // Releasing a single permit recovers exactly one connection slot.
+        let popped = held.pop().ok_or("expected non-empty permit vector")?;
+        drop(popped);
+        assert_eq!(conn_sem.available_permits(), 1);
+        let replacement = conn_sem.clone().try_acquire_owned()?;
+        assert_eq!(conn_sem.available_permits(), 0);
+        assert!(conn_sem.clone().try_acquire_owned().is_err());
+
+        drop(replacement);
+        drop(held);
+        assert_eq!(conn_sem.available_permits(), cap);
+    }
+    Ok(())
+}
+
+#[test]
 fn blocking_dns_permit_remains_held_until_blocking_task_finishes() -> Result<(), Box<dyn Error>> {
     let rt = build_bounded_runtime()?;
     let dns_sem = Arc::new(Semaphore::new(DNS_CONCURRENCY_LIMIT));
@@ -104,32 +136,29 @@ fn blocking_dns_permit_remains_held_until_blocking_task_finishes() -> Result<(),
         let permit = dns_sem.clone().try_acquire_owned()?;
         assert_eq!(dns_sem.available_permits(), DNS_CONCURRENCY_LIMIT - 1);
 
-        let (tx, rx) = mpsc::channel::<()>();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
 
         let handle = tokio::task::spawn_blocking(move || {
-            let _held_permit = permit;
-            let _ = rx.recv_timeout(Duration::from_secs(2));
+            let held_permit = permit;
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            drop(held_permit);
             let _ = done_tx.send(());
         });
 
-        // Outer timeout fires while the blocking closure is still running; permit MUST
-        // stay held inside the blocking task rather than leaking back to allow pool exhaustion.
-        let waiter = tokio::time::timeout(Duration::from_millis(15), handle).await;
+        // Wait deterministically until the blocking task owns the permit, then verify an
+        // outer timeout does not release the permit prematurely.
+        started_rx.recv_timeout(Duration::from_secs(5))?;
+        let waiter = tokio::time::timeout(Duration::from_millis(5), handle).await;
         assert!(waiter.is_err());
         assert_eq!(dns_sem.available_permits(), DNS_CONCURRENCY_LIMIT - 1);
 
-        // Unblock the blocking closure and confirm the permit is released cleanly.
-        tx.send(())?;
-        done_rx.recv_timeout(Duration::from_secs(2))?;
-
-        // Give Tokio a brief poll/yield if needed for final drop visibility.
-        for _ in 0..20 {
-            if dns_sem.available_permits() == DNS_CONCURRENCY_LIMIT {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        // Unblock the blocking closure; explicit `drop(held_permit)` precedes `done_tx.send(())`,
+        // so completion guarantees deterministic immediate release without sleep/polling.
+        release_tx.send(())?;
+        done_rx.recv_timeout(Duration::from_secs(5))?;
         assert_eq!(dns_sem.available_permits(), DNS_CONCURRENCY_LIMIT);
 
         Ok::<(), Box<dyn Error>>(())
@@ -140,15 +169,43 @@ fn blocking_dns_permit_remains_held_until_blocking_task_finishes() -> Result<(),
 
 #[test]
 fn safe_rustix_rlimit_nofile_reconciles_with_resource_budget() -> Result<(), Box<dyn Error>> {
-    let limit = getrlimit(Resource::Nofile);
-    let soft_nofile = limit.current.unwrap_or(u64::MAX);
-    let budget = ResourceBudget::default();
-    let adjusted = budget.adjust_for_nofile(soft_nofile)?;
+    let default_budget = ResourceBudget::default();
+    let max_budget = ResourceBudget::try_new(ABSOLUTE_MAX_CONNECTIONS, TimeoutBudget::default())?;
 
-    assert!(adjusted.effective_max_connections >= 1);
-    assert!(adjusted.effective_max_connections <= budget.max_connections());
-    if soft_nofile < u64::MAX {
-        assert!(u64::from(adjusted.required_fds) <= soft_nofile);
+    // Environment-independent deterministic table across constrained and unconstrained RLIMIT_NOFILE.
+    for synthetic_soft in [0_u64, 65, 66, 128, 576, 1024, 4096, u64::MAX] {
+        for budget in [default_budget, max_budget] {
+            if synthetic_soft < 66 {
+                assert!(matches!(
+                    budget.adjust_for_nofile(synthetic_soft),
+                    Err(CoreError::InvalidResourceBudget(_))
+                ));
+            } else {
+                let adjusted = budget.adjust_for_nofile(synthetic_soft)?;
+                assert!(adjusted.effective_max_connections >= 1);
+                assert!(adjusted.effective_max_connections <= budget.max_connections());
+                if synthetic_soft < u64::MAX {
+                    assert!(u64::from(adjusted.required_fds) <= synthetic_soft);
+                }
+            }
+        }
+    }
+
+    // Also reconcile safely against the current host/sandbox RLIMIT_NOFILE without assuming a fixed value.
+    let limit = getrlimit(Resource::Nofile);
+    let host_soft = limit.current.unwrap_or(u64::MAX);
+    if host_soft < 66 {
+        assert!(matches!(
+            default_budget.adjust_for_nofile(host_soft),
+            Err(CoreError::InvalidResourceBudget(_))
+        ));
+    } else {
+        let adjusted = default_budget.adjust_for_nofile(host_soft)?;
+        assert!(adjusted.effective_max_connections >= 1);
+        assert!(adjusted.effective_max_connections <= default_budget.max_connections());
+        if host_soft < u64::MAX {
+            assert!(u64::from(adjusted.required_fds) <= host_soft);
+        }
     }
     Ok(())
 }
