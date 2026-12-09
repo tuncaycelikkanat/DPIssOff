@@ -334,15 +334,16 @@ mod tests {
         }
     }
 
-    fn make_domain_connect(host: &str, port: u16) -> Vec<u8> {
-        let mut raw = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+    fn make_domain_connect(host: &str, port: u16) -> Result<Vec<u8>, Box<dyn Error>> {
+        let len = u8::try_from(host.len())?;
+        let mut raw = vec![0x05, 0x01, 0x00, 0x03, len];
         raw.extend_from_slice(host.as_bytes());
         raw.extend_from_slice(&port.to_be_bytes());
-        raw
+        Ok(raw)
     }
 
     #[test]
-    fn validates_loopback_bind_and_rlimit_nofile_budget() {
+    fn validates_loopback_bind_and_rlimit_nofile_budget() -> Result<(), Box<dyn Error>> {
         let budget = ResourceBudget::default();
         assert_eq!(
             ProxyConfig::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), budget, 4096),
@@ -361,45 +362,31 @@ mod tests {
             Err(ProxyError::ResourceBudgetExceeded)
         );
 
-        let Ok(max_budget) =
-            ResourceBudget::try_new(ABSOLUTE_MAX_CONNECTIONS, TimeoutBudget::default())
-        else {
-            panic!("valid max budget");
-        };
-        let Ok(clamped) = ProxyConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), max_budget, 1024)
-        else {
-            panic!("1024 nofile must reconcile to 480 connections");
-        };
+        let max_budget =
+            ResourceBudget::try_new(ABSOLUTE_MAX_CONNECTIONS, TimeoutBudget::default())?;
+        let clamped = ProxyConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), max_budget, 1024)?;
         assert_eq!(clamped.effective_max_connections(), 480);
         assert!(clamped.adjusted_budget().clamped);
         assert!(ProxyConfig::from_current_rlimit(IpAddr::V6(Ipv6Addr::LOCALHOST), budget).is_ok());
+
+        Ok(())
     }
 
     #[test]
-    fn enforces_cross_uid_admission_and_quota_lifecycle_with_socks5_ssrf() {
-        let rt = match Builder::new_current_thread()
+    fn enforces_cross_uid_admission_and_quota_lifecycle_with_socks5_ssrf()
+    -> Result<(), Box<dyn Error>> {
+        let rt = Builder::new_current_thread()
             .max_blocking_threads(MAX_BLOCKING_THREADS)
             .enable_time()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(err) => panic!("test runtime must initialize: {err}"),
-        };
+            .build()?;
 
-        let Ok(config) = ProxyConfig::new(
+        let config = ProxyConfig::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             ResourceBudget::default(),
             4096,
-        ) else {
-            panic!("valid proxy config");
-        };
-        let Ok(policy) = DestinationPolicy::new(false, &[443]) else {
-            panic!("valid policy");
-        };
-        let Ok(denied_auth) = LocalPeerAuthorizer::new(1000, MockUid(PeerUidLookup::Found(1001)))
-        else {
-            panic!("valid authorizer");
-        };
+        )?;
+        let policy = DestinationPolicy::new(false, &[443])?;
+        let denied_auth = LocalPeerAuthorizer::new(1000, MockUid(PeerUidLookup::Found(1001)))?;
 
         let denied_ctrl = ProxyAdmissionController::new(
             config,
@@ -432,10 +419,7 @@ mod tests {
         );
 
         // Authorized user succeeds, consumes quotas until dropped, and enforces SOCKS5/SSRF.
-        let Ok(ok_auth) = LocalPeerAuthorizer::new(1000, MockUid(PeerUidLookup::Found(1000)))
-        else {
-            panic!("valid authorizer");
-        };
+        let ok_auth = LocalPeerAuthorizer::new(1000, MockUid(PeerUidLookup::Found(1000)))?;
         let ok_ctrl = ProxyAdmissionController::new(
             config,
             ok_auth,
@@ -450,13 +434,9 @@ mod tests {
 
         let mut held_hs = Vec::new();
         for _ in 0..usize::from(MAX_PENDING_HANDSHAKES) {
-            match ok_ctrl.admit_connection(local, remote) {
-                Ok((conn, hs)) => {
-                    drop(conn);
-                    held_hs.push(hs);
-                }
-                Err(err) => panic!("admission up to handshake cap must succeed: {err}"),
-            }
+            let (conn, hs) = ok_ctrl.admit_connection(local, remote)?;
+            drop(conn);
+            held_hs.push(hs);
         }
         assert_eq!(ok_ctrl.quotas().available_handshakes(), 0);
         assert!(matches!(
@@ -486,8 +466,10 @@ mod tests {
             Err(ProxyError::ProtocolRejected)
         );
 
+        let ok_req = make_domain_connect("example.com", 443)?;
+        let bad_port_req = make_domain_connect("example.com", 22)?;
+
         rt.block_on(async {
-            let ok_req = make_domain_connect("example.com", 443);
             assert_eq!(
                 ok_ctrl.evaluate_socks5_request(&ok_req).await,
                 Ok(SocketAddr::new(
@@ -497,7 +479,6 @@ mod tests {
             );
 
             // Disallowed port (`22`) fails closed with `0x02`.
-            let bad_port_req = make_domain_connect("example.com", 22);
             let bad_port_err = ok_ctrl.evaluate_socks5_request(&bad_port_req).await.err();
             assert_eq!(
                 bad_port_err.and_then(ProxyError::socks5_reply_code),
@@ -528,5 +509,7 @@ mod tests {
             assert!(!msg.contains("1000"));
             assert!(!msg.contains("example.com"));
         }
+
+        Ok(())
     }
 }

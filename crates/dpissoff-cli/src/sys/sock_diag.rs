@@ -141,6 +141,7 @@ impl<P: PeerUidProvider> LocalPeerAuthorizer<P> {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
     use super::*;
@@ -174,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_root_uid_non_loopback_and_family_mismatches() {
+    fn rejects_root_uid_non_loopback_and_family_mismatches() -> Result<(), Box<dyn Error>> {
         assert_eq!(
             LocalPeerAuthorizer::new(0, MockProvider(PeerUidLookup::Found(0))).err(),
             Some(AccessDenial::RootForbidden)
@@ -187,10 +188,7 @@ mod tests {
             assert!(auth.is_ok());
         }
 
-        let Ok(auth) = LocalPeerAuthorizer::new(1000, MockProvider(PeerUidLookup::Found(1000)))
-        else {
-            panic!("non-zero expected UID must construct authorizer");
-        };
+        let auth = LocalPeerAuthorizer::new(1000, MockProvider(PeerUidLookup::Found(1000)))?;
         let lo_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41000));
         let lo_v4_peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 51000));
         let lan_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 10), 51000));
@@ -209,12 +207,16 @@ mod tests {
             auth.authorize(lo_v4, lo_v6_peer),
             Err(AccessDenial::LookupFailed)
         );
+
+        Ok(())
     }
 
     #[test]
-    fn enforces_fail_closed_mock_and_procfs_provider_decisions() {
-        let local_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42000));
-        let peer_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 52000));
+    fn enforces_fail_closed_mock_and_procfs_provider_decisions() -> Result<(), Box<dyn Error>> {
+        let l4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42000);
+        let r4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 52000);
+        let local_v4 = SocketAddr::V4(l4);
+        let peer_v4 = SocketAddr::V4(r4);
 
         for (lookup, expected) in [
             (PeerUidLookup::Found(1000), Ok(())),
@@ -224,18 +226,10 @@ mod tests {
             (PeerUidLookup::NotFound, Err(AccessDenial::PeerNotFound)),
             (PeerUidLookup::LookupFailed, Err(AccessDenial::LookupFailed)),
         ] {
-            let Ok(auth) = LocalPeerAuthorizer::new(1000, MockProvider(lookup)) else {
-                panic!("non-zero UID must succeed");
-            };
+            let auth = LocalPeerAuthorizer::new(1000, MockProvider(lookup))?;
             assert_eq!(auth.authorize(local_v4, peer_v4), expected);
         }
 
-        let SocketAddr::V4(l4) = local_v4 else {
-            panic!("expected V4");
-        };
-        let SocketAddr::V4(r4) = peer_v4 else {
-            panic!("expected V4");
-        };
         let l6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 42001, 0, 0);
         let r6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 52001, 0, 0);
 
@@ -252,22 +246,19 @@ mod tests {
             v6_token(l6),
         );
         let provider = ProcfsTableProvider::new(tcp, tcp6);
-        let Ok(auth) = LocalPeerAuthorizer::new(1000, provider) else {
-            panic!("non-zero UID must succeed");
-        };
+        let auth = LocalPeerAuthorizer::new(1000, provider)?;
         assert_eq!(auth.authorize(local_v4, peer_v4), Ok(()));
         assert_eq!(
             auth.authorize(SocketAddr::V6(l6), SocketAddr::V6(r6)),
             Err(AccessDenial::UidMismatch)
         );
 
-        let Ok(bad_auth) = LocalPeerAuthorizer::new(1000, ProcfsTableProvider::from_v4("corrupt"))
-        else {
-            panic!("non-zero UID must succeed");
-        };
+        let bad_auth = LocalPeerAuthorizer::new(1000, ProcfsTableProvider::from_v4("corrupt"))?;
         assert_eq!(
             bad_auth.authorize(local_v4, peer_v4),
             Err(AccessDenial::LookupFailed)
         );
+
+        Ok(())
     }
 }

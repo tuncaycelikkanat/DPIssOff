@@ -174,10 +174,12 @@ impl StrategyPolicy {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
     use super::*;
     use crate::profile::{SplitPosition, parse_profile_toml};
 
-    fn sample_profile() -> ValidatedProfile {
+    fn sample_profile() -> Result<ValidatedProfile, Box<dyn Error>> {
         let toml = r#"
 version = 1
 name = "sample-browser"
@@ -187,10 +189,7 @@ domains = ["example.com", "*.cdn.example.net"]
 strategies = ["tlsrec:sni", "split:2"]
 ports = [443, 80]
 "#;
-        match parse_profile_toml(toml) {
-            Ok(profile) => profile,
-            Err(err) => panic!("valid sample profile must parse: {err}"),
-        }
+        Ok(parse_profile_toml(toml)?)
     }
 
     #[test]
@@ -219,8 +218,9 @@ ports = [443, 80]
     }
 
     #[test]
-    fn evaluates_domain_port_payload_and_ech_pass_through_boundaries() {
-        let profile = sample_profile();
+    fn evaluates_domain_port_payload_and_ech_pass_through_boundaries() -> Result<(), Box<dyn Error>>
+    {
+        let profile = sample_profile()?;
         let policy = StrategyPolicy::from_profile(&profile);
 
         assert_eq!(
@@ -300,11 +300,13 @@ ports = [443, 80]
                 reason: PassThroughReason::DomainNotTargeted,
             }
         );
+
+        Ok(())
     }
 
     #[test]
-    fn matches_validated_profile_strategies_and_non_tls_fallback() {
-        let profile = sample_profile();
+    fn matches_validated_profile_strategies_and_non_tls_fallback() -> Result<(), Box<dyn Error>> {
+        let profile = sample_profile()?;
         let policy = StrategyPolicy::from_profile(&profile);
 
         // TLS ClientHello matches primary `tlsrec:sni` strategy without rewriting bytes.
@@ -353,5 +355,7 @@ ports = [443, 80]
                 reason: PassThroughReason::ParserFailOpen,
             }
         );
+
+        Ok(())
     }
 }

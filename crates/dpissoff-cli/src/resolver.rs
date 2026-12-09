@@ -196,33 +196,34 @@ mod tests {
 
     use super::*;
 
-    fn req_domain(host: &str, port: u16) -> Socks5Request {
-        let mut raw = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+    fn req_domain(host: &str, port: u16) -> Result<Socks5Request, Box<dyn Error>> {
+        let len = u8::try_from(host.len())?;
+        let mut raw = vec![0x05, 0x01, 0x00, 0x03, len];
         raw.extend_from_slice(host.as_bytes());
         raw.extend_from_slice(&port.to_be_bytes());
-        match parse_request(&raw) {
-            Ok(ParseStatus::Complete { value, .. }) => value,
-            other => panic!("valid synthetic domain request must parse: {other:?}"),
+        match parse_request(&raw)? {
+            ParseStatus::Complete { value, .. } => Ok(value),
+            ParseStatus::Incomplete { .. } => Err("incomplete domain request fixture".into()),
         }
     }
 
-    fn req_ipv4(ip: Ipv4Addr, port: u16) -> Socks5Request {
+    fn req_ipv4(ip: Ipv4Addr, port: u16) -> Result<Socks5Request, Box<dyn Error>> {
         let mut raw = vec![0x05, 0x01, 0x00, 0x01];
         raw.extend_from_slice(&ip.octets());
         raw.extend_from_slice(&port.to_be_bytes());
-        match parse_request(&raw) {
-            Ok(ParseStatus::Complete { value, .. }) => value,
-            other => panic!("valid synthetic IPv4 request must parse: {other:?}"),
+        match parse_request(&raw)? {
+            ParseStatus::Complete { value, .. } => Ok(value),
+            ParseStatus::Incomplete { .. } => Err("incomplete IPv4 request fixture".into()),
         }
     }
 
-    fn req_ipv6(ip: Ipv6Addr, port: u16) -> Socks5Request {
+    fn req_ipv6(ip: Ipv6Addr, port: u16) -> Result<Socks5Request, Box<dyn Error>> {
         let mut raw = vec![0x05, 0x01, 0x00, 0x04];
         raw.extend_from_slice(&ip.octets());
         raw.extend_from_slice(&port.to_be_bytes());
-        match parse_request(&raw) {
-            Ok(ParseStatus::Complete { value, .. }) => value,
-            other => panic!("valid synthetic IPv6 request must parse: {other:?}"),
+        match parse_request(&raw)? {
+            ParseStatus::Complete { value, .. } => Ok(value),
+            ParseStatus::Incomplete { .. } => Err("incomplete IPv6 request fixture".into()),
         }
     }
 
@@ -263,23 +264,17 @@ mod tests {
         }
     }
 
-    fn test_runtime() -> tokio::runtime::Runtime {
-        match Builder::new_current_thread()
+    fn test_runtime() -> Result<tokio::runtime::Runtime, Box<dyn Error>> {
+        Ok(Builder::new_current_thread()
             .max_blocking_threads(MAX_BLOCKING_THREADS)
             .enable_time()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(err) => panic!("test runtime must initialize: {err}"),
-        }
+            .build()?)
     }
 
     #[test]
-    fn fast_path_literals_and_post_dns_ssrf_rebinding_checks() {
-        let rt = test_runtime();
-        let Ok(policy) = DestinationPolicy::new(false, &[443]) else {
-            panic!("valid policy");
-        };
+    fn fast_path_literals_and_post_dns_ssrf_rebinding_checks() -> Result<(), Box<dyn Error>> {
+        let rt = test_runtime()?;
+        let policy = DestinationPolicy::new(false, &[443])?;
         let backend = Arc::new(MockDns {
             calls: AtomicUsize::new(0),
             result: Ok(vec![
@@ -289,13 +284,16 @@ mod tests {
         });
         let resolver = BoundedResolver::new(policy.clone(), ResourceBudget::default(), backend);
 
+        let lit_v4_req = req_ipv4(Ipv4Addr::new(93, 184, 216, 34), 443)?;
+        let lit_v6_req = req_ipv6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 443)?;
+        let smuggled_v4_req = req_domain("93.184.216.34", 443)?;
+        let rebind_req = req_domain("rebind.example.com", 443)?;
+
         rt.block_on(async {
             // Public IPv4/IPv6 literals succeed without calling DNS backend.
             let public_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
             assert_eq!(
-                resolver
-                    .resolve_socks5_target(&req_ipv4(Ipv4Addr::new(93, 184, 216, 34), 443))
-                    .await,
+                resolver.resolve_socks5_target(&lit_v4_req).await,
                 Ok(public_v4)
             );
             let public_v6 = SocketAddr::new(
@@ -303,30 +301,20 @@ mod tests {
                 443,
             );
             assert_eq!(
-                resolver
-                    .resolve_socks5_target(&req_ipv6(
-                        Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
-                        443
-                    ))
-                    .await,
+                resolver.resolve_socks5_target(&lit_v6_req).await,
                 Ok(public_v6)
             );
             assert_eq!(resolver.backend.calls.load(Ordering::SeqCst), 0);
 
             // Literal IPv4 smuggled in ATYP 0x03 stays off the DNS backend too.
             assert_eq!(
-                resolver
-                    .resolve_socks5_target(&req_domain("93.184.216.34", 443))
-                    .await,
+                resolver.resolve_socks5_target(&smuggled_v4_req).await,
                 Ok(public_v4)
             );
             assert_eq!(resolver.backend.calls.load(Ordering::SeqCst), 0);
 
             // Mixed public + loopback DNS rebinding response rejects entire resolution (`0x02`).
-            let rebind_err = resolver
-                .resolve_socks5_target(&req_domain("rebind.example.com", 443))
-                .await
-                .err();
+            let rebind_err = resolver.resolve_socks5_target(&rebind_req).await.err();
             assert!(matches!(rebind_err, Some(ResolverError::SsrfDenied(_))));
             assert_eq!(
                 rebind_err.map(ResolverError::reply_code),
@@ -362,53 +350,47 @@ mod tests {
             }),
         );
 
+        let ok_req = req_domain("example.com", 443)?;
+        let empty_req = req_domain("empty.example.com", 443)?;
+        let fail_req = req_domain("fail.example.com", 443)?;
+
         rt.block_on(async {
             assert_eq!(
-                ok_resolver
-                    .resolve_socks5_target(&req_domain("example.com", 443))
-                    .await,
+                ok_resolver.resolve_socks5_target(&ok_req).await,
                 Ok(SocketAddr::new(
                     IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
                     443
                 ))
             );
             assert!(matches!(
-                empty_resolver
-                    .resolve_socks5_target(&req_domain("empty.example.com", 443))
-                    .await,
+                empty_resolver.resolve_socks5_target(&empty_req).await,
                 Err(ResolverError::SsrfDenied(denial))
                     if denial.reason() == SsrfDenialReason::EmptyResolution
             ));
-            let fail = err_resolver
-                .resolve_socks5_target(&req_domain("fail.example.com", 443))
-                .await;
+            let fail = err_resolver.resolve_socks5_target(&fail_req).await;
             assert_eq!(fail, Err(ResolverError::DnsLookupFailed));
             assert_eq!(
                 fail.err().map(ResolverError::reply_code),
                 Some(Socks5ReplyCode::HostUnreachable)
             );
         });
+
+        Ok(())
     }
 
     #[test]
-    fn enforces_dns_concurrency_quota_and_holds_permit_past_timeout() {
-        let rt = test_runtime();
-        let Ok(policy) = DestinationPolicy::new(false, &[443]) else {
-            panic!("valid policy");
-        };
-        let Ok(timeouts) = TimeoutBudget::try_new(5_000, 500, 10_000, 2_000, 30_000, 300_000)
-        else {
-            panic!("valid timeouts");
-        };
-        let Ok(budget) = ResourceBudget::try_new(256, timeouts) else {
-            panic!("valid budget");
-        };
+    fn enforces_dns_concurrency_quota_and_holds_permit_past_timeout() -> Result<(), Box<dyn Error>>
+    {
+        let rt = test_runtime()?;
+        let policy = DestinationPolicy::new(false, &[443])?;
+        let timeouts = TimeoutBudget::try_new(5_000, 500, 10_000, 2_000, 30_000, 300_000)?;
+        let budget = ResourceBudget::try_new(256, timeouts)?;
 
         let (started_tx, started_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let resolver = BoundedResolver::new(
-            policy,
+            policy.clone(),
             budget,
             Arc::new(BlockingDns {
                 started_tx,
@@ -417,10 +399,11 @@ mod tests {
             }),
         );
 
+        let slow_req = req_domain("slow.example.com", 443)?;
+        let saturated_req = req_domain("saturated.example.com", 443)?;
+
         rt.block_on(async {
-            let timed_out = resolver
-                .resolve_socks5_target(&req_domain("slow.example.com", 443))
-                .await;
+            let timed_out = resolver.resolve_socks5_target(&slow_req).await;
             assert!(started_rx.recv_timeout(Duration::from_secs(2)).is_ok());
             assert_eq!(timed_out, Err(ResolverError::DnsTimeout));
             assert_eq!(
@@ -433,15 +416,10 @@ mod tests {
             // Saturating the remaining 15 permits causes the next lookup to return DnsQuotaExhausted.
             let mut held = Vec::new();
             for _ in 0..(DNS_CONCURRENCY_LIMIT - 1) {
-                match resolver.dns_semaphore.clone().try_acquire_owned() {
-                    Ok(p) => held.push(p),
-                    Err(err) => panic!("remaining DNS permit should be available: {err}"),
-                }
+                held.push(resolver.dns_semaphore.clone().try_acquire_owned()?);
             }
             assert_eq!(resolver.available_dns_permits(), 0);
-            let exhausted = resolver
-                .resolve_socks5_target(&req_domain("saturated.example.com", 443))
-                .await;
+            let exhausted = resolver.resolve_socks5_target(&saturated_req).await;
             assert_eq!(exhausted, Err(ResolverError::DnsQuotaExhausted));
             assert_eq!(
                 exhausted.err().map(ResolverError::reply_code),
@@ -449,8 +427,8 @@ mod tests {
             );
             drop(held);
 
-            let _ = release_tx.send(());
-            assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+            release_tx.send(())?;
+            done_rx.recv_timeout(Duration::from_secs(5))?;
             // Yield once or poll until spawned closure finishes dropping `_held_permit`.
             tokio::task::yield_now().await;
             for _ in 0..50 {
@@ -460,21 +438,16 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert_eq!(resolver.available_dns_permits(), DNS_CONCURRENCY_LIMIT);
-        });
 
-        for err in [
-            ResolverError::SsrfDenied(
-                validate_destination_ip(
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    443,
-                    &match DestinationPolicy::new(false, &[443]) {
-                        Ok(p) => p,
-                        Err(e) => panic!("{e}"),
-                    },
-                )
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+
+        let loopback_denial =
+            validate_destination_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), 443, &policy)
                 .err()
-                .unwrap_or_else(|| panic!("loopback must deny")),
-            ),
+                .ok_or("loopback IP must fail SSRF check")?;
+        for err in [
+            ResolverError::SsrfDenied(loopback_denial),
             ResolverError::DnsQuotaExhausted,
             ResolverError::DnsTimeout,
             ResolverError::DnsLookupFailed,
@@ -486,5 +459,7 @@ mod tests {
             assert!(!text.contains("127.0.0.1"));
             assert!(!text.contains("example.com"));
         }
+
+        Ok(())
     }
 }
