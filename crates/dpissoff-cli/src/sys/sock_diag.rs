@@ -22,7 +22,7 @@ use dpissoff_core::access::{
 use rustix::net::netlink::{SOCK_DIAG, SocketAddrNetlink};
 use rustix::net::sockopt::{Timeout, set_socket_timeout};
 use rustix::net::{
-    AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, recv, sendto, socket_with,
+    AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, recvfrom, sendto, socket_with,
 };
 use rustix::process::geteuid;
 
@@ -41,7 +41,11 @@ const NLMSG_DONE: u16 = 3;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const NLM_F_REQUEST: u16 = 1;
 
+const EPERM_NEG: i32 = -1;
 const ENOENT_NEG: i32 = -2;
+const EACCES_NEG: i32 = -13;
+const EPROTONOSUPPORT_NEG: i32 = -93;
+const EOPNOTSUPP_NEG: i32 = -95;
 const MAX_PROC_NET_BYTES: usize = 4 * 1024 * 1024;
 const NETLINK_IO_TIMEOUT: Duration = Duration::from_millis(250);
 const NETLINK_RECV_BUF_BYTES: usize = 4096;
@@ -185,7 +189,7 @@ pub fn parse_netlink_sock_diag_response(
     if !expected_local.ip().is_loopback() || !expected_remote.ip().is_loopback() {
         return PeerUidLookup::LookupFailed;
     }
-    if expected_local.is_ipv4() != expected_remote.is_ipv4() {
+    if expected_local.is_ipv4() != expected_remote.is_ipv4() || buf.is_empty() {
         return PeerUidLookup::LookupFailed;
     }
 
@@ -271,13 +275,14 @@ pub fn parse_netlink_sock_diag_response(
                     }
                     _ => false,
                 };
-                if tuple_matches {
-                    let uid = u32::from_ne_bytes(uid_arr);
-                    match matched_uid {
-                        None => matched_uid = Some(uid),
-                        Some(prev) if prev == uid => {}
-                        Some(_) => return PeerUidLookup::LookupFailed,
-                    }
+                if !tuple_matches {
+                    return PeerUidLookup::LookupFailed;
+                }
+                let uid = u32::from_ne_bytes(uid_arr);
+                match matched_uid {
+                    None => matched_uid = Some(uid),
+                    Some(prev) if prev == uid => {}
+                    Some(_) => return PeerUidLookup::LookupFailed,
                 }
             }
             _ => return PeerUidLookup::LookupFailed,
@@ -285,7 +290,7 @@ pub fn parse_netlink_sock_diag_response(
 
         let aligned = (nlmsg_len + 3) & !3;
         if aligned > buf.len().saturating_sub(offset) {
-            break;
+            return PeerUidLookup::LookupFailed;
         }
         offset += aligned;
     }
@@ -296,42 +301,111 @@ pub fn parse_netlink_sock_diag_response(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NetlinkOutcome {
+    Resolved(PeerUidLookup),
+    UnsupportedFallback,
+}
+
+fn is_netlink_unsupported_error(buf: &[u8], expected_seq: u32) -> bool {
+    let Some(hdr_bytes) = buf.get(0..NLMSG_HDR_LEN) else {
+        return false;
+    };
+    let Ok(len_arr): Result<[u8; 4], _> = hdr_bytes[0..4].try_into() else {
+        return false;
+    };
+    let Ok(type_arr): Result<[u8; 2], _> = hdr_bytes[4..6].try_into() else {
+        return false;
+    };
+    let Ok(seq_arr): Result<[u8; 4], _> = hdr_bytes[8..12].try_into() else {
+        return false;
+    };
+    let nlmsg_len = u32::from_ne_bytes(len_arr) as usize;
+    let nlmsg_type = u16::from_ne_bytes(type_arr);
+    let nlmsg_seq = u32::from_ne_bytes(seq_arr);
+    if nlmsg_type != NLMSG_ERROR
+        || nlmsg_seq != expected_seq
+        || nlmsg_len < NLMSG_HDR_LEN + 4
+        || nlmsg_len > buf.len()
+    {
+        return false;
+    }
+    let Ok(err_arr): Result<[u8; 4], _> = buf[NLMSG_HDR_LEN..NLMSG_HDR_LEN + 4].try_into() else {
+        return false;
+    };
+    matches!(
+        i32::from_ne_bytes(err_arr),
+        EOPNOTSUPP_NEG | EPROTONOSUPPORT_NEG | EACCES_NEG | EPERM_NEG
+    )
+}
+
+fn resolve_netlink_or_fallback<F>(outcome: NetlinkOutcome, procfs_fallback: F) -> PeerUidLookup
+where
+    F: FnOnce() -> PeerUidLookup,
+{
+    match outcome {
+        NetlinkOutcome::Resolved(lookup) => lookup,
+        NetlinkOutcome::UnsupportedFallback => procfs_fallback(),
+    }
+}
+
 /// Live Linux [`PeerUidProvider`] using `NETLINK_SOCK_DIAG` (`rustix`) with capped
-/// `/proc/net/tcp{,6}` fallback when Netlink cannot be opened or queried.
+/// `/proc/net/tcp{,6}` fallback strictly when Netlink is unavailable or unsupported.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LinuxPeerUidProvider;
 
 impl LinuxPeerUidProvider {
-    fn query_netlink(local: SocketAddr, remote: SocketAddr) -> Option<PeerUidLookup> {
+    fn query_netlink(local: SocketAddr, remote: SocketAddr) -> NetlinkOutcome {
         let seq = 1_u32;
-        let req = build_sock_diag_request(local, remote, seq)?;
-        let sock = socket_with(
+        let Some(req) = build_sock_diag_request(local, remote, seq) else {
+            return NetlinkOutcome::Resolved(PeerUidLookup::LookupFailed);
+        };
+        let Ok(sock) = socket_with(
             AddressFamily::NETLINK,
             SocketType::DGRAM,
             SocketFlags::CLOEXEC,
             Some(SOCK_DIAG),
-        )
-        .ok()?;
-        let _ = set_socket_timeout(&sock, Timeout::Recv, Some(NETLINK_IO_TIMEOUT));
-        let _ = set_socket_timeout(&sock, Timeout::Send, Some(NETLINK_IO_TIMEOUT));
+        ) else {
+            return NetlinkOutcome::UnsupportedFallback;
+        };
+        if set_socket_timeout(&sock, Timeout::Recv, Some(NETLINK_IO_TIMEOUT)).is_err()
+            || set_socket_timeout(&sock, Timeout::Send, Some(NETLINK_IO_TIMEOUT)).is_err()
+        {
+            return NetlinkOutcome::UnsupportedFallback;
+        }
 
         let kernel_addr = SocketAddrNetlink::new(0, 0);
-        let sent = sendto(&sock, &req, SendFlags::empty(), &kernel_addr).ok()?;
+        let Ok(sent) = sendto(&sock, &req, SendFlags::empty(), &kernel_addr) else {
+            return NetlinkOutcome::UnsupportedFallback;
+        };
         if sent != req.len() {
-            return None;
+            return NetlinkOutcome::UnsupportedFallback;
         }
 
         let mut buf = [0_u8; NETLINK_RECV_BUF_BYTES];
-        let (filled, total_len) = recv(&sock, &mut buf[..], RecvFlags::empty()).ok()?;
+        let Ok((filled, total_len, sender)) = recvfrom(&sock, &mut buf[..], RecvFlags::empty())
+        else {
+            return NetlinkOutcome::UnsupportedFallback;
+        };
         if filled == 0 || total_len > buf.len() {
-            return None;
+            return NetlinkOutcome::Resolved(PeerUidLookup::LookupFailed);
         }
-        Some(parse_netlink_sock_diag_response(
-            &buf[..filled],
-            seq,
-            local,
-            remote,
-        ))
+        let Some(sender_addr) = sender else {
+            return NetlinkOutcome::Resolved(PeerUidLookup::LookupFailed);
+        };
+        let Ok(nl_sender) = SocketAddrNetlink::try_from(sender_addr) else {
+            return NetlinkOutcome::Resolved(PeerUidLookup::LookupFailed);
+        };
+        if nl_sender.pid() != 0 {
+            return NetlinkOutcome::Resolved(PeerUidLookup::LookupFailed);
+        }
+
+        let slice = &buf[..filled];
+        if is_netlink_unsupported_error(slice, seq) {
+            return NetlinkOutcome::UnsupportedFallback;
+        }
+
+        NetlinkOutcome::Resolved(parse_netlink_sock_diag_response(slice, seq, local, remote))
     }
 
     fn query_procfs(local: SocketAddr, remote: SocketAddr) -> PeerUidLookup {
@@ -371,10 +445,9 @@ impl PeerUidProvider for LinuxPeerUidProvider {
         if local.is_ipv4() != remote.is_ipv4() {
             return PeerUidLookup::LookupFailed;
         }
-        match Self::query_netlink(local, remote) {
-            Some(PeerUidLookup::LookupFailed) | None => Self::query_procfs(local, remote),
-            Some(res) => res,
-        }
+        resolve_netlink_or_fallback(Self::query_netlink(local, remote), || {
+            Self::query_procfs(local, remote)
+        })
     }
 }
 
@@ -620,7 +693,12 @@ mod tests {
             PeerUidLookup::Found(1001)
         );
 
-        // Sequence mismatch, wrong tuple, conflicting UIDs, non-ENOENT error, or truncation fail closed.
+        // Empty buffer, sequence mismatch, wrong tuple, trailing garbage, conflicting UIDs,
+        // non-ENOENT error, or truncation fail closed.
+        assert_eq!(
+            parse_netlink_sock_diag_response(&[], 7, l4, r4),
+            PeerUidLookup::LookupFailed
+        );
         assert_eq!(
             parse_netlink_sock_diag_response(&resp4, 8, l4, r4),
             PeerUidLookup::LookupFailed
@@ -628,10 +706,16 @@ mod tests {
         let wrong_peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 59999));
         assert_eq!(
             parse_netlink_sock_diag_response(&resp4, 7, l4, wrong_peer),
-            PeerUidLookup::NotFound
+            PeerUidLookup::LookupFailed
         );
         assert_eq!(
             parse_netlink_sock_diag_response(&resp4[..20], 7, l4, r4),
+            PeerUidLookup::LookupFailed
+        );
+        let mut with_trailing = Vec::from(resp4);
+        with_trailing.extend_from_slice(&[0xAA, 0xBB]);
+        assert_eq!(
+            parse_netlink_sock_diag_response(&with_trailing, 7, l4, r4),
             PeerUidLookup::LookupFailed
         );
 
@@ -652,12 +736,43 @@ mod tests {
             parse_netlink_sock_diag_response(&enoent, 7, l4, r4),
             PeerUidLookup::NotFound
         );
+        assert!(!is_netlink_unsupported_error(&enoent, 7));
 
-        let mut eperm = enoent;
-        eperm[16..20].copy_from_slice(&(-1_i32).to_ne_bytes());
+        let mut eopnotsupp = enoent;
+        eopnotsupp[16..20].copy_from_slice(&EOPNOTSUPP_NEG.to_ne_bytes());
+        assert!(is_netlink_unsupported_error(&eopnotsupp, 7));
         assert_eq!(
-            parse_netlink_sock_diag_response(&eperm, 7, l4, r4),
+            parse_netlink_sock_diag_response(&eopnotsupp, 7, l4, r4),
             PeerUidLookup::LookupFailed
+        );
+
+        // Fail-closed fallback boundary: procfs fallback only runs on UnsupportedFallback,
+        // never overriding explicit Netlink Found, NotFound, or LookupFailed decisions.
+        assert_eq!(
+            resolve_netlink_or_fallback(
+                NetlinkOutcome::Resolved(PeerUidLookup::LookupFailed),
+                || PeerUidLookup::Found(1000)
+            ),
+            PeerUidLookup::LookupFailed
+        );
+        assert_eq!(
+            resolve_netlink_or_fallback(NetlinkOutcome::Resolved(PeerUidLookup::NotFound), || {
+                PeerUidLookup::Found(1000)
+            }),
+            PeerUidLookup::NotFound
+        );
+        assert_eq!(
+            resolve_netlink_or_fallback(
+                NetlinkOutcome::Resolved(PeerUidLookup::Found(1001)),
+                || PeerUidLookup::Found(1000)
+            ),
+            PeerUidLookup::Found(1001)
+        );
+        assert_eq!(
+            resolve_netlink_or_fallback(NetlinkOutcome::UnsupportedFallback, || {
+                PeerUidLookup::Found(1000)
+            }),
+            PeerUidLookup::Found(1000)
         );
 
         Ok(())
