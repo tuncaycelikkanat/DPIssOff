@@ -39,10 +39,10 @@ V1'de MVP kapısında VM gerektiren testlerin yer alması teslim kapısını kil
 | `TEST-V2-U04` | `config.toml` & profil TOML doğrulama (loopback, mutlak `exec`, port, strateji) | `REQ-V2-F01`, `REQ-V2-F11`, `REQ-V2-S05` |
 | `TEST-V2-U05` | `split` / `tlsrec` (ve opsiyonel `mss`) strateji planlayıcı | `REQ-V2-F07` |
 | `TEST-V2-U06` | Wildcard/tam domain eşleme politikası | `REQ-V2-F07` |
-| `TEST-V2-F01` | Fuzz: `tls_client_hello` (`16 KiB` + malformed uzunluklar, 0 panic/OOM) *(hedef tanımlı, çalışma `NOT RUN`)* | `REQ-V2-F06` |
-| `TEST-V2-F02` | Fuzz: `http_request` *(hedef tanımlı, çalışma `NOT RUN`)* | `REQ-V2-F06` |
+| `TEST-V2-F01` | Fuzz: `tls_client_hello` (`16 KiB` + malformed uzunluklar, 0 panic/OOM) *(M3 Parça 1: seeded `1,381,368` iterasyon, `0` crash — kısa fuzz-smoke)* | `REQ-V2-F06` |
+| `TEST-V2-F02` | Fuzz: `http_request` *(M3 Parça 1: seeded `993,545` iterasyon, `0` crash — kısa fuzz-smoke)* | `REQ-V2-F06` |
 | `TEST-V2-F03` | Fuzz: `config_toml` *(M2 hedefleri `config_toml`/`profile_toml`/`session_metadata_json` host'ta `8.39M` iterasyon `0` crash)* | `REQ-V2-F01`, `REQ-V2-S05` |
-| `TEST-V2-F04` | Fuzz: `socks5_request` *(hedef tanımlı, çalışma `NOT RUN`; V1'de eksikti, `TEST-001`/`SEC-001` düzeltmesi)* | `REQ-V2-F03`, `REQ-V2-F06` |
+| `TEST-V2-F04` | Fuzz: `socks5_request` *(M3 Parça 1: seeded `758,760` iterasyon, `0` crash — kısa fuzz-smoke; V1'de eksikti, `TEST-001`/`SEC-001` düzeltmesi)* | `REQ-V2-F03`, `REQ-V2-F06` |
 
 ### 3.2 Integration Testleri (Root: Hayır)
 
