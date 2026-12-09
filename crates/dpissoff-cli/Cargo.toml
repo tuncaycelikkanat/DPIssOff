@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 dpissoff-core = { workspace = true }
+rustix = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true
