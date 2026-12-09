@@ -322,3 +322,50 @@ fn validates_http_synthetic_fixture_truncation_trailing_and_boundary() -> Result
 
     Ok(())
 }
+
+#[test]
+fn validates_synthetic_fixtures_as_binary_fuzz_seeds_not_hex_text() -> Result<(), Box<dyn Error>> {
+    // Raw ASCII hex text must never be mistaken for binary wire bytes.
+    let socks_hex_text = fs::read(fixture_path("socks5_connect_synthetic.hex"))?;
+    let socks_prefix = &socks_hex_text[..socks_hex_text.len().min(MAX_SOCKS5_REQUEST_BYTES)];
+    assert!(parse_request(socks_prefix).is_err());
+
+    let tls_hex_text = fs::read(fixture_path("tls_client_hello_synthetic.hex"))?;
+    let tls_prefix = &tls_hex_text[..tls_hex_text.len().min(MAX_TLS_INSPECT_BYTES)];
+    assert!(parse_client_hello(tls_prefix).is_err());
+
+    // Decoded binary seeds must satisfy all fuzz target invariants.
+    let socks_bin = decode_hex_fixture(std::str::from_utf8(&socks_hex_text)?)?;
+    if let ParseStatus::Complete { value, consumed } = parse_request(&socks_bin)? {
+        assert!((MIN_SOCKS5_REQUEST_BYTES..=MAX_SOCKS5_REQUEST_BYTES).contains(&consumed));
+        assert_eq!(consumed, socks_bin.len());
+        assert_ne!(value.port(), 0);
+    } else {
+        return Err("decoded SOCKS5 seed must parse completely".into());
+    }
+
+    let tls_bin = decode_hex_fixture(std::str::from_utf8(&tls_hex_text)?)?;
+    if let ParseStatus::Complete { value, consumed } = parse_client_hello(&tls_bin)? {
+        assert!(consumed > 5 && consumed <= MAX_TLS_INSPECT_BYTES);
+        assert_eq!(consumed, tls_bin.len());
+        let sni = value.sni().ok_or("TLS seed must carry SNI")?;
+        assert!(sni.span().end() <= consumed);
+        assert_eq!(sni.span().slice(&tls_bin), Some(&b"example.com"[..]));
+    } else {
+        return Err("decoded TLS seed must parse completely".into());
+    }
+
+    let http_raw = fs::read_to_string(fixture_path("http_get_synthetic.http"))?;
+    let http_bin = normalize_lf_to_crlf(&http_raw);
+    if let ParseStatus::Complete { value, consumed } = parse_http_request(&http_bin)? {
+        assert_eq!(consumed, http_bin.len());
+        assert_eq!(consumed, value.header_end_offset());
+        let host = value.host().ok_or("HTTP seed must carry Host")?;
+        assert!(host.span().end() <= consumed);
+        assert_eq!(host.span().slice(&http_bin), Some(&b"example.com:443"[..]));
+    } else {
+        return Err("CRLF-normalized HTTP seed must parse completely".into());
+    }
+
+    Ok(())
+}
