@@ -3,6 +3,7 @@
 This directory is intentionally isolated from the stable Cargo workspace via its own `[workspace]` table and tracked lockfile ([fuzz/Cargo.lock](./Cargo.lock), `serde_json 1.0.157`). Runtime fuzz outputs (`fuzz/corpus/`, `fuzz/artifacts/`, `fuzz/target/`) are ignored via `.gitignore`.
 
 - **Toolchain:** Nightly Rust + `cargo-fuzz` (kept separate from the stable `rust-toolchain.toml` build).
+- **Supply-Chain & License Policy ([fuzz/deny.toml](./deny.toml)):** Mirrors the root [deny.toml](../deny.toml) `advisories`, `bans`, `sources`, and global `licenses` rules, adding only a version-pinned `NCSA` exception scoped strictly to `libfuzzer-sys@0.4.13` (a test-only `publish = false` harness never linked into production binaries). Keep [fuzz/deny.toml](./deny.toml) synchronized whenever the root [deny.toml](../deny.toml) changes so the policies do not diverge.
 - **Verified Host Fuzz Results (Milestone 2 targets on `Arch Linux`, `-max_len=4096` / `61s` per target, `0` reported crashes across `8,392,685` total iterations):**
 
 | Target | Runs | Duration | `cov` *(edge count, not %)* | `ft` | Fuzzer RSS *(not prod RSS)* | Crashes |
