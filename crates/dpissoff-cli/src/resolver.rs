@@ -1,4 +1,4 @@
-//! Bounded DNS resolution interface and post-DNS SSRF validation foundation
+//! Bounded DNS resolution interface, OS `getaddrinfo` adapter, and post-DNS SSRF validation
 //! (`REQ-V2-S03`, `REQ-V2-S06`, `docs/REPOSITORY_STRUCTURE.md`).
 //!
 //! Enforces:
@@ -6,16 +6,12 @@
 //! - Literal IP fast-path bypassing DNS while checking SSRF ranges.
 //! - Fixed `Semaphore(DNS_CONCURRENCY_LIMIT)` permit moved into `spawn_blocking` so an
 //!   outer timeout never releases the blocking slot prematurely.
-//! - Single-resolution validation across **all** returned IPs to defeat mixed public/private
-//!   DNS rebinding responses before returning a direct [`SocketAddr`].
-//!
-//! **Implementation status:** Only injectable [`DnsLookupBackend`] mocks are wired in this
-//! offline foundation; live OS `getaddrinfo` / `ToSocketAddrs` resolution is intentionally
-//! deferred until full proxy execution wiring.
+//! - Single-resolution validation across **all** returned IPs (up to `MAX_RESOLVED_IPS`) to
+//!   defeat mixed public/private DNS rebinding responses before returning a direct [`SocketAddr`].
 
 use std::error::Error;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +40,9 @@ impl fmt::Display for DnsBackendError {
 
 impl Error for DnsBackendError {}
 
+/// Hard cap on unique IP addresses collected per OS `getaddrinfo` resolution.
+pub const MAX_RESOLVED_IPS: usize = 64;
+
 /// Synchronous blocking DNS resolution adapter executed inside `tokio::task::spawn_blocking`.
 ///
 /// Production implementations must avoid mutating system DNS configuration (`REQ-V2-I01`)
@@ -51,6 +50,30 @@ impl Error for DnsBackendError {}
 pub trait DnsLookupBackend: Send + Sync + 'static {
     /// Resolves `host` for destination `port` using OS or mock resolution semantics.
     fn resolve_blocking(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, DnsBackendError>;
+}
+
+/// OS `getaddrinfo` [`DnsLookupBackend`] executed inside [`BoundedResolver`]'s bounded
+/// blocking pool (`REQ-V2-S03`, `REQ-V2-I01`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemDnsBackend;
+
+impl DnsLookupBackend for SystemDnsBackend {
+    fn resolve_blocking(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, DnsBackendError> {
+        let addrs = (host, port)
+            .to_socket_addrs()
+            .map_err(|_| DnsBackendError::LookupFailed)?;
+        let mut unique = Vec::new();
+        for addr in addrs {
+            let ip = addr.ip();
+            if !unique.contains(&ip) {
+                unique.push(ip);
+                if unique.len() >= MAX_RESOLVED_IPS {
+                    break;
+                }
+            }
+        }
+        Ok(unique)
+    }
 }
 
 /// Static, privacy-safe resolution and SSRF enforcement error (`REQ-V2-S03`, `REQ-V2-S07`).
@@ -101,6 +124,14 @@ pub struct BoundedResolver<B> {
     dns_semaphore: Arc<Semaphore>,
     dns_timeout: Duration,
     backend: Arc<B>,
+}
+
+impl BoundedResolver<SystemDnsBackend> {
+    /// Creates a bounded resolver backed by OS `getaddrinfo` ([`SystemDnsBackend`]).
+    #[must_use]
+    pub fn with_system_dns(policy: DestinationPolicy, budget: ResourceBudget) -> Self {
+        Self::new(policy, budget, Arc::new(SystemDnsBackend))
+    }
 }
 
 impl<B: DnsLookupBackend> BoundedResolver<B> {
@@ -459,6 +490,33 @@ mod tests {
             assert!(!text.contains("127.0.0.1"));
             assert!(!text.contains("example.com"));
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn system_dns_backend_rejects_localhost_via_post_dns_ssrf_without_external_dns()
+    -> Result<(), Box<dyn Error>> {
+        let rt = test_runtime()?;
+        let policy = DestinationPolicy::new(false, &[443])?;
+        let resolver = BoundedResolver::with_system_dns(policy, ResourceBudget::default());
+        let localhost_req = req_domain("localhost", 443)?;
+
+        rt.block_on(async {
+            let err = resolver
+                .resolve_socks5_target(&localhost_req)
+                .await
+                .err()
+                .ok_or("localhost must fail post-DNS SSRF validation")?;
+            assert!(matches!(
+                err,
+                ResolverError::SsrfDenied(denial)
+                    if denial.reason() == SsrfDenialReason::LoopbackAddress
+            ));
+            assert_eq!(err.reply_code(), Socks5ReplyCode::ConnectionNotAllowed);
+            assert_eq!(resolver.available_dns_permits(), DNS_CONCURRENCY_LIMIT);
+            Ok::<(), Box<dyn Error>>(())
+        })?;
 
         Ok(())
     }
