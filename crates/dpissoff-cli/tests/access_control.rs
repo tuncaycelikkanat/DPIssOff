@@ -4,6 +4,7 @@ use std::error::Error;
 use std::future::pending;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dpissoff_core::access::{
@@ -11,7 +12,10 @@ use dpissoff_core::access::{
 };
 use dpissoff_core::resource::{MAX_BLOCKING_THREADS, MAX_PENDING_HANDSHAKES, ResourceBudget};
 use tokio::runtime::Builder;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
+
+const PROC_TCP_HEADER: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode";
+const PROC_TCP6_HEADER: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode";
 
 fn proc_v4_token(addr: SocketAddrV4) -> String {
     format!(
@@ -86,7 +90,7 @@ fn req_v2_s02_proc_net_tcp_and_tcp6_fallback_parsing() {
     let other_v4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 59999);
 
     let tcp_table = format!(
-        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+        "{PROC_TCP_HEADER}\n\
             0: {} {} 01 00000000:00000000 00:00000000 00000000  1001        0 100 1 0 100 0\n\
             1: {} {} 01 00000000:00000000 00:00000000 00000000  1000        0 101 1 0 100 0\n",
         proc_v4_token(other_v4),
@@ -107,44 +111,79 @@ fn req_v2_s02_proc_net_tcp_and_tcp6_fallback_parsing() {
         Err(AccessDenial::UidMismatch)
     );
 
-    // hidepid=2 / header-only table -> NotFound -> fail-closed PeerNotFound.
-    let hidepid_table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
-    let lookup_missing = parse_proc_net_tcp_uid(hidepid_table, proxy_v4, peer_v4);
+    // Valid hidepid=2 / header-only table -> NotFound -> fail-closed PeerNotFound.
+    let hidepid_table = format!("{PROC_TCP_HEADER}\n");
+    let lookup_missing = parse_proc_net_tcp_uid(&hidepid_table, proxy_v4, peer_v4);
     assert_eq!(lookup_missing, PeerUidLookup::NotFound);
     assert_eq!(
         verify_peer_uid(1000, lookup_missing),
         Err(AccessDenial::PeerNotFound)
     );
 
-    // Conflicting UIDs or malformed UID on matching 4-tuple -> LookupFailed (fail-closed).
-    let conflicting_table = format!(
-        "  0: {} {} 01 00000000:00000000 00:00000000 00000000  1000        0 101\n\
-           1: {} {} 01 00000000:00000000 00:00000000 00000000  1001        0 102\n",
-        proc_v4_token(peer_v4),
-        proc_v4_token(proxy_v4),
-        proc_v4_token(peer_v4),
-        proc_v4_token(proxy_v4),
-    );
-    assert_eq!(
-        parse_proc_net_tcp_uid(&conflicting_table, proxy_v4, peer_v4),
-        PeerUidLookup::LookupFailed
-    );
+    // ACC-001 regressions: empty, headerless, truncated, or malformed procfs tables must fail
+    // closed (`LookupFailed`), even if a valid matching row also exists in the same table.
+    for bad_v4_table in [
+        "".to_owned(),
+        "   \n\n".to_owned(),
+        format!(
+            "0: {} {} 01 00000000:00000000 00:00000000 00000000  1000        0 101\n",
+            proc_v4_token(peer_v4),
+            proc_v4_token(proxy_v4),
+        ),
+        format!(
+            "{PROC_TCP_HEADER}\n\
+             0: {} {} 01 00000000:00000000 00:00000000 00000000  1000        0 101\n\
+             1: {} {} 01 00000000:00000000 00:00000000 00000000  1001        0 102\n",
+            proc_v4_token(peer_v4),
+            proc_v4_token(proxy_v4),
+            proc_v4_token(peer_v4),
+            proc_v4_token(proxy_v4),
+        ),
+        format!(
+            "{PROC_TCP_HEADER}\n\
+             0: {} {} 01 00000000:00000000 00:00000000 00000000  not_uid  0 101\n",
+            proc_v4_token(peer_v4),
+            proc_v4_token(proxy_v4),
+        ),
+        // Truncated non-matching row alongside valid matching row -> LookupFailed.
+        format!(
+            "{PROC_TCP_HEADER}\n\
+             0: {} {} 01 00000000:00000000 00:00000000 00000000  1000  0 101\n\
+             1: 0100007F:9999\n",
+            proc_v4_token(peer_v4),
+            proc_v4_token(proxy_v4),
+        ),
+        // Malformed hex address on non-matching row -> LookupFailed.
+        format!(
+            "{PROC_TCP_HEADER}\n\
+             0: {} {} 01 00000000:00000000 00:00000000 00000000  1000  0 101\n\
+             1: ZZZZZZZZ:9999 {} 01 00000000:00000000 00:00000000 00000000  1000  0 102\n",
+            proc_v4_token(peer_v4),
+            proc_v4_token(proxy_v4),
+            proc_v4_token(proxy_v4),
+        ),
+        // Invalid sl column without ':' -> LookupFailed.
+        format!(
+            "{PROC_TCP_HEADER}\n\
+             bad_sl {} {} 01 00000000:00000000 00:00000000 00000000  1000  0 101\n",
+            proc_v4_token(peer_v4),
+            proc_v4_token(proxy_v4),
+        ),
+    ] {
+        let res = parse_proc_net_tcp_uid(&bad_v4_table, proxy_v4, peer_v4);
+        assert_eq!(
+            res,
+            PeerUidLookup::LookupFailed,
+            "expected LookupFailed for malformed IPv4 procfs table: {bad_v4_table:?}"
+        );
+        assert_eq!(verify_peer_uid(1000, res), Err(AccessDenial::LookupFailed));
+    }
 
-    let malformed_uid_table = format!(
-        "  0: {} {} 01 00000000:00000000 00:00000000 00000000  not_uid  0 101\n",
-        proc_v4_token(peer_v4),
-        proc_v4_token(proxy_v4),
-    );
-    assert_eq!(
-        parse_proc_net_tcp_uid(&malformed_uid_table, proxy_v4, peer_v4),
-        PeerUidLookup::LookupFailed
-    );
-
-    // IPv6 loopback `/proc/net/tcp6` exact 4-tuple check.
+    // IPv6 loopback `/proc/net/tcp6` exact 4-tuple check + malformed failure.
     let proxy_v6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 41001, 0, 0);
     let peer_v6 = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 52000, 0, 0);
     let tcp6_table = format!(
-        "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+        "{PROC_TCP6_HEADER}\n\
             0: {} {} 01 00000000:00000000 00:00000000 00000000  1000        0 202\n",
         proc_v6_token(peer_v6),
         proc_v6_token(proxy_v6),
@@ -161,6 +200,10 @@ fn req_v2_s02_proc_net_tcp_and_tcp6_fallback_parsing() {
         ),
         PeerUidLookup::NotFound
     );
+    assert_eq!(
+        parse_proc_net_tcp6_uid("malformed without header", proxy_v6, peer_v6),
+        PeerUidLookup::LookupFailed
+    );
 }
 
 #[test]
@@ -171,8 +214,10 @@ fn req_v2_s02_s06_access_denial_and_cancellation_release_quota_permits()
         .enable_time()
         .build()?;
     let budget = ResourceBudget::default();
-    let conn_sem = Arc::new(Semaphore::new(usize::from(budget.max_connections())));
-    let hs_sem = Arc::new(Semaphore::new(usize::from(MAX_PENDING_HANDSHAKES)));
+    let max_conns = usize::from(budget.max_connections());
+    let max_hs = usize::from(MAX_PENDING_HANDSHAKES);
+    let conn_sem = Arc::new(Semaphore::new(max_conns));
+    let hs_sem = Arc::new(Semaphore::new(max_hs));
 
     rt.block_on(async {
         // Unauthorized peer UID (1001 vs 1000) denies access and releases both permits.
@@ -189,14 +234,8 @@ fn req_v2_s02_s06_access_denial_and_cancellation_release_quota_permits()
         }
         .await;
         assert_eq!(denied, Err(AccessDenial::UidMismatch));
-        assert_eq!(
-            conn_sem.available_permits(),
-            usize::from(budget.max_connections())
-        );
-        assert_eq!(
-            hs_sem.available_permits(),
-            usize::from(MAX_PENDING_HANDSHAKES)
-        );
+        assert_eq!(conn_sem.available_permits(), max_conns);
+        assert_eq!(hs_sem.available_permits(), max_hs);
 
         // Failed lookup fails closed and restores both permits.
         let failed = async {
@@ -212,32 +251,48 @@ fn req_v2_s02_s06_access_denial_and_cancellation_release_quota_permits()
         }
         .await;
         assert_eq!(failed, Err(AccessDenial::LookupFailed));
-        assert_eq!(
-            conn_sem.available_permits(),
-            usize::from(budget.max_connections())
-        );
-        assert_eq!(
-            hs_sem.available_permits(),
-            usize::from(MAX_PENDING_HANDSHAKES)
-        );
+        assert_eq!(conn_sem.available_permits(), max_conns);
+        assert_eq!(hs_sem.available_permits(), max_hs);
 
-        // Timed-out / cancelled handshake restores permits immediately.
-        let cancelled = tokio::time::timeout(Duration::from_millis(1), async {
-            let _conn = conn_sem.clone().try_acquire_owned()?;
-            let _hs = hs_sem.clone().try_acquire_owned()?;
+        // ACC-002: deterministic task abort cancellation using oneshot handshake (timer-free).
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn({
+            let conn_sem = conn_sem.clone();
+            let hs_sem = hs_sem.clone();
+            async move {
+                let _conn = conn_sem.try_acquire_owned().ok();
+                let _hs = hs_sem.try_acquire_owned().ok();
+                let _ = entered_tx.send(());
+                pending::<()>().await;
+            }
+        });
+        entered_rx.await?;
+        assert_eq!(conn_sem.available_permits(), max_conns - 1);
+        assert_eq!(hs_sem.available_permits(), max_hs - 1);
+        task.abort();
+        let join_err = task.await;
+        assert!(join_err.is_err());
+        assert_eq!(conn_sem.available_permits(), max_conns);
+        assert_eq!(hs_sem.available_permits(), max_hs);
+
+        // Timeout cancellation guarded by AtomicBool confirming both permits were acquired
+        // inside the timed-out future before being released upon expiration.
+        let acquired = Arc::new(AtomicBool::new(false));
+        let acquired_clone = acquired.clone();
+        let timeout_conn_sem = conn_sem.clone();
+        let timeout_hs_sem = hs_sem.clone();
+        let cancelled = tokio::time::timeout(Duration::from_millis(25), async move {
+            let _conn = timeout_conn_sem.try_acquire_owned()?;
+            let _hs = timeout_hs_sem.try_acquire_owned()?;
+            acquired_clone.store(true, Ordering::SeqCst);
             pending::<()>().await;
             Ok::<(), Box<dyn Error>>(())
         })
         .await;
         assert!(cancelled.is_err());
-        assert_eq!(
-            conn_sem.available_permits(),
-            usize::from(budget.max_connections())
-        );
-        assert_eq!(
-            hs_sem.available_permits(),
-            usize::from(MAX_PENDING_HANDSHAKES)
-        );
+        assert!(acquired.load(Ordering::SeqCst));
+        assert_eq!(conn_sem.available_permits(), max_conns);
+        assert_eq!(hs_sem.available_permits(), max_hs);
 
         Ok::<(), Box<dyn Error>>(())
     })?;

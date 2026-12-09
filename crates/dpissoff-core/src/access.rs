@@ -73,9 +73,11 @@ pub const fn verify_peer_uid(
 
 /// Fallback `/proc/net/tcp` exact 4-tuple UID lookup (`REQ-V2-S02`).
 ///
-/// Matches Linux procfs `local_address` and `rem_address` columns against `(local, remote)`.
-/// Returns [`PeerUidLookup::LookupFailed`] if conflicting UIDs or malformed UID fields match
-/// the 4-tuple, and [`PeerUidLookup::NotFound`] when no entry matches (including `hidepid=2`).
+/// Requires a valid procfs header line (`sl ...`) and structurally valid rows across the
+/// table, matching `local_address` and `rem_address` against `(remote, local)`.
+/// Fails closed ([`PeerUidLookup::LookupFailed`]) on empty/headerless input, truncated rows,
+/// malformed addresses/UIDs, or conflicting UIDs on the matching 4-tuple, and returns
+/// [`PeerUidLookup::NotFound`] when a valid table (including `hidepid=2` header-only) has no match.
 #[must_use]
 pub fn parse_proc_net_tcp_uid(
     table: &str,
@@ -83,14 +85,16 @@ pub fn parse_proc_net_tcp_uid(
     remote: SocketAddrV4,
 ) -> PeerUidLookup {
     parse_proc_net_table(table, |local_col, remote_col| {
-        matches_proc_v4(local_col, remote) && matches_proc_v4(remote_col, local)
+        let parsed_local = parse_proc_v4(local_col)?;
+        let parsed_remote = parse_proc_v4(remote_col)?;
+        Some(parsed_local == remote && parsed_remote == local)
     })
 }
 
 /// Fallback `/proc/net/tcp6` exact 4-tuple UID lookup (`REQ-V2-S02`).
 ///
-/// Matches Linux procfs `local_address` and `rem_address` columns against `(local, remote)`.
-/// Fails closed on malformed or conflicting rows.
+/// Requires a valid procfs header line (`sl ...`) and structurally valid rows across the
+/// table, failing closed ([`PeerUidLookup::LookupFailed`]) on malformed or conflicting input.
 #[must_use]
 pub fn parse_proc_net_tcp6_uid(
     table: &str,
@@ -98,43 +102,79 @@ pub fn parse_proc_net_tcp6_uid(
     remote: SocketAddrV6,
 ) -> PeerUidLookup {
     parse_proc_net_table(table, |local_col, remote_col| {
-        matches_proc_v6(local_col, remote) && matches_proc_v6(remote_col, local)
+        let parsed_local = parse_proc_v6(local_col)?;
+        let parsed_remote = parse_proc_v6(remote_col)?;
+        Some(parsed_local == remote && parsed_remote == local)
     })
 }
 
-fn parse_proc_net_table<F>(table: &str, mut matches_tuple: F) -> PeerUidLookup
+fn parse_proc_net_table<F>(table: &str, mut eval_tuple: F) -> PeerUidLookup
 where
-    F: FnMut(&str, &str) -> bool,
+    F: FnMut(&str, &str) -> Option<bool>,
 {
+    let mut seen_header = false;
     let mut matched_uid: Option<u32> = None;
 
     for line in table.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("sl ") {
+        if trimmed.is_empty() {
             continue;
         }
-        let mut cols = trimmed.split_whitespace();
-        let _sl = cols.next();
-        let (Some(local_col), Some(remote_col)) = (cols.next(), cols.next()) else {
-            continue;
-        };
-        if !matches_tuple(local_col, remote_col) {
+        if !seen_header {
+            if !trimmed.starts_with("sl ") {
+                return PeerUidLookup::LookupFailed;
+            }
+            seen_header = true;
             continue;
         }
 
-        // Columns 3..=6: st, tx_queue:rx_queue, tr:tm->when, retrnsmt; column 7: uid.
-        let Some(uid_str) = cols.nth(4) else {
+        let mut cols = trimmed.split_whitespace();
+        let Some(sl_col) = cols.next() else {
+            return PeerUidLookup::LookupFailed;
+        };
+        let Some(sl_digits) = sl_col.strip_suffix(':') else {
+            return PeerUidLookup::LookupFailed;
+        };
+        if sl_digits.is_empty() || !sl_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return PeerUidLookup::LookupFailed;
+        }
+
+        let (Some(local_col), Some(remote_col), Some(st_col)) =
+            (cols.next(), cols.next(), cols.next())
+        else {
+            return PeerUidLookup::LookupFailed;
+        };
+        if st_col.len() != 2 || !st_col.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return PeerUidLookup::LookupFailed;
+        }
+
+        let Some(is_match) = eval_tuple(local_col, remote_col) else {
+            return PeerUidLookup::LookupFailed;
+        };
+
+        // Columns 4..=6: tx_queue:rx_queue, tr:tm->when, retrnsmt; column 7: uid.
+        let (Some(_queues), Some(_tm), Some(_retr)) = (cols.next(), cols.next(), cols.next())
+        else {
+            return PeerUidLookup::LookupFailed;
+        };
+        let Some(uid_str) = cols.next() else {
             return PeerUidLookup::LookupFailed;
         };
         let Ok(uid) = uid_str.parse::<u32>() else {
             return PeerUidLookup::LookupFailed;
         };
 
-        match matched_uid {
-            None => matched_uid = Some(uid),
-            Some(prev) if prev == uid => {}
-            Some(_) => return PeerUidLookup::LookupFailed,
+        if is_match {
+            match matched_uid {
+                None => matched_uid = Some(uid),
+                Some(prev) if prev == uid => {}
+                Some(_) => return PeerUidLookup::LookupFailed,
+            }
         }
+    }
+
+    if !seen_header {
+        return PeerUidLookup::LookupFailed;
     }
 
     match matched_uid {
@@ -143,49 +183,35 @@ where
     }
 }
 
-fn matches_proc_v4(col: &str, expected: SocketAddrV4) -> bool {
-    let Some((ip_hex, port_hex)) = col.split_once(':') else {
-        return false;
-    };
+fn parse_proc_v4(col: &str) -> Option<SocketAddrV4> {
+    let (ip_hex, port_hex) = col.split_once(':')?;
     if ip_hex.len() != 8 || port_hex.len() != 4 {
-        return false;
+        return None;
     }
-    let Ok(ip_word) = u32::from_str_radix(ip_hex, 16) else {
-        return false;
-    };
-    let Ok(port) = u16::from_str_radix(port_hex, 16) else {
-        return false;
-    };
-    Ipv4Addr::from(ip_word.to_ne_bytes()) == *expected.ip() && port == expected.port()
+    let ip_word = u32::from_str_radix(ip_hex, 16).ok()?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    Some(SocketAddrV4::new(
+        Ipv4Addr::from(ip_word.to_ne_bytes()),
+        port,
+    ))
 }
 
-fn matches_proc_v6(col: &str, expected: SocketAddrV6) -> bool {
-    let Some((ip_hex, port_hex)) = col.split_once(':') else {
-        return false;
-    };
+fn parse_proc_v6(col: &str) -> Option<SocketAddrV6> {
+    let (ip_hex, port_hex) = col.split_once(':')?;
     if ip_hex.len() != 32 || port_hex.len() != 4 {
-        return false;
+        return None;
     }
-    let Ok(port) = u16::from_str_radix(port_hex, 16) else {
-        return false;
-    };
-    if port != expected.port() {
-        return false;
-    }
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
 
     let mut octets = [0_u8; 16];
     for word_idx in 0..4 {
         let start = word_idx * 8;
-        let Some(chunk) = ip_hex.get(start..start + 8) else {
-            return false;
-        };
-        let Ok(word) = u32::from_str_radix(chunk, 16) else {
-            return false;
-        };
+        let chunk = ip_hex.get(start..start + 8)?;
+        let word = u32::from_str_radix(chunk, 16).ok()?;
         let bytes = word.to_ne_bytes();
         octets[word_idx * 4..word_idx * 4 + 4].copy_from_slice(&bytes);
     }
-    Ipv6Addr::from(octets) == *expected.ip()
+    Some(SocketAddrV6::new(Ipv6Addr::from(octets), port, 0, 0))
 }
 
 #[cfg(test)]
