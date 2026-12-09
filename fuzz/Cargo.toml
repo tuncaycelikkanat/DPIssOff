@@ -36,3 +36,24 @@ path = "fuzz_targets/session_metadata_json.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "socks5_request"
+path = "fuzz_targets/socks5_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls_client_hello"
+path = "fuzz_targets/tls_client_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_request"
+path = "fuzz_targets/http_request.rs"
+test = false
+doc = false
+bench = false
