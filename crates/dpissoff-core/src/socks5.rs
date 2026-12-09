@@ -5,6 +5,17 @@
 //! - Commands: `CONNECT` (`0x01`) supported; `BIND` (`0x02`) and `UDP ASSOCIATE` (`0x03`)
 //!   are decoded and classified as unsupported in MVP (`Socks5ReplyCode::CommandNotSupported = 0x07`).
 //! - Address types: IPv4 (`0x01`), ASCII domain name (`0x03`), IPv6 (`0x04`).
+//!
+//! ## Buffer & Boundary Contract
+//! - `parse_greeting` enforces `input.len() <= MAX_SOCKS5_GREETING_BYTES` (`257` bytes).
+//! - `parse_request` enforces `input.len() <= MAX_SOCKS5_REQUEST_BYTES` (`262` bytes).
+//! - Callers reading into a larger shared buffer (such as a `16 KiB` peek buffer) MUST pass a
+//!   prefix slice capped at the respective `MAX_SOCKS5_*` constant; passing an uncapped larger
+//!   slice returns [`ProtocolError::InputTooLarge`].
+//! - Within those bounds, trailing/pipelined bytes after a complete message are preserved
+//!   unconsumed at `&input[consumed..]`.
+//! - `ParseStatus::Incomplete { needed_hint: Some(n) }` always reports the minimum **total**
+//!   bytes from offset `0` (`n > input.len()`).
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -17,8 +28,12 @@ pub const AUTH_METHOD_NO_AUTH: u8 = 0x00;
 /// RFC 1928 authentication reply: `NO ACCEPTABLE METHODS`.
 pub const AUTH_METHOD_NO_ACCEPTABLE: u8 = 0xFF;
 
+/// Minimum SOCKS5 client greeting length (`VER + NMETHODS(1) + 1 method`).
+pub const MIN_SOCKS5_GREETING_BYTES: usize = 3;
 /// Maximum SOCKS5 client greeting length (`VER + NMETHODS + 255 methods`).
 pub const MAX_SOCKS5_GREETING_BYTES: usize = 257;
+/// Minimum SOCKS5 request length (`VER + CMD + RSV + ATYP_DOMAIN + LEN(1) + 1-byte host + PORT(2)`).
+pub const MIN_SOCKS5_REQUEST_BYTES: usize = 8;
 /// Maximum SOCKS5 request length (`VER + CMD + RSV + ATYP + 1-byte len + 255 + 2-byte port`).
 pub const MAX_SOCKS5_REQUEST_BYTES: usize = 262;
 
@@ -154,6 +169,10 @@ impl Socks5Request {
 }
 
 /// Parses an RFC 1928 SOCKS5 client greeting (`[VER, NMETHODS, METHODS...]`).
+///
+/// Rejects slices longer than [`MAX_SOCKS5_GREETING_BYTES`] (`257` bytes) with
+/// [`ProtocolError::InputTooLarge`]. Trailing bytes within that cap are left unconsumed at
+/// `&input[consumed..]`.
 pub fn parse_greeting(input: &[u8]) -> Result<ParseStatus<Socks5Greeting>, ProtocolError> {
     if input.len() > MAX_SOCKS5_GREETING_BYTES {
         return Err(ProtocolError::InputTooLarge {
@@ -163,7 +182,7 @@ pub fn parse_greeting(input: &[u8]) -> Result<ParseStatus<Socks5Greeting>, Proto
     }
     if input.is_empty() {
         return Ok(ParseStatus::Incomplete {
-            needed_hint: Some(3),
+            needed_hint: Some(MIN_SOCKS5_GREETING_BYTES),
         });
     }
     if input[0] != SOCKS5_VERSION {
@@ -174,7 +193,7 @@ pub fn parse_greeting(input: &[u8]) -> Result<ParseStatus<Socks5Greeting>, Proto
     }
     if input.len() < 2 {
         return Ok(ParseStatus::Incomplete {
-            needed_hint: Some(3),
+            needed_hint: Some(MIN_SOCKS5_GREETING_BYTES),
         });
     }
     let nmethods = usize::from(input[1]);
@@ -211,6 +230,10 @@ pub fn parse_greeting(input: &[u8]) -> Result<ParseStatus<Socks5Greeting>, Proto
 }
 
 /// Parses an RFC 1928 SOCKS5 request (`[VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT]`).
+///
+/// Rejects slices longer than [`MAX_SOCKS5_REQUEST_BYTES`] (`262` bytes) with
+/// [`ProtocolError::InputTooLarge`]. Trailing bytes within that cap are left unconsumed at
+/// `&input[consumed..]`.
 pub fn parse_request(input: &[u8]) -> Result<ParseStatus<Socks5Request>, ProtocolError> {
     if input.len() > MAX_SOCKS5_REQUEST_BYTES {
         return Err(ProtocolError::InputTooLarge {
@@ -220,7 +243,7 @@ pub fn parse_request(input: &[u8]) -> Result<ParseStatus<Socks5Request>, Protoco
     }
     if input.is_empty() {
         return Ok(ParseStatus::Incomplete {
-            needed_hint: Some(10),
+            needed_hint: Some(MIN_SOCKS5_REQUEST_BYTES),
         });
     }
     if input[0] != SOCKS5_VERSION {
@@ -231,7 +254,7 @@ pub fn parse_request(input: &[u8]) -> Result<ParseStatus<Socks5Request>, Protoco
     }
     if input.len() < 4 {
         return Ok(ParseStatus::Incomplete {
-            needed_hint: Some(10),
+            needed_hint: Some(MIN_SOCKS5_REQUEST_BYTES),
         });
     }
 
@@ -582,5 +605,44 @@ mod tests {
         if let Err(err) = parse_request(&binary) {
             assert!(!err.to_string().chars().any(char::is_control));
         }
+    }
+
+    #[test]
+    fn enforces_socks5_buffer_contract_for_incomplete_complete_and_trailing_bytes() {
+        // Minimal 8-byte domain request: all prefixes 0..8 must report Incomplete with total hint 8.
+        let min_domain_req = [0x05, 0x01, 0x00, 0x03, 0x01, b'a', 0x00, 0x50];
+        for prefix_len in 0..min_domain_req.len() {
+            let status = parse_request(&min_domain_req[..prefix_len]);
+            assert_eq!(
+                status,
+                Ok(ParseStatus::Incomplete {
+                    needed_hint: Some(MIN_SOCKS5_REQUEST_BYTES),
+                }),
+                "unexpected status for prefix_len={prefix_len}"
+            );
+        }
+
+        // Trailing bytes within MAX_SOCKS5_REQUEST_BYTES are preserved unconsumed.
+        let mut with_trailing = min_domain_req.to_vec();
+        with_trailing.extend_from_slice(b"GET / HTTP/1.1\r\n");
+        let parsed = parse_request(&with_trailing);
+        assert!(matches!(
+            parsed,
+            Ok(ParseStatus::Complete { consumed: 8, .. })
+        ));
+        if let Ok(ParseStatus::Complete { consumed, .. }) = parsed {
+            assert_eq!(&with_trailing[consumed..], b"GET / HTTP/1.1\r\n");
+        }
+
+        // Trailing bytes pushing input past MAX_SOCKS5_REQUEST_BYTES are rejected with InputTooLarge.
+        let mut over_cap = min_domain_req.to_vec();
+        over_cap.resize(MAX_SOCKS5_REQUEST_BYTES + 1, 0xAA);
+        assert!(matches!(
+            parse_request(&over_cap),
+            Err(ProtocolError::InputTooLarge {
+                actual: 263,
+                max: 262
+            })
+        ));
     }
 }

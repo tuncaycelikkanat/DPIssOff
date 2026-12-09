@@ -65,15 +65,22 @@ impl ByteSpan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseStatus<T> {
     /// Complete structural parse consuming `consumed` leading bytes.
+    ///
+    /// Any bytes at `&input[consumed..]` belong to subsequent pipelined messages or
+    /// application payload and are left uninspected.
     Complete {
         /// Typed parsed protocol structure.
         value: T,
-        /// Number of bytes consumed from the start of the inspected buffer.
+        /// Number of bytes consumed from offset `0` of the inspected buffer (`<= input.len()`).
         consumed: usize,
     },
     /// Buffer ended cleanly mid-message; additional bytes are needed before deciding.
     Incomplete {
-        /// Optional minimum total bytes or additional hint known at truncation point.
+        /// Minimum **total** buffer length in bytes (from offset `0` of `input`, always strictly
+        /// greater than `input.len()` when `Some`) required to complete or advance parsing.
+        ///
+        /// `None` indicates a delimiter-framed protocol (such as HTTP/1.x request heads) where
+        /// the required total byte length cannot be determined from the available prefix.
         needed_hint: Option<usize>,
     },
 }
@@ -89,6 +96,15 @@ impl<T> ParseStatus<T> {
     #[must_use]
     pub const fn is_incomplete(&self) -> bool {
         matches!(self, Self::Incomplete { .. })
+    }
+
+    /// Returns the total byte hint when `Incomplete { needed_hint: Some(n) }`.
+    #[must_use]
+    pub const fn needed_hint(&self) -> Option<usize> {
+        match self {
+            Self::Complete { .. } => None,
+            Self::Incomplete { needed_hint } => *needed_hint,
+        }
     }
 }
 
