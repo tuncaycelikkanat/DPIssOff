@@ -40,6 +40,50 @@ use tokio::task::JoinSet;
 use crate::resolver::{BoundedResolver, DnsLookupBackend, ResolverError};
 use crate::sys::sock_diag::{LocalPeerAuthorizer, PeerUidProvider};
 
+const PEER_AUTH_TIMEOUT_CAP_MS: u64 = 500;
+const INITIAL_ACCEPT_BACKOFF: Duration = Duration::from_millis(5);
+const MAX_ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Deterministic classification for `TcpListener::accept` errors preventing spin loops (`M3-F03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptErrorAction {
+    /// Transient connection reset/abort/interruption safe for immediate retry.
+    RetryImmediate,
+    /// Resource-exhaustion error (`EMFILE`/`ENFILE`/`ENOMEM`/`ENOBUFS`) requiring bounded backoff.
+    Backoff,
+    /// Fatal listener socket error requiring shutdown.
+    Fatal,
+}
+
+/// Classifies an `accept()` OS/IO error into retry, bounded backoff, or fatal shutdown.
+#[must_use]
+pub fn classify_accept_error(err: &std::io::Error) -> AcceptErrorAction {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    ) {
+        return AcceptErrorAction::RetryImmediate;
+    }
+    if err.kind() == std::io::ErrorKind::OutOfMemory {
+        return AcceptErrorAction::Backoff;
+    }
+    match err.raw_os_error() {
+        // EBADF (9), EINVAL (22), ENOTSOCK (88), EOPNOTSUPP (95)
+        Some(9 | 22 | 88 | 95) => AcceptErrorAction::Fatal,
+        // ENOMEM (12), ENFILE (23), EMFILE (24), ENOBUFS (105) -> backoff (along with unknown errors)
+        _ => AcceptErrorAction::Backoff,
+    }
+}
+
+/// Computes bounded exponential backoff (`5ms -> 10ms -> ... -> 100ms` cap).
+#[must_use]
+pub fn next_accept_backoff(current: Duration) -> Duration {
+    current.saturating_mul(2).min(MAX_ACCEPT_BACKOFF)
+}
+
 /// Static, privacy-safe proxy lifecycle and admission error (`REQ-V2-S07`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyError {
@@ -47,6 +91,8 @@ pub enum ProxyError {
     NonLoopbackBindForbidden,
     /// Ephemeral loopback `TcpListener` binding failed.
     BindFailed,
+    /// Listener encountered a fatal unrecoverable `accept()` error.
+    AcceptFailed,
     /// `RLIMIT_NOFILE` or configuration limits cannot satisfy minimum FD safety headroom.
     ResourceBudgetExceeded,
     /// Active session connection quota (`effective_max_connections`) is saturated.
@@ -81,6 +127,7 @@ impl ProxyError {
             | Self::ProtocolRejected => Some(Socks5ReplyCode::GeneralFailure),
             Self::NonLoopbackBindForbidden
             | Self::BindFailed
+            | Self::AcceptFailed
             | Self::ResourceBudgetExceeded
             | Self::AccessDenied(_) => None,
         }
@@ -94,6 +141,7 @@ impl fmt::Display for ProxyError {
                 f.write_str("proxy bind address must be loopback-only")
             }
             Self::BindFailed => f.write_str("failed to bind local loopback proxy listener"),
+            Self::AcceptFailed => f.write_str("local loopback proxy listener accept failed"),
             Self::ResourceBudgetExceeded => {
                 f.write_str("proxy resource budget exceeds RLIMIT_NOFILE safety limits")
             }
@@ -365,6 +413,48 @@ impl<P: PeerUidProvider, B: DnsLookupBackend> ProxyAdmissionController<P, B> {
     }
 }
 
+impl<P, B> ProxyAdmissionController<P, B>
+where
+    P: PeerUidProvider + Send + Sync + 'static,
+    B: DnsLookupBackend + 'static,
+{
+    /// Async admission that acquires bounded quotas non-blockingly and offloads blocking peer
+    /// UID inspection (`NETLINK_SOCK_DIAG` / `/proc/net/tcp{,6}`) onto Tokio's blocking pool.
+    pub async fn admit_connection_async(
+        self: &Arc<Self>,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Result<(ConnectionPermit, HandshakePermit), ProxyError> {
+        let conn = self.quotas.try_acquire_connection()?;
+        let hs = self.quotas.try_acquire_handshake()?;
+        self.authorize_peer_async(local, remote).await?;
+        Ok((conn, hs))
+    }
+
+    async fn authorize_peer_async(
+        self: &Arc<Self>,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Result<(), ProxyError> {
+        let controller = Arc::clone(self);
+        let timeout = Duration::from_millis(
+            controller
+                .config
+                .timeouts()
+                .socks5_handshake_ms()
+                .min(PEER_AUTH_TIMEOUT_CAP_MS),
+        );
+        let handle =
+            tokio::task::spawn_blocking(move || controller.authorizer.authorize(local, remote));
+        let joined = tokio::time::timeout(timeout, handle)
+            .await
+            .map_err(|_| ProxyError::AccessDenied(AccessDenial::LookupFailed))?;
+        joined
+            .map_err(|_| ProxyError::AccessDenied(AccessDenial::LookupFailed))?
+            .map_err(ProxyError::AccessDenied)
+    }
+}
+
 /// Ephemeral loopback TCP proxy listener enforcing peer UID access control, bounded
 /// connection/handshake/DNS quotas, SOCKS5/SSRF validation, and graceful task shutdown.
 ///
@@ -428,6 +518,8 @@ where
 
         let mut shutdown = pin!(shutdown);
         let mut tasks = JoinSet::new();
+        let mut accept_backoff = INITIAL_ACCEPT_BACKOFF;
+        let mut fatal_accept = false;
 
         loop {
             while tasks.try_join_next().is_some() {}
@@ -449,10 +541,12 @@ where
             match event {
                 LoopEvent::Shutdown => break,
                 LoopEvent::Accepted(Ok((stream, remote_addr))) => {
-                    let Ok((conn_permit, hs_permit)) = self
-                        .controller
-                        .admit_connection(self.local_addr, remote_addr)
-                    else {
+                    accept_backoff = INITIAL_ACCEPT_BACKOFF;
+                    let Ok(conn_permit) = self.controller.quotas().try_acquire_connection() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let Ok(hs_permit) = self.controller.quotas().try_acquire_handshake() else {
                         drop(stream);
                         continue;
                     };
@@ -462,6 +556,7 @@ where
                         handle_socks5_handshake(
                             stream,
                             local_addr,
+                            remote_addr,
                             controller,
                             conn_permit,
                             hs_permit,
@@ -469,19 +564,49 @@ where
                         .await;
                     });
                 }
-                LoopEvent::Accepted(Err(_)) => continue,
+                LoopEvent::Accepted(Err(err)) => match classify_accept_error(&err) {
+                    AcceptErrorAction::RetryImmediate => continue,
+                    AcceptErrorAction::Fatal => {
+                        fatal_accept = true;
+                        break;
+                    }
+                    AcceptErrorAction::Backoff => {
+                        let slept = {
+                            let mut sleep_fut = pin!(tokio::time::sleep(accept_backoff));
+                            poll_fn(|cx| {
+                                if shutdown.as_mut().poll(cx).is_ready() {
+                                    return Poll::Ready(true);
+                                }
+                                if sleep_fut.as_mut().poll(cx).is_ready() {
+                                    return Poll::Ready(false);
+                                }
+                                Poll::Pending
+                            })
+                            .await
+                        };
+                        if slept {
+                            break;
+                        }
+                        accept_backoff = next_accept_backoff(accept_backoff);
+                    }
+                },
             }
         }
 
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
-        Ok(())
+        if fatal_accept {
+            Err(ProxyError::AcceptFailed)
+        } else {
+            Ok(())
+        }
     }
 }
 
 async fn handle_socks5_handshake<P, B>(
     mut stream: TcpStream,
     local_addr: SocketAddr,
+    remote_addr: SocketAddr,
     controller: Arc<ProxyAdmissionController<P, B>>,
     _conn_permit: ConnectionPermit,
     _hs_permit: HandshakePermit,
@@ -489,6 +614,14 @@ async fn handle_socks5_handshake<P, B>(
     P: PeerUidProvider + Send + Sync + 'static,
     B: DnsLookupBackend + 'static,
 {
+    if controller
+        .authorize_peer_async(local_addr, remote_addr)
+        .await
+        .is_err()
+    {
+        drop(stream);
+        return;
+    }
     let handshake_timeout =
         Duration::from_millis(controller.config().timeouts().socks5_handshake_ms());
     let _ = tokio::time::timeout(handshake_timeout, async {
@@ -810,6 +943,7 @@ mod tests {
         for err in [
             ProxyError::NonLoopbackBindForbidden,
             ProxyError::BindFailed,
+            ProxyError::AcceptFailed,
             ProxyError::ResourceBudgetExceeded,
             ProxyError::ConnectionQuotaExhausted,
             ProxyError::HandshakeQuotaExhausted,
@@ -825,6 +959,155 @@ mod tests {
             assert!(!msg.contains("1000"));
             assert!(!msg.contains("example.com"));
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn accept_error_classification_and_backoff_are_bounded() {
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            AcceptErrorAction::RetryImmediate
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::ConnectionAborted)),
+            AcceptErrorAction::RetryImmediate
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            AcceptErrorAction::RetryImmediate
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            AcceptErrorAction::RetryImmediate
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(24)), // EMFILE
+            AcceptErrorAction::Backoff
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(23)), // ENFILE
+            AcceptErrorAction::Backoff
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(12)), // ENOMEM
+            AcceptErrorAction::Backoff
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(9)), // EBADF
+            AcceptErrorAction::Fatal
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(22)), // EINVAL
+            AcceptErrorAction::Fatal
+        );
+
+        let mut d = INITIAL_ACCEPT_BACKOFF;
+        assert_eq!(d, Duration::from_millis(5));
+        d = next_accept_backoff(d);
+        assert_eq!(d, Duration::from_millis(10));
+        d = next_accept_backoff(d);
+        assert_eq!(d, Duration::from_millis(20));
+        d = next_accept_backoff(d);
+        assert_eq!(d, Duration::from_millis(40));
+        d = next_accept_backoff(d);
+        assert_eq!(d, Duration::from_millis(80));
+        d = next_accept_backoff(d);
+        assert_eq!(d, Duration::from_millis(100));
+        assert_eq!(next_accept_backoff(d), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn blocking_peer_uid_lookup_does_not_stall_async_runtime_and_releases_permits()
+    -> Result<(), Box<dyn Error>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Mutex, mpsc};
+
+        struct BlockingUid {
+            started_tx: mpsc::Sender<()>,
+            release_rx: Mutex<mpsc::Receiver<()>>,
+            done_tx: mpsc::Sender<()>,
+        }
+        impl PeerUidProvider for BlockingUid {
+            fn lookup_peer_uid(&self, _local: SocketAddr, _remote: SocketAddr) -> PeerUidLookup {
+                let _ = self.started_tx.send(());
+                if let Ok(rx) = self.release_rx.lock() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                let _ = self.done_tx.send(());
+                PeerUidLookup::Found(1001)
+            }
+        }
+
+        let rt = Builder::new_current_thread()
+            .max_blocking_threads(MAX_BLOCKING_THREADS)
+            .enable_time()
+            .build()?;
+
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let config = ProxyConfig::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ResourceBudget::default(),
+            4096,
+        )?;
+        let policy = DestinationPolicy::new(false, &[443])?;
+        let ctrl = Arc::new(ProxyAdmissionController::new(
+            config,
+            LocalPeerAuthorizer::new(
+                1000,
+                BlockingUid {
+                    started_tx,
+                    release_rx: Mutex::new(release_rx),
+                    done_tx,
+                },
+            )?,
+            BoundedResolver::new(
+                policy,
+                ResourceBudget::default(),
+                Arc::new(MockDns(Ok(Vec::new()))),
+            ),
+        ));
+
+        let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41000));
+        let remote = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 51000));
+        let max_conns = usize::from(config.effective_max_connections());
+        let max_hs = usize::from(MAX_PENDING_HANDSHAKES);
+
+        rt.block_on(async {
+            let other_task_ran = Arc::new(AtomicBool::new(false));
+            let other_flag = Arc::clone(&other_task_ran);
+            let admit_task = {
+                let ctrl_clone = Arc::clone(&ctrl);
+                tokio::spawn(async move { ctrl_clone.admit_connection_async(local, remote).await })
+            };
+            let ping_task = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                other_flag.store(true, Ordering::SeqCst);
+            });
+
+            // Async executor remains completely unblocked while UID lookup waits in spawn_blocking.
+            ping_task.await?;
+            assert!(other_task_ran.load(Ordering::SeqCst));
+            started_rx.recv_timeout(Duration::from_secs(2))?;
+
+            // Permits remain held during in-flight blocking check, then release on denial.
+            assert_eq!(ctrl.quotas().available_connections(), max_conns - 1);
+            assert_eq!(ctrl.quotas().available_handshakes(), max_hs - 1);
+
+            release_tx.send(())?;
+            done_rx.recv_timeout(Duration::from_secs(5))?;
+            let admit_res = admit_task.await?;
+            assert!(matches!(
+                admit_res,
+                Err(ProxyError::AccessDenied(AccessDenial::UidMismatch))
+            ));
+            assert_eq!(ctrl.quotas().available_connections(), max_conns);
+            assert_eq!(ctrl.quotas().available_handshakes(), max_hs);
+
+            Ok::<(), Box<dyn Error>>(())
+        })?;
 
         Ok(())
     }
