@@ -4,7 +4,7 @@
 > *Application-Selective DPI Circumvention for Linux.*
 
 > [!IMPORTANT]
-> **Proje Durumu — Faz 3 Core Implementation (`Milestone 2 Tamamlandı`, sıradaki: `Milestone 3: Local Protocol Foundation`):** Bu repository **Architecture V2** dokümantasyonunu ([docs/](./docs/README.md)), Phase 1/1B host PoC kanıtlarını (`13 PASS`, `4 PARTIAL`, `0 FAIL` — [research/POC_SUMMARY.md](./research/POC_SUMMARY.md)), **`MIT OR Apache-2.0`** çift lisansını ([LICENSE-MIT](./LICENSE-MIT), [LICENSE-APACHE](./LICENSE-APACHE)) ve tamamlanan Milestone 1–2 çekirdek altyapısını (`dpissoff-core` + `dpissoff-cli`, `serde_json 1.0.157`, `51/51` MSRV `1.85.0` testi, `cargo deny check` PASS, sentetik `tests/fixtures/*`, 3 parser fuzz hedefinde toplam `8,392,685` host iterasyonu / `0` crash) içerir. Architecture Freeze **`GO`**, Production Release **`NO-GO`** durumundadır (`run`/`stop`/`status`/`profile`/`doctor` henüz implemente edilmemiştir; `TEST-V2-S02-VM` alpha kapısı ve M5 yaşam döngüsü senkronizasyonu açıktır).
+> **Proje Durumu — Faz 3 Core Implementation (`Milestone 3: Local Protocol Foundation` — Parça 1 `IN PROGRESS`, `feature/local-protocol-foundation`):** Bu repository **Architecture V2** dokümantasyonunu ([docs/](./docs/README.md)), Phase 1/1B host PoC kanıtlarını (`13 PASS`, `4 PARTIAL`, `0 FAIL` — [research/POC_SUMMARY.md](./research/POC_SUMMARY.md)), **`MIT OR Apache-2.0`** çift lisansını ([LICENSE-MIT](./LICENSE-MIT), [LICENSE-APACHE](./LICENSE-APACHE)), `develop` üzerine entegre Milestone 1–2 çekirdeğini (`52` test dahil M2 runtime üst-dizin sertleştirmesi, `serde_json 1.0.157`, `cargo deny` PASS) ve Milestone 3 saf protokol ayrıştırıcı temelini (`dpissoff-core`: `protocol`, `socks5`, `tls`, `http`, sentetik `tests/fixtures/*`, 6 `fuzz/fuzz_targets/*.rs` hedefi) içerir. Architecture Freeze **`GO`**, Production Release **`NO-GO`** durumundadır (SSRF/domain/strateji politikaları, yerel proxy/DNS/`NETLINK_SOCK_DIAG` katmanı ve CLI alt komutları henüz implemente edilmemiştir; `TEST-V2-S02-VM` alpha kapısı `BLOCKED` ve yeni protokol fuzz hedefleri `NOT RUN` durumundadır).
 
 ---
 
@@ -36,11 +36,12 @@ flowchart LR
     OTHER["Diğer Uygulamalar"] -->|"Doğrudan (Dokunulmaz)"| NET
 ```
 
-## Geliştirme, Derleme ve Test (Milestone 2)
+## Geliştirme, Derleme ve Test (Milestone 3 — Parser Temeli)
 
 - **Rust Gereksinimleri:** Edition `2024`, MSRV **`1.85`** ([Cargo.toml](./Cargo.toml), [rust-toolchain.toml](./rust-toolchain.toml); doğrulanan geliştirme ortamı `rustc 1.100.1` `stable` ve `rustc 1.85.0`).
 - **Sürüm Politikası:** Yayımlanmamış geliştirme ön-sürümü `0.1.0-dev`.
-- **Milestone 2 Bileşenleri (`COMPLETE`):** `dpissoff-core` (`resource`, `config`, `profile`, `session` — `serde_json 1.0.157` advisory düzeltmesi dahil), `dpissoff-cli` (`runtime` `$XDG_RUNTIME_DIR` + üst dizin zinciri ve tam `0700`/`0600` doğrulaması, atomik `create_session`/`update_session` ve `/dev/urandom` tabanlı `reserve_session`), `tests/fixtures/{valid_config.toml,valid_discord_profile.toml}` ve izole `fuzz/fuzz_targets/{config_toml,profile_toml,session_metadata_json}.rs` hedefleri (`8,392,685` toplam host fuzz iterasyonu / `0` crash — [fuzz/README.md](./fuzz/README.md)).
+- **Tamamlanan Çekirdek Bileşenler:** Milestone 1–2 (`resource`, `config`, `profile`, `session`, `runtime` üst-dizin güven zinciri dahil) + Milestone 3 Parça 1 (`dpissoff-core`: `protocol`, `socks5`, `tls`, `http`, sentetik `tests/fixtures/{socks5_connect_synthetic.hex,tls_client_hello_synthetic.hex,http_get_synthetic.http}`, ve izole `fuzz/fuzz_targets/{socks5_request,tls_client_hello,http_request}.rs` hedefleri [`NOT RUN`]).
+- **Ertelenen M3+ Kapsamı:** `ssrf.rs`, `domain.rs`, `strategy.rs`, `proxy.rs`, `resolver.rs`, `sys/sock_diag.rs`, çok kullanıcılı `TEST-V2-S02-VM` (`BLOCKED`), M5 yaşam döngüsü senkronizasyonu ve remote CI öncesi SHA sabitlemesi (`M1-005`).
 
 ```bash
 # Derleme ve statik kalite kontrolleri
@@ -96,7 +97,7 @@ Tek aktif mimari kaynağı **[docs/](./docs/README.md)** dizinidir (`Architectur
 
 ## English Summary
 
-**DPIssOff** (*"Mind your own packets"*) is a planned open-source, application-selective DPI circumvention tool for Linux (targeting Arch Linux `x86_64`, `systemd`, `cgroup v2`). Under **Architecture V2**, the MVP (`v0.1`) is designed as a **rootless, daemonless, session-based CLI launcher** with per-session ephemeral loopback SOCKS5 listeners, `NETLINK_SOCK_DIAG` cross-user UID verification, SSRF/DNS-rebinding filtering, and stream-level desync (`tlsrec`, `split`) without TLS MITM, external servers, or telemetry. **Milestone 1 and Milestone 2 are complete** (`develop`, `51/51` tests on MSRV `1.85.0`, `cargo deny check` passing with `serde_json 1.0.157`, `8,392,685` combined host fuzz iterations across `config_toml`/`profile_toml`/`session_metadata_json` with `0` crashes), ready to begin **Milestone 3: Local Protocol Foundation** (`feature/local-protocol-foundation`). Session, launcher, and proxy subcommands are not implemented yet, M5 lifecycle sync and `TEST-V2-S02-VM` remain required pre-alpha gates, and Production Release remains `NO-GO`.
+**DPIssOff** (*"Mind your own packets"*) is a planned open-source, application-selective DPI circumvention tool for Linux (targeting Arch Linux `x86_64`, `systemd`, `cgroup v2`). Under **Architecture V2**, the MVP (`v0.1`) is designed as a **rootless, daemonless, session-based CLI launcher** with per-session ephemeral loopback SOCKS5 listeners, `NETLINK_SOCK_DIAG` cross-user UID verification, SSRF/DNS-rebinding filtering, and stream-level desync (`tlsrec`, `split`) without TLS MITM, external servers, or telemetry. **Milestone 1 and Milestone 2 are complete** (`develop`, `cargo deny check` passing with `serde_json 1.0.157`, `8,392,685` combined M2 fuzz iterations), and **Milestone 3 (Local Protocol Foundation) is in progress** on `feature/local-protocol-foundation` with bounded, I/O-free structural parsers (`protocol`, `socks5`, `tls`, `http`), synthetic protocol fixtures, protocol fuzz targets (`NOT RUN` locally), and hardened M2 ancestor checks. SSRF/domain/strategy policy modules, socket/SOCKS5 listener, DNS resolver, `NETLINK_SOCK_DIAG` (`TEST-V2-S02-VM`), M5 lifecycle sync, and CLI subcommands are not implemented yet, and Production Release remains `NO-GO`.
 
 ---
 

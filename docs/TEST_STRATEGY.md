@@ -33,16 +33,16 @@ V1'de MVP kapısında VM gerektiren testlerin yer alması teslim kapısını kil
 
 | ID | Hedef | İlgili `REQ` |
 | :--- | :--- | :--- |
-| `TEST-V2-U01` | TLS Record & ClientHello SNI/ECH parser (parçalı, sınır, bozuk uzunluklar) | `REQ-V2-F06` |
-| `TEST-V2-U02` | HTTP/1.x request-line & `Host` parser | `REQ-V2-F06` |
-| `TEST-V2-U03` | SOCKS5 handshake & `CONNECT` (`ATYP 0x01/03/04`, `0x07` reddi) + SSRF CIDR / `::ffff:` unwrap | `REQ-V2-F03`, `REQ-V2-S03` |
+| `TEST-V2-U01` | TLS Record & ClientHello SNI/ECH parser (parçalı, sınır, bozuk uzunluklar) *(M3 Parça 1'de `tls.rs` + fixture ile kapsandı)* | `REQ-V2-F06` |
+| `TEST-V2-U02` | HTTP/1.x request-line & `Host` parser *(M3 Parça 1'de `http.rs` + fixture ile kapsandı)* | `REQ-V2-F06` |
+| `TEST-V2-U03` | SOCKS5 handshake & `CONNECT` (`ATYP 0x01/03/04`, `0x07` reddi) + SSRF CIDR / `::ffff:` unwrap *(`socks5.rs` kapsandı; SSRF/`::ffff:` sonraki M3 adımında)* | `REQ-V2-F03`, `REQ-V2-S03` |
 | `TEST-V2-U04` | `config.toml` & profil TOML doğrulama (loopback, mutlak `exec`, port, strateji) | `REQ-V2-F01`, `REQ-V2-F11`, `REQ-V2-S05` |
 | `TEST-V2-U05` | `split` / `tlsrec` (ve opsiyonel `mss`) strateji planlayıcı | `REQ-V2-F07` |
 | `TEST-V2-U06` | Wildcard/tam domain eşleme politikası | `REQ-V2-F07` |
-| `TEST-V2-F01` | Fuzz: `tls_client_hello` (`16 KiB` + malformed uzunluklar, 0 panic/OOM) | `REQ-V2-F06` |
-| `TEST-V2-F02` | Fuzz: `http_request` | `REQ-V2-F06` |
-| `TEST-V2-F03` | Fuzz: `config_toml` | `REQ-V2-F01`, `REQ-V2-S05` |
-| `TEST-V2-F04` | Fuzz: `socks5_request` *(V1'de eksikti, `TEST-001`/`SEC-001` düzeltmesi)* | `REQ-V2-F03`, `REQ-V2-F06` |
+| `TEST-V2-F01` | Fuzz: `tls_client_hello` (`16 KiB` + malformed uzunluklar, 0 panic/OOM) *(hedef tanımlı, çalışma `NOT RUN`)* | `REQ-V2-F06` |
+| `TEST-V2-F02` | Fuzz: `http_request` *(hedef tanımlı, çalışma `NOT RUN`)* | `REQ-V2-F06` |
+| `TEST-V2-F03` | Fuzz: `config_toml` *(M2 hedefleri `config_toml`/`profile_toml`/`session_metadata_json` host'ta `8.39M` iterasyon `0` crash)* | `REQ-V2-F01`, `REQ-V2-S05` |
+| `TEST-V2-F04` | Fuzz: `socks5_request` *(hedef tanımlı, çalışma `NOT RUN`; V1'de eksikti, `TEST-001`/`SEC-001` düzeltmesi)* | `REQ-V2-F03`, `REQ-V2-F06` |
 
 ### 3.2 Integration Testleri (Root: Hayır)
 
