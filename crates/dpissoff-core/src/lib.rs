@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Pure, I/O-free core library foundation for DPIssOff.
 
+pub mod access;
 pub mod config;
 pub mod domain;
 pub mod error;
