@@ -194,46 +194,16 @@ pub(crate) fn validate_ascii_hostname(
     bytes: &[u8],
     protocol: &'static str,
 ) -> Result<String, ProtocolError> {
-    if bytes.is_empty() || bytes.len() > 253 {
-        return Err(ProtocolError::InvalidLength {
-            protocol,
-            detail: "hostname must be 1..=253 bytes",
-        });
-    }
-    let text = std::str::from_utf8(bytes).map_err(|_| ProtocolError::InvalidFormat {
-        protocol,
-        detail: "hostname must be valid UTF-8",
-    })?;
-    if !text.is_ascii() {
-        return Err(ProtocolError::InvalidFormat {
-            protocol,
-            detail: "hostname must contain ASCII characters only",
-        });
-    }
-    for label in text.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return Err(ProtocolError::InvalidFormat {
-                protocol,
-                detail: "hostname labels must be 1..=63 bytes without empty segments",
-            });
-        }
-        if label.starts_with('-') || label.ends_with('-') {
-            return Err(ProtocolError::InvalidFormat {
-                protocol,
-                detail: "hostname label must not begin or end with '-'",
-            });
-        }
-        if !label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return Err(ProtocolError::InvalidFormat {
-                protocol,
-                detail: "hostname contains invalid characters",
-            });
-        }
-    }
-    Ok(text.to_ascii_lowercase())
+    crate::domain::Hostname::parse_bytes(bytes)
+        .map(|host| host.as_str().to_owned())
+        .map_err(|err| match err {
+            crate::domain::DomainValidationError::InvalidLength(detail) => {
+                ProtocolError::InvalidLength { protocol, detail }
+            }
+            crate::domain::DomainValidationError::InvalidFormat(detail) => {
+                ProtocolError::InvalidFormat { protocol, detail }
+            }
+        })
 }
 
 #[cfg(test)]
