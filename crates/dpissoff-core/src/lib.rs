@@ -8,6 +8,7 @@ pub mod protocol;
 pub mod resource;
 pub mod session;
 pub mod socks5;
+pub mod tls;
 mod toml_util;
 
 pub use error::{CoreError, CoreResult, ExitCode};
