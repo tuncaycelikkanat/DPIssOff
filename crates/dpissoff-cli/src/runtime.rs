@@ -488,12 +488,14 @@ fn verify_existing_base_dir(base_dir: &Path, expected_uid: u32) -> CoreResult<()
             "XDG_RUNTIME_DIR must have exact 0700 permissions".to_owned(),
         ));
     }
-    let overflow_uid = read_overflow_uid();
-    let ancestor_policy = fs::read_to_string("/proc/self/uid_map")
-        .map(|s| resolve_ancestor_trust_policy(&s, expected_uid, overflow_uid))
-        .unwrap_or(AncestorTrustPolicy {
-            unmapped_overflow_uid: None,
-        });
+    let uid_map = fs::read_to_string("/proc/self/uid_map").map_err(|_| {
+        CoreError::FilesystemSecurity("unable to inspect /proc/self/uid_map".to_owned())
+    })?;
+    if !validate_uid_map_for_user(&uid_map, expected_uid) {
+        return Err(CoreError::FilesystemSecurity(
+            "process /proc/self/uid_map is malformed or ambiguous for current user".to_owned(),
+        ));
+    }
 
     for ancestor in base_dir.ancestors().skip(1) {
         let anc_meta = fs::symlink_metadata(ancestor).map_err(|_| {
@@ -506,55 +508,20 @@ fn verify_existing_base_dir(base_dir: &Path, expected_uid: u32) -> CoreResult<()
                 "XDG_RUNTIME_DIR ancestor path must be a real directory, not a symlink".to_owned(),
             ));
         }
-        check_ancestor_trust(
-            anc_meta.uid(),
-            anc_meta.mode(),
-            expected_uid,
-            ancestor_policy,
-        )?;
+        check_ancestor_trust(anc_meta.uid(), anc_meta.mode(), expected_uid)?;
     }
     Ok(())
 }
 
-/// Ancestor-ownership trust policy derived from `/proc/self/uid_map`.
+/// Strictly validates `/proc/self/uid_map` for `expected_uid`.
 ///
-/// ## Verified Host Behavior vs. Unmapped-Root Namespace Assumption
-/// - **Verified host behavior:** On a standard multi-user host (or any userns where UID `0`
-///   is mapped), `unmapped_overflow_uid` is `None`. Ancestors must be owned by UID `0` or
-///   `expected_uid`, and `overflowuid` (typically `65534`) is unconditionally rejected.
-/// - **Unmapped-root namespace assumption:** In a rootless user namespace where UID `0` is
-///   unmapped, the Linux kernel projects *all* unmapped host UIDs (including host root `0`,
-///   as well as any other unmapped host user) to `/proc/sys/kernel/overflowuid`. Equality
-///   with `overflowuid` therefore **cannot** prove host-root ownership by itself. It is
-///   permitted for ancestors *only* when `/proc/self/uid_map` parses strictly without
-///   malformed/zero-length/overflowing entries, `0` is unmapped, `expected_uid` is mapped,
-///   `overflowuid` itself is unmapped (`!= 0`, `!= expected_uid`), and the ancestor passes
-///   directory/non-symlink and non-writable-without-sticky mode checks. `base_dir` itself
-///   must always be owned by `expected_uid` with exact `0700` mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AncestorTrustPolicy {
-    unmapped_overflow_uid: Option<u32>,
-}
-
-/// Strictly parses `/proc/self/uid_map` and resolves [`AncestorTrustPolicy`].
-///
-/// Fails closed (`unmapped_overflow_uid: None`) on empty maps, malformed lines, non-numeric
-/// fields, zero-length mappings, `u32` range overflows, unmapped `expected_uid`, mapped
-/// `0`, or when `overflow_uid` itself is mapped in `uid_map`.
-fn resolve_ancestor_trust_policy(
-    uid_map: &str,
-    expected_uid: u32,
-    overflow_uid: Option<u32>,
-) -> AncestorTrustPolicy {
-    const FAIL_CLOSED: AncestorTrustPolicy = AncestorTrustPolicy {
-        unmapped_overflow_uid: None,
-    };
+/// Rejects (`false`) empty maps, malformed lines, non-numeric fields, zero-length
+/// mappings, `u32` range overflows, and maps where `expected_uid` is not covered.
+fn validate_uid_map_for_user(uid_map: &str, expected_uid: u32) -> bool {
     const MAX_UID_SPACE: u64 = (u32::MAX as u64) + 1;
 
     let mut any_entry = false;
-    let mut root_mapped = false;
     let mut expected_uid_mapped = false;
-    let mut overflow_mapped = false;
 
     for line in uid_map.lines() {
         if line.trim().is_empty() {
@@ -563,68 +530,43 @@ fn resolve_ancestor_trust_policy(
         let mut parts = line.split_whitespace();
         let (Some(inside), Some(outside), Some(len)) = (parts.next(), parts.next(), parts.next())
         else {
-            return FAIL_CLOSED;
+            return false;
         };
         if parts.next().is_some() {
-            return FAIL_CLOSED;
+            return false;
         }
         let (Ok(inside_uid), Ok(outside_uid), Ok(range_len)) = (
             inside.parse::<u32>(),
             outside.parse::<u32>(),
             len.parse::<u32>(),
         ) else {
-            return FAIL_CLOSED;
+            return false;
         };
         if range_len == 0 {
-            return FAIL_CLOSED;
+            return false;
         }
         let inside_end = u64::from(inside_uid).saturating_add(u64::from(range_len));
         let outside_end = u64::from(outside_uid).saturating_add(u64::from(range_len));
         if inside_end > MAX_UID_SPACE || outside_end > MAX_UID_SPACE {
-            return FAIL_CLOSED;
+            return false;
         }
 
         any_entry = true;
         let inside_start = u64::from(inside_uid);
-        if inside_start == 0 {
-            root_mapped = true;
-        }
         let exp = u64::from(expected_uid);
         if exp >= inside_start && exp < inside_end {
             expected_uid_mapped = true;
         }
-        if let Some(ov) = overflow_uid {
-            let ov_u64 = u64::from(ov);
-            if ov_u64 >= inside_start && ov_u64 < inside_end {
-                overflow_mapped = true;
-            }
-        }
     }
 
-    if !any_entry || root_mapped || !expected_uid_mapped {
-        return FAIL_CLOSED;
-    }
-
-    match overflow_uid {
-        Some(ov) if ov != 0 && ov != expected_uid && !overflow_mapped => AncestorTrustPolicy {
-            unmapped_overflow_uid: Some(ov),
-        },
-        _ => FAIL_CLOSED,
-    }
+    any_entry && expected_uid_mapped
 }
 
-fn read_overflow_uid() -> Option<u32> {
-    fs::read_to_string("/proc/sys/kernel/overflowuid")
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-}
-
-fn check_ancestor_trust(
-    anc_uid: u32,
-    anc_mode: u32,
-    expected_uid: u32,
-    policy: AncestorTrustPolicy,
-) -> CoreResult<()> {
+/// Verifies ancestor directory ownership (`0` or `expected_uid`) and mode bits.
+///
+/// Ambiguous ownership states (including `overflowuid` in unmapped-root user namespaces,
+/// which conflates host root `0` with all other unmapped host UIDs) fail closed.
+fn check_ancestor_trust(anc_uid: u32, anc_mode: u32, expected_uid: u32) -> CoreResult<()> {
     let writable_by_group_or_other = (anc_mode & 0o022) != 0;
     let sticky = (anc_mode & 0o1000) != 0;
     if writable_by_group_or_other && !sticky {
@@ -632,10 +574,7 @@ fn check_ancestor_trust(
             "XDG_RUNTIME_DIR ancestor is group/world-writable without sticky bit".to_owned(),
         ));
     }
-    let is_owner_trusted = anc_uid == 0
-        || anc_uid == expected_uid
-        || matches!(policy.unmapped_overflow_uid, Some(ov) if anc_uid == ov);
-    if !is_owner_trusted {
+    if anc_uid != 0 && anc_uid != expected_uid {
         return Err(CoreError::FilesystemSecurity(
             "XDG_RUNTIME_DIR ancestor is owned by an untrusted UID".to_owned(),
         ));
@@ -824,16 +763,17 @@ mod tests {
     }
 
     #[test]
-    fn ancestor_trust_enforces_userns_root_mapping_and_group_write_bits() {
-        let host_policy =
-            resolve_ancestor_trust_policy("         0          0 4294967295\n", 1000, Some(65_534));
-        assert_eq!(host_policy.unmapped_overflow_uid, None);
+    fn ancestor_trust_enforces_strict_ownership_uid_map_and_group_write_bits() {
+        assert!(validate_uid_map_for_user(
+            "         0          0 4294967295\n",
+            1000
+        ));
+        assert!(validate_uid_map_for_user(
+            "      1000       1000          1\n",
+            1000
+        ));
 
-        let userns_policy =
-            resolve_ancestor_trust_policy("      1000       1000          1\n", 1000, Some(65_534));
-        assert_eq!(userns_policy.unmapped_overflow_uid, Some(65_534));
-
-        // Fail closed on empty, malformed, non-numeric, zero-length, overflowing, or ambiguous uid_maps.
+        // Fail closed on empty, malformed, non-numeric, zero-length, overflowing, or unmapped uid_maps.
         for bad_map in [
             "",
             "   \n\n",
@@ -847,49 +787,38 @@ mod tests {
             "1000 4294967295 2\n",
             // expected_uid (1000) is not mapped in this map -> ambiguous namespace state
             "2000 2000 1\n",
-            // overflow_uid (65534) is explicitly mapped -> must NOT be treated as unmapped root
-            "1000 1000 1\n65534 65534 1\n",
         ] {
-            assert_eq!(
-                resolve_ancestor_trust_policy(bad_map, 1000, Some(65_534)).unmapped_overflow_uid,
-                None,
-                "expected fail-closed policy for uid_map={bad_map:?}"
+            assert!(
+                !validate_uid_map_for_user(bad_map, 1000),
+                "expected fail-closed uid_map validation for {bad_map:?}"
             );
         }
 
-        // Unreadable or degenerate overflow_uid fails closed.
-        assert_eq!(
-            resolve_ancestor_trust_policy("1000 1000 1\n", 1000, None).unmapped_overflow_uid,
-            None
-        );
-        assert_eq!(
-            resolve_ancestor_trust_policy("1000 1000 1\n", 1000, Some(0)).unmapped_overflow_uid,
-            None
-        );
-        assert_eq!(
-            resolve_ancestor_trust_policy("1000 1000 1\n", 1000, Some(1000)).unmapped_overflow_uid,
-            None
-        );
+        // Ambiguous / untrusted UIDs (including overflowuid 65534) must always fail closed,
+        // even on sticky or 0755 directories.
+        for untrusted_uid in [65_534_u32, 1001, 2000] {
+            for mode in [0o755_u32, 0o1777] {
+                assert!(matches!(
+                    check_ancestor_trust(untrusted_uid, mode, 1000),
+                    Err(CoreError::FilesystemSecurity(_))
+                ));
+            }
+        }
 
-        // Standard mapped-root host: UID 65534 (nobody) is untrusted on ancestors.
+        // Root (0) and expected_uid are trusted only when not group/world-writable without sticky bit.
+        assert!(check_ancestor_trust(0, 0o755, 1000).is_ok());
+        assert!(check_ancestor_trust(0, 0o1777, 1000).is_ok());
+        assert!(check_ancestor_trust(1000, 0o700, 1000).is_ok());
+        assert!(check_ancestor_trust(1000, 0o1775, 1000).is_ok());
+
+        // Group/world-writable without sticky bit must always be rejected.
         assert!(matches!(
-            check_ancestor_trust(65_534, 0o1777, 1000, host_policy),
+            check_ancestor_trust(0, 0o0777, 1000),
             Err(CoreError::FilesystemSecurity(_))
         ));
-        assert!(check_ancestor_trust(0, 0o755, 1000, host_policy).is_ok());
-
-        // Unmapped-root userns: overflow UID allowed only when policy permits it AND sticky if writable.
-        assert!(check_ancestor_trust(65_534, 0o1777, 1000, userns_policy).is_ok());
         assert!(matches!(
-            check_ancestor_trust(65_534, 0o0777, 1000, userns_policy),
+            check_ancestor_trust(1000, 0o0775, 1000),
             Err(CoreError::FilesystemSecurity(_))
         ));
-
-        // Group-writable without sticky bit must always be rejected.
-        assert!(matches!(
-            check_ancestor_trust(1000, 0o0775, 1000, host_policy),
-            Err(CoreError::FilesystemSecurity(_))
-        ));
-        assert!(check_ancestor_trust(1000, 0o1775, 1000, host_policy).is_ok());
     }
 }
