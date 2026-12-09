@@ -7,7 +7,13 @@
 //!   exact byte span, `supported_versions` (`0x002B`), and ECH (`0xFE0D`) presence.
 //! - Multi-record fragmented ClientHello records are explicitly classified as
 //!   [`ProtocolError::Unsupported`].
+//! - Trailing bytes after the complete `ClientHello` record (within [`MAX_TLS_INSPECT_BYTES`])
+//!   are left unconsumed at `&input[consumed..]`.
 //! - **Zero TLS termination, decryption, MITM, or packet mutation.**
+//!
+//! > Note: High fuzz iteration counts on an empty corpus do not establish structural
+//! > coverage of nested TLS extensions; offline deterministic fixture and mutation tests
+//! > are required alongside seeded fuzzing.
 
 use std::net::Ipv4Addr;
 

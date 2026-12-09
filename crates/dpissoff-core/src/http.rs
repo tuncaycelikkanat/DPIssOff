@@ -1,13 +1,33 @@
 //! Bounded, read-only HTTP/1.x request-line and `Host` header parser
 //! (`REQ-V2-F06`, `TEST-V2-U02`).
 //!
-//! Supported scope:
-//! - HTTP/1.0 and HTTP/1.1 request heads terminated by `\r\n\r\n` within `16 KiB`.
-//! - Extracts method, request-target, version, validated `Host` (+ optional non-zero port)
-//!   with exact [`ByteSpan`], header count, and `header_end_offset`.
-//! - HTTP/2 cleartext connection preface and `HTTP/2.0`/`HTTP/0.9` versions are classified
-//!   explicitly as [`ProtocolError::Unsupported`].
-//! - **Does not parse request bodies or mutate headers/bytes.**
+//! ## Structural Inspection vs. Full HTTP Validation
+//! - This module performs **structural request-head inspection** only, up to the
+//!   terminating `\r\n\r\n` sequence within [`MAX_HTTP_INSPECT_BYTES`] (`16 KiB`).
+//! - It extracts `method`, `request-target`, `HttpVersion` (`HTTP/1.0` or `HTTP/1.1`),
+//!   validated `Host` (`+ optional non-zero port`) with exact [`ByteSpan`], `header_count`,
+//!   and `header_end_offset`.
+//! - It does **not** perform full RFC 9110/9112 HTTP message validation: `Content-Length`,
+//!   `Transfer-Encoding` (chunked framing), message bodies, trailers, URI/request-target
+//!   form semantics, and cross-header semantic consistency are uninspected. Bytes at
+//!   `&input[consumed..]` are untouched.
+//!
+//! ## Security & Trust Boundary
+//! - **Untrusted observational metadata:** [`HttpRequestHead`] and [`HttpHost`] are
+//!   derived from untrusted client bytes. A syntactically valid `Host` or `target`
+//!   **must never** be treated as an authorization, routing, or destination-trust
+//!   decision, and does not replace SSRF filtering, `ports` allowlist enforcement, or
+//!   single-resolution DNS rebinding protection (`REQ-V2-S03`).
+//! - `HttpHost` may validly contain an IPv4 or IPv6 literal (including loopback/private
+//!   addresses); callers must validate resolved destinations independently.
+//!
+//! ## Unsupported Semantics & Limitations
+//! - HTTP/0.9, HTTP/2 (including the `PRI * HTTP/2.0` cleartext preface), and HTTP/3 are
+//!   classified explicitly as [`ProtocolError::Unsupported`].
+//! - `obs-fold`, bare LF, bare CR, NUL, and control characters in header values are
+//!   rejected; `obs-text` (`0x80..=0xFF`) is permitted in non-`Host` header values.
+//! - Request smuggling / body-framing discrepancies are outside this head-only,
+//!   read-only parser's scope; it never mutates headers or forwards based on framing.
 
 use std::net::Ipv6Addr;
 
@@ -47,6 +67,9 @@ impl HttpVersion {
 }
 
 /// Validated `Host` header target (`host[:port]`) and its wire byte span.
+///
+/// Observational metadata only: a valid `HttpHost` does **not** imply destination trust,
+/// SSRF safety, or policy authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpHost {
     host: String,
@@ -124,6 +147,10 @@ impl HttpRequestHead {
 }
 
 /// Structurally parses an HTTP/1.x request head within [`MAX_HTTP_INSPECT_BYTES`].
+///
+/// Inspects only up to `\r\n\r\n`, returning `ParseStatus::Incomplete { needed_hint: None }`
+/// when the delimiter has not yet arrived. Parsed metadata is untrusted observational
+/// data and must not be used directly for authorization or destination-trust decisions.
 pub fn parse_http_request(input: &[u8]) -> Result<ParseStatus<HttpRequestHead>, ProtocolError> {
     if input.len() > MAX_HTTP_INSPECT_BYTES {
         return Err(ProtocolError::InputTooLarge {
