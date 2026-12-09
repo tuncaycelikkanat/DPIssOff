@@ -51,7 +51,7 @@ dpissoff/
 │           ├── resolver.rs     # getaddrinfo + Semaphore(16) + post-DNS SSRF doğrulama
 │           ├── doctor.rs       # Salt-okunur ortam tanılama + --redact
 │           ├── log.rs          # Gizlilik korumalı tracing + DEBUG uyarısı + --redact
-│           └── sys/            # TEK unsafe izni olan modül (her blokta // SAFETY:)
+│           └── sys/            # Linux syscall adaptörleri (rustix güvenli API; her iki crate'te #![forbid(unsafe_code)])
 │               ├── mod.rs
 │               ├── sock_diag.rs # NETLINK_SOCK_DIAG peer UID + /proc/net/tcp{,6} fallback
 │               ├── sockopt.rs   # TCP_NODELAY (opsiyonel TCP_MAXSEG)
@@ -92,7 +92,7 @@ flowchart BT
 ```
 
 - **Katı Kural:** `dpissoff-core` hiçbir zaman `tokio`, `std::net`, `std::fs`, `libc` veya `rustix` içeremez.
-- **`unsafe` Politikası:** `unsafe` blokları yalnızca `crates/dpissoff-cli/src/sys/` altında (`NETLINK_SOCK_DIAG`, `setsockopt`, `pidfd_open`, `geteuid`/`getrlimit`) bulunabilir; her blok hemen üzerinde `// SAFETY: ...` açıklaması taşır.
+- **`unsafe` Politikası:** Hem `dpissoff-core` hem `dpissoff-cli` üzerinde `#![forbid(unsafe_code)]` korunur. `crates/dpissoff-cli/src/sys/` altındaki Linux syscall adaptörleri (`NETLINK_SOCK_DIAG`, `pidfd_open`, `getrlimit`, opsiyonel `setsockopt`) proje kaynak kodundaki doğrudan `unsafe` ihtiyacını azaltmak için `rustix`'in güvenli API'lerini tercih eder; bu tercih bağımlılıkların kendi içlerinde `unsafe` içermediği garantisini vermez. `rustix` uyumsuz çıkarsa `libc` / `unsafe` seçeneğine otomatik geçiş yapılmaz; tam MSRV (`1.85.0`) ve `deny.toml` uyumluluğu M3 Part 2 bağımlılık entegrasyonunda doğrulanacaktır.
 
 ---
 
@@ -106,7 +106,7 @@ flowchart BT
 | **`dpissoff-cli::proxy/resolver`** | Ephemeral `:0` loopback dinleyici, `sock_diag` UID doğrulaması, tek-çözümleme DNS + SSRF reddi, kota yönetimi. | Cross-UID reddi (`REQ-V2-S02`) ve SSRF/DNS rebinding önleme (`REQ-V2-S03`). | `dpissoff-core`, `tokio`, `sys::sock_diag`. | Localhost/multi-UID & SSRF entegrasyon testleri. | Oturum süresi boyunca. | `sock_diag` hatasında **fail-closed**; SSRF'te `0x02`; DNS hatasında `0x04`. |
 | **`dpissoff-cli::executor`** | `tokio::select!` ilk veri okuma, `tlsrec`/`split` yazma, `copy_bidirectional` ve timeout yönetimi. | Sabit `16 KiB` tampon + `drop()`, `half_close`/`idle` timeout ile FD sızıntısı önleme. | `dpissoff-core`, `tokio`, `sys::sockopt`. | `TEST-V2-I02`, `TEST-V2-I03`, `TEST-V2-E01`. | Bağlantı başına tokio task'ı. | Parse/timeout hatasında **fail-open** relay; soket I/O hatasında temiz kapatma. |
 | **`dpissoff-cli::session/doctor`** | `$XDG_RUNTIME_DIR/dpissoff/sessions/*.json` yazma/budama (`0600`), `stop`, `status`, salt-okunur `doctor`. | `0700`/`0600` izinleri + PID+start-time eşleşmesiyle PID reuse koruması (`REQ-V2-I03`). | `sys::pidfd`, `serde_json`. | `TEST-V2-R01..R05`, `TEST-V2-I07`. | Kalıcı olmayan runtime oturum ömrü. | Stale dosyayı güvenle siler; uyumsuzlukta sahte `SIGTERM` atmaz. |
-| **`dpissoff-cli::sys`** | `NETLINK_SOCK_DIAG`, `/proc/net/tcp{,6}`, `pidfd_open`, `setsockopt` Linux FFI/syscall adaptörleri. | Tüm `unsafe` çağrıları tek yerde izole eder. | `libc` veya `rustix` (yalnız tek crate). | Unit + entegrasyon + `EXP-01`/`POC-07`. | Çağrı süresince / `OwnedFd` ömrü. | Hata (`Errno`) döndürür; `sock_diag` hatası üstte fail-closed uygulanır. |
+| **`dpissoff-cli::sys`** | `NETLINK_SOCK_DIAG`, `/proc/net/tcp{,6}`, `pidfd_open`, `getrlimit`, opsiyonel `setsockopt` Linux syscall adaptörleri. | Her iki crate'te `#![forbid(unsafe_code)]` korunur; doğrudan `unsafe` ihtiyacını azaltmak için `rustix` güvenli API kullanılır (bağımlılık içi `unsafe` yokluğu garanti edilmez). | `rustix` (tercih edilen tek crate; uyumsuzlukta otomatik `libc` geçişi yok; MSRV/`deny` doğrulaması M3 Part 2'de). | Unit + entegrasyon + `EXP-01`/`POC-07`. | Çağrı süresince / `OwnedFd` ömrü. | Hata (`Errno`) döndürür; `sock_diag` hatası üstte fail-closed uygulanır. |
 
 ---
 
