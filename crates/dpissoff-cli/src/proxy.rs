@@ -1,30 +1,41 @@
-//! Bounded local proxy admission, quota pool, and protocol lifecycle foundation
+//! Bounded local proxy admission, quota pool, and loopback listener lifecycle
 //! (`REQ-V2-S02`, `REQ-V2-S03`, `REQ-V2-S06`, `docs/REPOSITORY_STRUCTURE.md`).
 //!
 //! Coordinates:
-//! - Loopback-only bind address enforcement (`127.0.0.1` or `::1`),
+//! - Loopback-only TCP listener binding (`127.0.0.1` or `::1`, ephemeral port `:0`),
 //! - `RLIMIT_NOFILE`-reconciled connection and pending-handshake RAII permit quotas,
-//! - Fail-closed cross-user peer UID verification before handshake evaluation,
-//! - Bounded SOCKS5 greeting/request parsing (`<= 257` / `<= 262` bytes) and SSRF-validated
-//!   target resolution.
+//! - Fail-closed cross-user peer UID verification before any SOCKS5 bytes are sent,
+//! - Bounded SOCKS5 greeting/request framing (`<= 257` / `<= 262` bytes), handshake timeout,
+//!   SSRF-validated target resolution, and graceful shutdown draining active tasks.
 //!
-//! **Implementation status:** Live `TcpListener` binding, live `NETLINK_SOCK_DIAG` queries,
-//! and bidirectional payload forwarding (`executor.rs`) are **not** wired in this offline
-//! foundation. Multi-user cross-UID enforcement remains subject to `TEST-V2-S02-VM`.
+//! **Implementation status:** Bidirectional relay and desync execution (`executor.rs`) are
+//! **not** wired yet; validated upstream targets reply honestly with RFC 1928 `0x01`
+//! (`GeneralFailure`) without opening external connections. Multi-user cross-UID enforcement
+//! remains subject to the mandatory Alpha gate `TEST-V2-S02-VM`.
 
 use std::error::Error;
 use std::fmt;
+use std::future::{Future, poll_fn};
 use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
 
 use dpissoff_core::access::AccessDenial;
 use dpissoff_core::protocol::{ParseStatus, ProtocolError};
 use dpissoff_core::resource::{
     MAX_PENDING_HANDSHAKES, NofileAdjustment, ResourceBudget, TimeoutBudget,
 };
-use dpissoff_core::socks5::{Socks5ReplyCode, parse_greeting, parse_request};
+use dpissoff_core::socks5::{
+    AUTH_METHOD_NO_ACCEPTABLE, MAX_SOCKS5_GREETING_BYTES, MAX_SOCKS5_REQUEST_BYTES, SOCKS5_VERSION,
+    Socks5ReplyCode, parse_greeting, parse_request,
+};
 use rustix::process::{Resource, getrlimit};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 
 use crate::resolver::{BoundedResolver, DnsLookupBackend, ResolverError};
 use crate::sys::sock_diag::{LocalPeerAuthorizer, PeerUidProvider};
@@ -34,6 +45,8 @@ use crate::sys::sock_diag::{LocalPeerAuthorizer, PeerUidProvider};
 pub enum ProxyError {
     /// Listener bind address was not a loopback IP (`REQ-V2-S02`).
     NonLoopbackBindForbidden,
+    /// Ephemeral loopback `TcpListener` binding failed.
+    BindFailed,
     /// `RLIMIT_NOFILE` or configuration limits cannot satisfy minimum FD safety headroom.
     ResourceBudgetExceeded,
     /// Active session connection quota (`effective_max_connections`) is saturated.
@@ -55,8 +68,8 @@ pub enum ProxyError {
 impl ProxyError {
     /// Maps post-handshake rejections to RFC 1928 SOCKS5 reply bytes when applicable.
     ///
-    /// Pre-bind errors (`NonLoopbackBindForbidden`, `ResourceBudgetExceeded`) and pre-SOCKS5
-    /// cross-user rejections (`AccessDenied`) return `None` because no SOCKS5 reply is sent.
+    /// Pre-bind errors (`NonLoopbackBindForbidden`, `BindFailed`, `ResourceBudgetExceeded`)
+    /// and pre-SOCKS5 cross-user rejections (`AccessDenied`) return `None`.
     #[must_use]
     pub const fn socks5_reply_code(self) -> Option<Socks5ReplyCode> {
         match self {
@@ -67,6 +80,7 @@ impl ProxyError {
             | Self::HandshakeQuotaExhausted
             | Self::ProtocolRejected => Some(Socks5ReplyCode::GeneralFailure),
             Self::NonLoopbackBindForbidden
+            | Self::BindFailed
             | Self::ResourceBudgetExceeded
             | Self::AccessDenied(_) => None,
         }
@@ -79,6 +93,7 @@ impl fmt::Display for ProxyError {
             Self::NonLoopbackBindForbidden => {
                 f.write_str("proxy bind address must be loopback-only")
             }
+            Self::BindFailed => f.write_str("failed to bind local loopback proxy listener"),
             Self::ResourceBudgetExceeded => {
                 f.write_str("proxy resource budget exceeds RLIMIT_NOFILE safety limits")
             }
@@ -94,6 +109,28 @@ impl fmt::Display for ProxyError {
 }
 
 impl Error for ProxyError {}
+
+/// Encodes a canonical RFC 1928 SOCKS5 reply packet (`VER, REP, RSV=0, ATYP, BND.ADDR, BND.PORT`).
+#[must_use]
+pub fn encode_socks5_reply(code: Socks5ReplyCode, bind_addr: SocketAddr) -> Vec<u8> {
+    let mut reply = Vec::with_capacity(22);
+    reply.push(SOCKS5_VERSION);
+    reply.push(code.as_byte());
+    reply.push(0x00);
+    match bind_addr {
+        SocketAddr::V4(v4) => {
+            reply.push(0x01);
+            reply.extend_from_slice(&v4.ip().octets());
+            reply.extend_from_slice(&v4.port().to_be_bytes());
+        }
+        SocketAddr::V6(v6) => {
+            reply.push(0x04);
+            reply.extend_from_slice(&v6.ip().octets());
+            reply.extend_from_slice(&v6.port().to_be_bytes());
+        }
+    }
+    reply
+}
 
 /// Validated, loopback-only local proxy configuration and `RLIMIT_NOFILE`-adjusted budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,6 +365,225 @@ impl<P: PeerUidProvider, B: DnsLookupBackend> ProxyAdmissionController<P, B> {
     }
 }
 
+/// Ephemeral loopback TCP proxy listener enforcing peer UID access control, bounded
+/// connection/handshake/DNS quotas, SOCKS5/SSRF validation, and graceful task shutdown.
+///
+/// Upstream relay (`executor.rs`) is not wired yet; validated requests close honestly with
+/// RFC 1928 `0x01` (`GeneralFailure`) without opening external connections.
+pub struct LocalLoopbackProxy<P, B> {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    controller: Arc<ProxyAdmissionController<P, B>>,
+}
+
+impl<P, B> LocalLoopbackProxy<P, B>
+where
+    P: PeerUidProvider + Send + Sync + 'static,
+    B: DnsLookupBackend + 'static,
+{
+    /// Binds an ephemeral loopback listener (`127.0.0.1:0` or `[::1]:0`) using `controller`.
+    pub async fn bind_ephemeral(
+        controller: ProxyAdmissionController<P, B>,
+    ) -> Result<Self, ProxyError> {
+        let bind_ip = controller.config().bind_ip();
+        if !bind_ip.is_loopback() {
+            return Err(ProxyError::NonLoopbackBindForbidden);
+        }
+        let listener = TcpListener::bind(SocketAddr::new(bind_ip, 0))
+            .await
+            .map_err(|_| ProxyError::BindFailed)?;
+        let local_addr = listener.local_addr().map_err(|_| ProxyError::BindFailed)?;
+        if !local_addr.ip().is_loopback() {
+            return Err(ProxyError::NonLoopbackBindForbidden);
+        }
+        Ok(Self {
+            listener,
+            local_addr,
+            controller: Arc::new(controller),
+        })
+    }
+
+    /// Bound ephemeral loopback listener address.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Shared admission, quota, and resolver controller.
+    #[must_use]
+    pub fn controller(&self) -> &Arc<ProxyAdmissionController<P, B>> {
+        &self.controller
+    }
+
+    /// Runs the bounded accept loop until `shutdown` resolves, then aborts and drains
+    /// all in-flight connection tasks so every permit is cleanly released.
+    pub async fn serve_until<F>(self, shutdown: F) -> Result<(), ProxyError>
+    where
+        F: Future<Output = ()>,
+    {
+        enum LoopEvent {
+            Accepted(std::io::Result<(TcpStream, SocketAddr)>),
+            Shutdown,
+        }
+
+        let mut shutdown = pin!(shutdown);
+        let mut tasks = JoinSet::new();
+
+        loop {
+            while tasks.try_join_next().is_some() {}
+
+            let event = {
+                let mut accept_fut = pin!(self.listener.accept());
+                poll_fn(|cx| {
+                    if shutdown.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(LoopEvent::Shutdown);
+                    }
+                    if let Poll::Ready(res) = accept_fut.as_mut().poll(cx) {
+                        return Poll::Ready(LoopEvent::Accepted(res));
+                    }
+                    Poll::Pending
+                })
+                .await
+            };
+
+            match event {
+                LoopEvent::Shutdown => break,
+                LoopEvent::Accepted(Ok((stream, remote_addr))) => {
+                    let Ok((conn_permit, hs_permit)) = self
+                        .controller
+                        .admit_connection(self.local_addr, remote_addr)
+                    else {
+                        drop(stream);
+                        continue;
+                    };
+                    let controller = Arc::clone(&self.controller);
+                    let local_addr = self.local_addr;
+                    tasks.spawn(async move {
+                        handle_socks5_handshake(
+                            stream,
+                            local_addr,
+                            controller,
+                            conn_permit,
+                            hs_permit,
+                        )
+                        .await;
+                    });
+                }
+                LoopEvent::Accepted(Err(_)) => continue,
+            }
+        }
+
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        Ok(())
+    }
+}
+
+async fn handle_socks5_handshake<P, B>(
+    mut stream: TcpStream,
+    local_addr: SocketAddr,
+    controller: Arc<ProxyAdmissionController<P, B>>,
+    _conn_permit: ConnectionPermit,
+    _hs_permit: HandshakePermit,
+) where
+    P: PeerUidProvider + Send + Sync + 'static,
+    B: DnsLookupBackend + 'static,
+{
+    let handshake_timeout =
+        Duration::from_millis(controller.config().timeouts().socks5_handshake_ms());
+    let _ = tokio::time::timeout(handshake_timeout, async {
+        // Phase 1: Bounded SOCKS5 greeting (`<= 257` bytes).
+        let mut greet_buf = [0_u8; MAX_SOCKS5_GREETING_BYTES];
+        let mut greet_len = 0_usize;
+
+        let (selected_method, pipelined_start) = loop {
+            match parse_greeting(&greet_buf[..greet_len]) {
+                Ok(ParseStatus::Complete { value, consumed }) => {
+                    break (value.selected_method(), consumed);
+                }
+                Ok(ParseStatus::Incomplete { .. }) => {
+                    if greet_len == MAX_SOCKS5_GREETING_BYTES {
+                        return;
+                    }
+                    let Ok(n) = stream.read(&mut greet_buf[greet_len..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    greet_len += n;
+                }
+                Err(_) => return,
+            }
+        };
+
+        if stream
+            .write_all(&[SOCKS5_VERSION, selected_method])
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if selected_method == AUTH_METHOD_NO_ACCEPTABLE {
+            let _ = stream.shutdown().await;
+            return;
+        }
+
+        // Phase 2: Bounded SOCKS5 request (`<= 262` bytes), preserving pipelined trailing bytes.
+        let mut req_buf = [0_u8; MAX_SOCKS5_REQUEST_BYTES];
+        let mut req_len = greet_len.saturating_sub(pipelined_start);
+        if req_len > 0 {
+            req_buf[..req_len].copy_from_slice(&greet_buf[pipelined_start..greet_len]);
+        }
+
+        loop {
+            match parse_request(&req_buf[..req_len]) {
+                Ok(ParseStatus::Complete { .. }) | Err(ProtocolError::Unsupported { .. }) => {
+                    break;
+                }
+                Ok(ParseStatus::Incomplete { .. }) => {
+                    if req_len == MAX_SOCKS5_REQUEST_BYTES {
+                        let reply =
+                            encode_socks5_reply(Socks5ReplyCode::GeneralFailure, local_addr);
+                        let _ = stream.write_all(&reply).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                    let Ok(n) = stream.read(&mut req_buf[req_len..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req_len += n;
+                }
+                Err(_) => {
+                    let reply = encode_socks5_reply(Socks5ReplyCode::GeneralFailure, local_addr);
+                    let _ = stream.write_all(&reply).await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+            }
+        }
+
+        // Phase 3: Evaluate parsed SOCKS5 request + SSRF/DNS policy; upstream relay (`executor.rs`)
+        // is deferred, so even valid targets reply honestly with `0x01` without dialing out.
+        let reply_code = match controller
+            .evaluate_socks5_request(&req_buf[..req_len])
+            .await
+        {
+            Ok(_verified_target) => Socks5ReplyCode::GeneralFailure,
+            Err(err) => err
+                .socks5_reply_code()
+                .unwrap_or(Socks5ReplyCode::GeneralFailure),
+        };
+        let reply = encode_socks5_reply(reply_code, local_addr);
+        let _ = stream.write_all(&reply).await;
+        let _ = stream.shutdown().await;
+    })
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
@@ -553,6 +809,7 @@ mod tests {
 
         for err in [
             ProxyError::NonLoopbackBindForbidden,
+            ProxyError::BindFailed,
             ProxyError::ResourceBudgetExceeded,
             ProxyError::ConnectionQuotaExhausted,
             ProxyError::HandshakeQuotaExhausted,
