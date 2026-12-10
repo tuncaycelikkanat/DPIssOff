@@ -30,6 +30,7 @@ fn temp_test_dir(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
         fs::remove_dir_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
     Ok(dir)
 }
 
@@ -129,11 +130,7 @@ fn non_utf8_argument_is_rejected_safely() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn unimplemented_subcommands_fail_honestly_on_stderr() -> Result<(), Box<dyn Error>> {
-    for (args, expected) in [
-        (vec!["run"], "run"),
-        (vec!["stop"], "stop"),
-        (vec!["profile", "list"], "profile"),
-    ] {
+    for (args, expected) in [(vec!["run"], "run"), (vec!["stop"], "stop")] {
         let out = run_cli(&args)?;
         assert_eq!(out.status.code(), Some(1));
         assert!(out.stdout.is_empty());
@@ -237,5 +234,148 @@ fn doctor_and_status_behave_honestly_and_enforce_redaction_and_no_tmp_fallback()
     let status_stderr = String::from_utf8(out_status.stderr)?;
     assert!(status_stderr.contains("XDG_RUNTIME_DIR is not set"));
 
+    Ok(())
+}
+
+#[test]
+fn profile_management_subcommands_enforce_lifecycle_and_safety() -> Result<(), Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_dpissoff");
+    let cfg_home = temp_test_dir("profile-mgmt")?;
+    let profiles_dir = cfg_home.join("dpissoff").join("profiles");
+
+    // 1. Empty `profile list --json` returns empty list cleanly (`exit 0`).
+    let out_empty = Command::new(bin)
+        .args(["profile", "list", "--json"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()?;
+    assert_eq!(out_empty.status.code(), Some(0));
+    assert!(out_empty.stderr.is_empty());
+    let empty_stdout = String::from_utf8(out_empty.stdout)?;
+    assert!(empty_stdout.contains("\"profiles\": []"));
+
+    // 2. `profile new` creates a valid `0600` TOML profile atomically.
+    let out_new = Command::new(bin)
+        .args([
+            "profile",
+            "new",
+            "demo",
+            "--exec",
+            "/usr/bin/true",
+            "--domain",
+            "example.com",
+            "--strategy",
+            "tlsrec:sni",
+            "--port",
+            "443",
+        ])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()?;
+    assert_eq!(out_new.status.code(), Some(0));
+    assert!(out_new.stderr.is_empty());
+    let new_stdout = String::from_utf8(out_new.stdout)?;
+    assert!(new_stdout.contains("profile 'demo' created"));
+
+    let stored_path = profiles_dir.join("demo.toml");
+    let meta = fs::symlink_metadata(&stored_path)?;
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+    // 3. Duplicate `profile new` fails (`exit 6` = SessionAlreadyExists) without overwriting.
+    let out_dup = Command::new(bin)
+        .args(["profile", "new", "demo", "--exec", "/usr/bin/false"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()?;
+    assert_eq!(out_dup.status.code(), Some(6));
+    assert!(out_dup.stdout.is_empty());
+    let stored_contents = fs::read_to_string(&stored_path)?;
+    assert!(stored_contents.contains("/usr/bin/true"));
+    assert!(!stored_contents.contains("/usr/bin/false"));
+
+    // 4. `profile list --json` & `profile show demo --json` reflect stored profile.
+    let out_list = Command::new(bin)
+        .args(["profile", "list", "--json"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()?;
+    assert_eq!(out_list.status.code(), Some(0));
+    let list_stdout = String::from_utf8(out_list.stdout)?;
+    assert!(list_stdout.contains("\"name\": \"demo\""));
+    assert!(list_stdout.contains("\"valid\": true"));
+    assert!(list_stdout.contains("\"ports\": [443]"));
+
+    let out_show = Command::new(bin)
+        .args(["profile", "show", "demo", "--json"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()?;
+    assert_eq!(out_show.status.code(), Some(0));
+    let show_stdout = String::from_utf8(out_show.stdout)?;
+    assert!(show_stdout.contains("\"name\": \"demo\""));
+    assert!(show_stdout.contains("\"exec\": \"/usr/bin/true\""));
+    assert!(show_stdout.contains("\"tlsrec:sni\""));
+
+    // 5. `profile validate demo` resolves by stored profile name (`exit 0`).
+    let out_val = Command::new(bin)
+        .args(["profile", "validate", "demo"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()?;
+    assert_eq!(out_val.status.code(), Some(0));
+    let val_stdout = String::from_utf8(out_val.stdout)?;
+    assert!(val_stdout.contains("profile 'demo' valid"));
+
+    // 6. Invalid profile names are rejected without reflection or filesystem side effects.
+    for bad in ["BAD", "../evil"] {
+        let out_bad_rm = Command::new(bin)
+            .args(["profile", "rm", bad])
+            .env("XDG_CONFIG_HOME", &cfg_home)
+            .output()?;
+        assert_ne!(out_bad_rm.status.code(), Some(0));
+        assert!(out_bad_rm.stdout.is_empty());
+        let bad_stderr = String::from_utf8(out_bad_rm.stderr)?;
+        assert!(!bad_stderr.contains(bad));
+    }
+
+    // 7. `profile rm demo` removes the profile; subsequent `profile show` fails (`exit 5`).
+    let out_rm = Command::new(bin)
+        .args(["profile", "rm", "demo"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()?;
+    assert_eq!(out_rm.status.code(), Some(0));
+    let rm_stdout = String::from_utf8(out_rm.stdout)?;
+    assert!(rm_stdout.contains("profile 'demo' removed"));
+    assert!(!stored_path.exists());
+
+    let out_missing = Command::new(bin)
+        .args(["profile", "show", "demo"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()?;
+    assert_eq!(out_missing.status.code(), Some(5));
+
+    let _ = fs::remove_dir_all(&cfg_home);
+    Ok(())
+}
+
+#[test]
+fn config_validate_rejects_symlinks_and_fifos_without_blocking() -> Result<(), Box<dyn Error>> {
+    let dir = temp_test_dir("m6-f02")?;
+
+    // 1. Symlink to a valid TOML file must be rejected (`O_NOFOLLOW`, `exit 5`).
+    let target = dir.join("real-config.toml");
+    fs::write(&target, "version = 1\nbind_v4 = \"127.0.0.1\"\n")?;
+    fs::set_permissions(&target, Permissions::from_mode(0o600))?;
+    let link = dir.join("link-config.toml");
+    std::os::unix::fs::symlink(&target, &link)?;
+
+    let out_sym = run_cli(["config", "validate", &link.to_string_lossy()])?;
+    assert_eq!(out_sym.status.code(), Some(5));
+    assert!(out_sym.stdout.is_empty());
+
+    // 2. Named FIFO must fail immediately without blocking (`O_NONBLOCK` + `fstat`, `exit 5`).
+    let fifo = dir.join("trap.toml");
+    let mkfifo_status = Command::new("/usr/bin/mkfifo").arg(&fifo).status()?;
+    assert!(mkfifo_status.success());
+
+    let out_fifo = run_cli(["config", "validate", &fifo.to_string_lossy()])?;
+    assert_eq!(out_fifo.status.code(), Some(5));
+    assert!(out_fifo.stdout.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
