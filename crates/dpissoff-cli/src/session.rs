@@ -1,6 +1,7 @@
 //! Process-bound session lifecycle coordination, stale pruning, and RAII session guards
 //! (`REQ-V2-F04`, `REQ-V2-F10`, `REQ-V2-I03`, `T-V2-4.2`).
 
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,7 +11,8 @@ use dpissoff_core::{CoreError, CoreResult};
 
 use crate::runtime::SessionStorage;
 use crate::sys::pidfd::{
-    ProcessInspector, ProcessOpenOutcome, ProcessSignal, SignalError, SignallableProcess,
+    ControlledChildGuard, ProcessInspector, ProcessOpenOutcome, ProcessSignal, SignalError,
+    SignallableProcess,
 };
 
 const KILL_CONFIRM_MIN_WAIT: Duration = Duration::from_millis(50);
@@ -359,6 +361,12 @@ impl<S: SessionStorage> ManagedSession<S> {
         Ok(())
     }
 
+    /// Returns `true` if this guard will attempt cleanup when dropped.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
     /// Explicitly removes the session record if still owned by this session's identity and
     /// disarms the `Drop` guard.
     pub fn finish(mut self) -> CoreResult<()> {
@@ -368,6 +376,34 @@ impl<S: SessionStorage> ManagedSession<S> {
             self.metadata.dpissoff_identity(),
         )?;
         Ok(())
+    }
+
+    /// Disarms the `Drop` guard **without** deleting the persisted session metadata,
+    /// preserving visibility when a paired child process failed to terminate cleanly.
+    #[must_use]
+    pub fn retain_metadata(mut self) -> SessionMetadata {
+        self.active = false;
+        self.metadata.clone()
+    }
+
+    /// Terminates and reaps `child` before removing the persisted session record.
+    /// If child termination or reaping fails, disarms `Drop` via [`Self::retain_metadata`]
+    /// so stale/live child ownership metadata is preserved instead of falsely wiped.
+    pub fn finish_with_child(
+        self,
+        child: &mut ControlledChildGuard,
+        grace: Duration,
+    ) -> CoreResult<ExitStatus> {
+        match child.terminate_gracefully(grace) {
+            Ok(status) => {
+                self.finish()?;
+                Ok(status)
+            }
+            Err(err) => {
+                let _retained = self.retain_metadata();
+                Err(err)
+            }
+        }
     }
 }
 
@@ -923,6 +959,42 @@ mod tests {
         assert_eq!(
             storage.read_session_if_exists(victim.session_id())?,
             Some(victim)
+        );
+
+        // `retain_metadata` preserves persisted record across Drop; `finish_with_child`
+        // preserves metadata on failed termination and removes it on successful termination.
+        let retained_meta = sample_meta("dddddddd", 300, 3000, 301, 3001)?;
+        storage.insert_valid(retained_meta.clone())?;
+        let retain_guard = ManagedSession::new(Arc::clone(&storage), retained_meta.clone());
+        assert!(retain_guard.is_active());
+        let out_meta = retain_guard.retain_metadata();
+        assert_eq!(out_meta, retained_meta);
+        assert_eq!(
+            storage.read_session_if_exists(retained_meta.session_id())?,
+            Some(retained_meta)
+        );
+
+        // Stubborn session refusing SIGTERM and SIGKILL must return `Unverifiable` and keep record.
+        let unkillable = sample_meta("eeeeeeee", 444, 4444, 445, 4445)?;
+        storage.insert_valid(unkillable.clone())?;
+        let mock_proc2 = Arc::new(MockInspector::new());
+        mock_proc2.set_state(
+            unkillable.dpissoff_identity(),
+            MockProcState {
+                verification: ProcessVerification::Alive,
+                exit_on_term: false,
+                exit_on_kill: false,
+            },
+        )?;
+        let mgr2 = SessionManager::new(Arc::clone(&storage), ArcMockInspector(mock_proc2));
+        assert_eq!(
+            mgr2.terminate_session(unkillable.session_id(), Duration::from_millis(10), true)?,
+            TerminateOutcome::Unverifiable
+        );
+        assert!(
+            storage
+                .read_session_if_exists(unkillable.session_id())?
+                .is_some()
         );
 
         Ok(())

@@ -367,6 +367,12 @@ impl ControlledChildGuard {
         &self.handle
     }
 
+    /// Returns `true` once the child process exit status has been collected and reaped.
+    #[must_use]
+    pub const fn is_reaped(&self) -> bool {
+        self.child.is_none()
+    }
+
     /// Polls whether the child has already exited and been reaped.
     pub fn try_wait(&mut self) -> CoreResult<Option<ExitStatus>> {
         let Some(child) = self.child.as_mut() else {
@@ -657,6 +663,7 @@ mod tests {
         );
         assert!(matches!(res, Err(CoreError::RuntimeDirectory(_))));
         assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(slot.is_some());
 
         // Clean up the spawned child via `drop_child_with_signaler` failure path + real kill.
         if let Some(mut c) = slot.take() {
@@ -672,8 +679,33 @@ mod tests {
             let _ = reap_child_bounded(&mut c, Duration::from_millis(500));
         }
 
-        // 2. Short-lived child hitting `SignalError::ProcessExited` skips `grace` and reaps
-        //    within `kill_reap_timeout`.
+        // 2. Timeout waiting for `SIGKILL` reap also preserves `slot.is_some()` and fails honestly.
+        let unkilled = Command::new("/usr/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut slot_timeout = Some(unkilled);
+        let noop_sig = StubSignaler {
+            term_res: Ok(()),
+            kill_res: Ok(()),
+        };
+        let res_timeout = terminate_child_with_signaler(
+            &mut slot_timeout,
+            &noop_sig,
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+        );
+        assert!(matches!(res_timeout, Err(CoreError::RuntimeDirectory(_))));
+        assert!(slot_timeout.is_some());
+        if let Some(mut c) = slot_timeout.take() {
+            let _ = c.kill();
+            let _ = reap_child_bounded(&mut c, Duration::from_millis(500));
+        }
+
+        // 3. Short-lived child hitting `SignalError::ProcessExited` skips `grace` and reaps
+        //    within `kill_reap_timeout`, marking the child reaped.
         let short_child = Command::new("/usr/bin/sleep")
             .arg("0.03")
             .stdin(Stdio::null())
@@ -693,6 +725,7 @@ mod tests {
             Duration::from_millis(500),
         )?;
         assert!(status.success());
+        assert!(slot_done.is_none());
         assert!(started_exited.elapsed() < Duration::from_secs(1));
 
         Ok(())

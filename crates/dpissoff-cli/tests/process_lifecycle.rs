@@ -676,7 +676,47 @@ fn live_pidfd_controlled_child_lifecycle_and_simulated_pid_reuse() -> Result<(),
     // Reap zombie child via `terminate_gracefully` and verify it exited non-zero (SIGTERM).
     let exit_status = child.terminate_gracefully(Duration::from_millis(100))?;
     assert!(!exit_status.success());
+    assert!(child.is_reaped());
     assert_eq!(inspector.verify(child_id), ProcessVerification::Exited);
+
+    // 3. `finish_with_child` preserves metadata on failed termination and removes it on success.
+    let mut second_child =
+        ControlledChildGuard::spawn_absolute(Path::new("/usr/bin/sleep"), &["30"])?;
+    let second_id = second_child.identity();
+    let second_meta = make_session(
+        "f0f0f0f3",
+        second_id.pid(),
+        second_id.start_time_ticks(),
+        self_id.pid(),
+        self_id.start_time_ticks(),
+        44003,
+    )?;
+    storage.insert_valid(second_meta.clone())?;
+
+    // Calling `finish_with_child` with an already-reaped guard fails -> metadata retained.
+    let guard_fail = ManagedSession::new(Arc::clone(&storage), second_meta.clone());
+    assert!(
+        guard_fail
+            .finish_with_child(&mut child, Duration::from_millis(50))
+            .is_err()
+    );
+    assert_eq!(
+        storage.read_session_if_exists(second_meta.session_id())?,
+        Some(second_meta.clone())
+    );
+
+    // Calling `finish_with_child` on the live `second_child` terminates/reaps and cleans metadata.
+    let guard_ok = ManagedSession::new(Arc::clone(&storage), second_meta.clone());
+    let second_status =
+        guard_ok.finish_with_child(&mut second_child, Duration::from_millis(500))?;
+    assert!(!second_status.success());
+    assert!(second_child.is_reaped());
+    assert!(
+        storage
+            .read_session_if_exists(second_meta.session_id())?
+            .is_none()
+    );
+    assert_eq!(inspector.verify(second_id), ProcessVerification::Exited);
 
     Ok(())
 }
