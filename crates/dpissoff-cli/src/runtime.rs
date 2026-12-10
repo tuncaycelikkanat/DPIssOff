@@ -36,6 +36,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub const MAX_SESSION_ID_RESERVATION_ATTEMPTS: usize = 8;
 const LOCK_ACQUIRE_ATTEMPTS: usize = 100;
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
+const RECLAIM_STALE_COOLDOWN: Duration = Duration::from_millis(50);
 const MAX_LOCKFILE_BYTES: u64 = 64;
 
 /// Exact POSIX mode bits required on runtime directories (`0700`, no special bits).
@@ -529,68 +530,18 @@ impl RuntimeStore {
         Ok(ids)
     }
 
-    /// Prunes verified `0600` regular `.tmp-<session-id>-*.json` orphan files older than
-    /// `min_age`, refusing to unlink symlinks or files owned by other UIDs.
+    /// Prunes verified `0600` regular `.tmp-<session-id>-*.json` orphan files and dead-owner
+    /// orphaned `.lock-<session-id>.reclaim` files older than `min_age`, refusing to unlink
+    /// symlinks, live reclaim locks, or files owned by other UIDs.
     pub fn prune_orphaned_temp_files(&self, min_age: Duration) -> CoreResult<usize> {
         self.ensure_layout()?;
-        let entries = fs::read_dir(self.paths.sessions_dir()).map_err(|_| {
-            CoreError::FilesystemSecurity("failed to read runtime sessions directory".to_owned())
-        })?;
-        let now = SystemTime::now();
-        let mut pruned = 0_usize;
-
-        for entry_res in entries {
-            let entry = entry_res.map_err(|_| {
-                CoreError::FilesystemSecurity(
-                    "failed to iterate runtime sessions directory".to_owned(),
-                )
-            })?;
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            if !name.starts_with(".tmp-") || !name.ends_with(".json") {
-                continue;
-            }
-
-            let path = entry.path();
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(_) => {
-                    return Err(CoreError::FilesystemSecurity(
-                        "failed to inspect orphaned temp session file".to_owned(),
-                    ));
-                }
-            };
-            verify_regular_private_file(&meta, self.expected_uid)?;
-
-            if !min_age.is_zero() {
-                let Ok(modified) = meta.modified() else {
-                    continue;
-                };
-                let Ok(elapsed) = now.duration_since(modified) else {
-                    continue;
-                };
-                if elapsed < min_age {
-                    continue;
-                }
-            }
-
-            match fs::remove_file(&path) {
-                Ok(()) => {
-                    pruned += 1;
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(_) => {
-                    return Err(CoreError::FilesystemSecurity(
-                        "failed to prune orphaned temporary session file".to_owned(),
-                    ));
-                }
-            }
-        }
-
-        Ok(pruned)
+        let inspector = LinuxProcessInspector::with_expected_uid(self.expected_uid)?;
+        prune_orphaned_files_at(
+            self.paths.sessions_dir(),
+            self.expected_uid,
+            min_age,
+            &inspector,
+        )
     }
 
     /// Acquires an exclusive per-session lockfile (`<sessions>/.lock-<session-id>`) via
@@ -634,6 +585,7 @@ impl RuntimeStore {
                         &reclaim_path,
                         lock_payload.as_bytes(),
                         self.expected_uid,
+                        RECLAIM_STALE_COOLDOWN,
                         &inspector,
                     )?;
                     thread::sleep(LOCK_RETRY_DELAY);
@@ -812,6 +764,17 @@ impl SessionStorage for RuntimeStore {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum LockFileState {
+    Missing,
+    Valid {
+        dev: u64,
+        ino: u64,
+        modified: Option<SystemTime>,
+        owner: ProcessIdentity,
+    },
+}
+
 fn is_stale_lock_owner(owner: ProcessIdentity, inspector: &LinuxProcessInspector) -> bool {
     matches!(
         inspector.verify(owner),
@@ -821,13 +784,10 @@ fn is_stale_lock_owner(owner: ProcessIdentity, inspector: &LinuxProcessInspector
     )
 }
 
-fn read_verified_lock_owner(
-    lock_path: &Path,
-    expected_uid: u32,
-) -> CoreResult<Option<(u64, u64, ProcessIdentity)>> {
+fn read_verified_lock_owner(lock_path: &Path, expected_uid: u32) -> CoreResult<LockFileState> {
     let lstat_meta = match fs::symlink_metadata(lock_path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(LockFileState::Missing),
         Err(_) => {
             return Err(CoreError::FilesystemSecurity(
                 "failed to inspect existing session lockfile".to_owned(),
@@ -843,7 +803,7 @@ fn read_verified_lock_owner(
 
     let file = match fs::File::open(lock_path) {
         Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(LockFileState::Missing),
         Err(_) => {
             return Err(CoreError::FilesystemSecurity(
                 "failed to open existing session lockfile".to_owned(),
@@ -855,7 +815,7 @@ fn read_verified_lock_owner(
     })?;
     verify_regular_private_file(&opened_meta, expected_uid)?;
     if lstat_meta.dev() != opened_meta.dev() || lstat_meta.ino() != opened_meta.ino() {
-        return Ok(None);
+        return Ok(LockFileState::Missing);
     }
 
     let mut raw = String::new();
@@ -869,9 +829,34 @@ fn read_verified_lock_owner(
         ));
     }
 
-    Ok(parse_lock_owner(&raw).map(|owner| (opened_meta.dev(), opened_meta.ino(), owner)))
+    let Some(owner) = parse_lock_owner(&raw) else {
+        return Err(CoreError::FilesystemSecurity(
+            "session lockfile is corrupted or malformed".to_owned(),
+        ));
+    };
+
+    Ok(LockFileState::Valid {
+        dev: opened_meta.dev(),
+        ino: opened_meta.ino(),
+        modified: opened_meta.modified().ok(),
+        owner,
+    })
 }
 
+fn age_meets_threshold(modified: Option<SystemTime>, min_age: Duration) -> bool {
+    if min_age.is_zero() {
+        return true;
+    }
+    let Some(mtime) = modified else {
+        return false;
+    };
+    let Ok(elapsed) = SystemTime::now().duration_since(mtime) else {
+        return false;
+    };
+    elapsed >= min_age
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_reclaim_stale_lock_at(
     dir: &Path,
     temp_prefix: &str,
@@ -879,10 +864,15 @@ fn try_reclaim_stale_lock_at(
     reclaim_path: &Path,
     reclaim_payload: &[u8],
     expected_uid: u32,
+    reclaim_stale_cooldown: Duration,
     inspector: &LinuxProcessInspector,
 ) -> CoreResult<()> {
-    let Some((stale_dev, stale_ino, lock_owner)) =
-        read_verified_lock_owner(lock_path, expected_uid)?
+    let LockFileState::Valid {
+        dev: stale_dev,
+        ino: stale_ino,
+        owner: lock_owner,
+        ..
+    } = read_verified_lock_owner(lock_path, expected_uid)?
     else {
         return Ok(());
     };
@@ -903,10 +893,16 @@ fn try_reclaim_stale_lock_at(
             ino: rec_ino,
         },
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            if let Some((old_dev, old_ino, old_owner)) =
-                read_verified_lock_owner(reclaim_path, expected_uid)?
+            if let LockFileState::Valid {
+                dev: old_dev,
+                ino: old_ino,
+                modified: old_mtime,
+                owner: old_owner,
+            } = read_verified_lock_owner(reclaim_path, expected_uid)?
             {
-                if is_stale_lock_owner(old_owner, inspector) {
+                if is_stale_lock_owner(old_owner, inspector)
+                    && age_meets_threshold(old_mtime, reclaim_stale_cooldown)
+                {
                     if let Ok(recheck) = fs::symlink_metadata(reclaim_path) {
                         if verify_regular_private_file(&recheck, expected_uid).is_ok()
                             && recheck.dev() == old_dev
@@ -926,29 +922,116 @@ fn try_reclaim_stale_lock_at(
         }
     };
 
-    let recheck = match fs::symlink_metadata(lock_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(_) => {
-            return Err(CoreError::FilesystemSecurity(
-                "failed to re-inspect stale session lockfile".to_owned(),
-            ));
-        }
-    };
-    verify_regular_private_file(&recheck, expected_uid)?;
-    if recheck.dev() == stale_dev && recheck.ino() == stale_ino {
-        match fs::remove_file(lock_path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(_) => {
-                return Err(CoreError::FilesystemSecurity(
-                    "failed to remove stale session lockfile".to_owned(),
-                ));
+    if let LockFileState::Valid {
+        dev: cur_dev,
+        ino: cur_ino,
+        owner: cur_owner,
+        ..
+    } = read_verified_lock_owner(lock_path, expected_uid)?
+    {
+        if cur_dev == stale_dev && cur_ino == stale_ino && is_stale_lock_owner(cur_owner, inspector)
+        {
+            match fs::remove_file(lock_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(CoreError::FilesystemSecurity(
+                        "failed to remove stale session lockfile".to_owned(),
+                    ));
+                }
             }
         }
     }
 
     Ok(())
+}
+
+fn prune_orphaned_files_at(
+    sessions_dir: &Path,
+    expected_uid: u32,
+    min_age: Duration,
+    inspector: &LinuxProcessInspector,
+) -> CoreResult<usize> {
+    let entries = fs::read_dir(sessions_dir).map_err(|_| {
+        CoreError::FilesystemSecurity("failed to read runtime sessions directory".to_owned())
+    })?;
+    let mut pruned = 0_usize;
+
+    for entry_res in entries {
+        let entry = entry_res.map_err(|_| {
+            CoreError::FilesystemSecurity("failed to iterate runtime sessions directory".to_owned())
+        })?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let is_tmp = name.starts_with(".tmp-") && name.ends_with(".json");
+        let is_reclaim = name.starts_with(".lock-") && name.ends_with(".reclaim");
+        if !is_tmp && !is_reclaim {
+            continue;
+        }
+
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                return Err(CoreError::FilesystemSecurity(
+                    "failed to inspect orphaned runtime file".to_owned(),
+                ));
+            }
+        };
+        verify_regular_private_file(&meta, expected_uid)?;
+
+        if is_tmp {
+            if !age_meets_threshold(meta.modified().ok(), min_age) {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    pruned += 1;
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(CoreError::FilesystemSecurity(
+                        "failed to prune orphaned temporary session file".to_owned(),
+                    ));
+                }
+            }
+            continue;
+        }
+
+        if let LockFileState::Valid {
+            dev,
+            ino,
+            modified,
+            owner,
+        } = read_verified_lock_owner(&path, expected_uid)?
+        {
+            if is_stale_lock_owner(owner, inspector) && age_meets_threshold(modified, min_age) {
+                if let Ok(recheck) = fs::symlink_metadata(&path) {
+                    if verify_regular_private_file(&recheck, expected_uid).is_ok()
+                        && recheck.dev() == dev
+                        && recheck.ino() == ino
+                    {
+                        match fs::remove_file(&path) {
+                            Ok(()) => {
+                                pruned += 1;
+                            }
+                            Err(err) if err.kind() == ErrorKind::NotFound => {}
+                            Err(_) => {
+                                return Err(CoreError::FilesystemSecurity(
+                                    "failed to prune orphaned reclaim lockfile".to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(pruned)
 }
 
 fn parse_lock_owner(raw: &str) -> Option<ProcessIdentity> {
@@ -1430,6 +1513,7 @@ mod tests {
             &reclaim_path,
             self_payload.as_bytes(),
             uid,
+            RECLAIM_STALE_COOLDOWN,
             &inspector,
         )?;
         assert!(lock_path.exists());
@@ -1473,10 +1557,44 @@ mod tests {
             &reclaim_path,
             self_payload.as_bytes(),
             uid,
+            RECLAIM_STALE_COOLDOWN,
             &inspector,
         )?;
         assert!(lock_path.exists());
         drop(live_reclaim);
+
+        // Dead `.reclaim` file is NOT removed before `reclaim_stale_cooldown`,
+        // and IS recovered once cooldown elapses; orphaned dead `.reclaim` is also prunable.
+        let (dead_rec_tmp, _, _) =
+            write_private_temp_at(&dir, ".tmp-deadbeef", uid, dead_payload.as_bytes())?;
+        fs::hard_link(&dead_rec_tmp, &reclaim_path)?;
+        let _ = fs::remove_file(&dead_rec_tmp);
+        try_reclaim_stale_lock_at(
+            &dir,
+            ".tmp-deadbeef",
+            &lock_path,
+            &reclaim_path,
+            self_payload.as_bytes(),
+            uid,
+            Duration::from_secs(60),
+            &inspector,
+        )?;
+        assert!(reclaim_path.exists());
+        assert!(lock_path.exists());
+
+        thread::sleep(Duration::from_millis(60));
+        try_reclaim_stale_lock_at(
+            &dir,
+            ".tmp-deadbeef",
+            &lock_path,
+            &reclaim_path,
+            self_payload.as_bytes(),
+            uid,
+            RECLAIM_STALE_COOLDOWN,
+            &inspector,
+        )?;
+        assert!(!reclaim_path.exists());
+        assert!(lock_path.exists());
 
         // Now reclaim succeeds cleanly and unlinks `.reclaim` afterwards.
         try_reclaim_stale_lock_at(
@@ -1486,12 +1604,44 @@ mod tests {
             &reclaim_path,
             self_payload.as_bytes(),
             uid,
+            RECLAIM_STALE_COOLDOWN,
             &inspector,
         )?;
         assert!(!lock_path.exists());
         assert!(!reclaim_path.exists());
 
-        // 4. Symlink lockfile fails closed.
+        // Orphaned dead `.reclaim` cleanup keeps live `.reclaim` untouched and prunes dead ones.
+        let (orphan_dead, _, _) =
+            write_private_temp_at(&dir, ".tmp-deadbeef", uid, dead_payload.as_bytes())?;
+        let dead_reclaim_orphan = dir.join(".lock-11112222.reclaim");
+        fs::hard_link(&orphan_dead, &dead_reclaim_orphan)?;
+        let _ = fs::remove_file(&orphan_dead);
+        assert_eq!(
+            prune_orphaned_files_at(&dir, uid, Duration::ZERO, &inspector)?,
+            1
+        );
+        assert!(!dead_reclaim_orphan.exists());
+
+        // 4. Corrupt lockfile fails closed immediately.
+        let (corrupt_tmp, _, _) = write_private_temp_at(&dir, ".tmp-deadbeef", uid, b"corrupt\n")?;
+        fs::hard_link(&corrupt_tmp, &lock_path)?;
+        let _ = fs::remove_file(&corrupt_tmp);
+        assert!(matches!(
+            try_reclaim_stale_lock_at(
+                &dir,
+                ".tmp-deadbeef",
+                &lock_path,
+                &reclaim_path,
+                self_payload.as_bytes(),
+                uid,
+                RECLAIM_STALE_COOLDOWN,
+                &inspector,
+            ),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+        let _ = fs::remove_file(&lock_path);
+
+        // 5. Symlink lockfile fails closed.
         let dummy = dir.join("dummy");
         fs::write(&dummy, b"1")?;
         std::os::unix::fs::symlink(&dummy, &lock_path)?;
@@ -1503,6 +1653,7 @@ mod tests {
                 &reclaim_path,
                 self_payload.as_bytes(),
                 uid,
+                RECLAIM_STALE_COOLDOWN,
                 &inspector,
             ),
             Err(CoreError::FilesystemSecurity(_))
