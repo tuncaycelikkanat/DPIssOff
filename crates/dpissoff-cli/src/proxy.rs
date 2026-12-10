@@ -25,7 +25,7 @@ use std::time::Duration;
 use dpissoff_core::access::AccessDenial;
 use dpissoff_core::protocol::{ParseStatus, ProtocolError};
 use dpissoff_core::resource::{
-    MAX_PENDING_HANDSHAKES, NofileAdjustment, ResourceBudget, TimeoutBudget,
+    MAX_BLOCKING_THREADS, MAX_PENDING_HANDSHAKES, NofileAdjustment, ResourceBudget, TimeoutBudget,
 };
 use dpissoff_core::socks5::{
     AUTH_METHOD_NO_ACCEPTABLE, MAX_SOCKS5_GREETING_BYTES, MAX_SOCKS5_REQUEST_BYTES, SOCKS5_VERSION,
@@ -39,6 +39,9 @@ use tokio::task::JoinSet;
 
 use crate::resolver::{BoundedResolver, DnsLookupBackend, ResolverError};
 use crate::sys::sock_diag::{LocalPeerAuthorizer, PeerUidProvider};
+
+/// Fixed concurrent blocking peer-UID lookup cap matching Tokio's blocking pool (`M3-F07`).
+pub const PEER_AUTH_CONCURRENCY_LIMIT: usize = MAX_BLOCKING_THREADS;
 
 const PEER_AUTH_TIMEOUT_CAP_MS: u64 = 500;
 const INITIAL_ACCEPT_BACKOFF: Duration = Duration::from_millis(5);
@@ -260,11 +263,12 @@ pub struct HandshakePermit {
     _permit: OwnedSemaphorePermit,
 }
 
-/// Bounded connection and pending-handshake semaphore pool (`REQ-V2-S06`).
+/// Bounded connection, pending-handshake, and blocking peer-auth semaphore pool (`REQ-V2-S06`).
 #[derive(Debug, Clone)]
 pub struct ProxyQuotaPool {
     conn_sem: Arc<Semaphore>,
     hs_sem: Arc<Semaphore>,
+    peer_auth_sem: Arc<Semaphore>,
 }
 
 impl ProxyQuotaPool {
@@ -276,6 +280,7 @@ impl ProxyQuotaPool {
                 config.effective_max_connections(),
             ))),
             hs_sem: Arc::new(Semaphore::new(usize::from(config.max_pending_handshakes()))),
+            peer_auth_sem: Arc::new(Semaphore::new(PEER_AUTH_CONCURRENCY_LIMIT)),
         }
     }
 
@@ -309,6 +314,12 @@ impl ProxyQuotaPool {
     #[must_use]
     pub fn available_handshakes(&self) -> usize {
         self.hs_sem.available_permits()
+    }
+
+    /// Remaining concurrent blocking peer-authorization permits (`M3-F07`).
+    #[must_use]
+    pub fn available_peer_auth_permits(&self) -> usize {
+        self.peer_auth_sem.available_permits()
     }
 }
 
@@ -436,6 +447,12 @@ where
         local: SocketAddr,
         remote: SocketAddr,
     ) -> Result<(), ProxyError> {
+        let auth_permit = self
+            .quotas
+            .peer_auth_sem
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ProxyError::AccessDenied(AccessDenial::LookupFailed))?;
         let controller = Arc::clone(self);
         let timeout = Duration::from_millis(
             controller
@@ -444,8 +461,10 @@ where
                 .socks5_handshake_ms()
                 .min(PEER_AUTH_TIMEOUT_CAP_MS),
         );
-        let handle =
-            tokio::task::spawn_blocking(move || controller.authorizer.authorize(local, remote));
+        let handle = tokio::task::spawn_blocking(move || {
+            let _held_permit = auth_permit;
+            controller.authorizer.authorize(local, remote)
+        });
         let joined = tokio::time::timeout(timeout, handle)
             .await
             .map_err(|_| ProxyError::AccessDenied(AccessDenial::LookupFailed))?;
@@ -1017,36 +1036,36 @@ mod tests {
         assert_eq!(next_accept_backoff(d), Duration::from_millis(100));
     }
 
-    #[test]
-    fn blocking_peer_uid_lookup_does_not_stall_async_runtime_and_releases_permits()
-    -> Result<(), Box<dyn Error>> {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Mutex, mpsc};
+    struct ControllableBlockingUid {
+        started_tx: std::sync::mpsc::Sender<()>,
+        release_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        done_tx: std::sync::mpsc::Sender<()>,
+    }
 
-        struct BlockingUid {
-            started_tx: mpsc::Sender<()>,
-            release_rx: Mutex<mpsc::Receiver<()>>,
-            done_tx: mpsc::Sender<()>,
-        }
-        impl PeerUidProvider for BlockingUid {
-            fn lookup_peer_uid(&self, _local: SocketAddr, _remote: SocketAddr) -> PeerUidLookup {
-                let _ = self.started_tx.send(());
-                if let Ok(rx) = self.release_rx.lock() {
-                    let _ = rx.recv_timeout(Duration::from_secs(5));
-                }
-                let _ = self.done_tx.send(());
-                PeerUidLookup::Found(1001)
+    impl PeerUidProvider for ControllableBlockingUid {
+        fn lookup_peer_uid(&self, _local: SocketAddr, _remote: SocketAddr) -> PeerUidLookup {
+            let _ = self.started_tx.send(());
+            if let Ok(rx) = self.release_rx.lock() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
             }
+            let _ = self.done_tx.send(());
+            PeerUidLookup::Found(1001)
         }
+    }
 
-        let rt = Builder::new_current_thread()
-            .max_blocking_threads(MAX_BLOCKING_THREADS)
-            .enable_time()
-            .build()?;
-
-        let (started_tx, started_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let (done_tx, done_rx) = mpsc::channel::<()>();
+    #[allow(clippy::type_complexity)]
+    fn blocking_uid_controller() -> Result<
+        (
+            Arc<ProxyAdmissionController<ControllableBlockingUid, MockDns>>,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        ),
+        Box<dyn Error>,
+    > {
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let config = ProxyConfig::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             ResourceBudget::default(),
@@ -1057,9 +1076,9 @@ mod tests {
             config,
             LocalPeerAuthorizer::new(
                 1000,
-                BlockingUid {
+                ControllableBlockingUid {
                     started_tx,
-                    release_rx: Mutex::new(release_rx),
+                    release_rx: std::sync::Mutex::new(release_rx),
                     done_tx,
                 },
             )?,
@@ -1069,10 +1088,23 @@ mod tests {
                 Arc::new(MockDns(Ok(Vec::new()))),
             ),
         ));
+        Ok((ctrl, started_rx, release_tx, done_rx))
+    }
 
+    #[test]
+    fn blocking_peer_uid_lookup_does_not_stall_async_runtime_and_releases_permits()
+    -> Result<(), Box<dyn Error>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let rt = Builder::new_current_thread()
+            .max_blocking_threads(MAX_BLOCKING_THREADS)
+            .enable_time()
+            .build()?;
+
+        let (ctrl, started_rx, release_tx, done_rx) = blocking_uid_controller()?;
         let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41000));
         let remote = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 51000));
-        let max_conns = usize::from(config.effective_max_connections());
+        let max_conns = usize::from(ctrl.config().effective_max_connections());
         let max_hs = usize::from(MAX_PENDING_HANDSHAKES);
 
         rt.block_on(async {
@@ -1095,6 +1127,10 @@ mod tests {
             // Permits remain held during in-flight blocking check, then release on denial.
             assert_eq!(ctrl.quotas().available_connections(), max_conns - 1);
             assert_eq!(ctrl.quotas().available_handshakes(), max_hs - 1);
+            assert_eq!(
+                ctrl.quotas().available_peer_auth_permits(),
+                PEER_AUTH_CONCURRENCY_LIMIT - 1
+            );
 
             release_tx.send(())?;
             done_rx.recv_timeout(Duration::from_secs(5))?;
@@ -1105,6 +1141,142 @@ mod tests {
             ));
             assert_eq!(ctrl.quotas().available_connections(), max_conns);
             assert_eq!(ctrl.quotas().available_handshakes(), max_hs);
+            assert_eq!(
+                ctrl.quotas().available_peer_auth_permits(),
+                PEER_AUTH_CONCURRENCY_LIMIT
+            );
+
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn blocking_peer_auth_permit_survives_timeout_saturates_and_recovers()
+    -> Result<(), Box<dyn Error>> {
+        let rt = Builder::new_current_thread()
+            .max_blocking_threads(MAX_BLOCKING_THREADS)
+            .enable_time()
+            .build()?;
+
+        let (ctrl, started_rx, release_tx, done_rx) = blocking_uid_controller()?;
+        let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41000));
+        let remote = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 51000));
+        let max_conns = usize::from(ctrl.config().effective_max_connections());
+        let max_hs = usize::from(MAX_PENDING_HANDSHAKES);
+
+        rt.block_on(async {
+            // 1. Timeout fails closed and releases conn+hs, while peer_auth permit stays held
+            //    until the underlying spawn_blocking task actually returns.
+            let res = ctrl.admit_connection_async(local, remote).await;
+            started_rx.recv_timeout(Duration::from_secs(2))?;
+            assert_eq!(
+                res.err(),
+                Some(ProxyError::AccessDenied(AccessDenial::LookupFailed))
+            );
+            assert_eq!(ctrl.quotas().available_connections(), max_conns);
+            assert_eq!(ctrl.quotas().available_handshakes(), max_hs);
+            assert_eq!(
+                ctrl.quotas().available_peer_auth_permits(),
+                PEER_AUTH_CONCURRENCY_LIMIT - 1
+            );
+
+            // 2. Saturating the remaining permits rejects new lookups fail-closed without spawning.
+            let mut held = Vec::with_capacity(PEER_AUTH_CONCURRENCY_LIMIT - 1);
+            for _ in 0..(PEER_AUTH_CONCURRENCY_LIMIT - 1) {
+                held.push(ctrl.quotas().peer_auth_sem.clone().try_acquire_owned()?);
+            }
+            assert_eq!(ctrl.quotas().available_peer_auth_permits(), 0);
+            let saturated = ctrl.admit_connection_async(local, remote).await;
+            assert_eq!(
+                saturated.err(),
+                Some(ProxyError::AccessDenied(AccessDenial::LookupFailed))
+            );
+            assert_eq!(ctrl.quotas().available_connections(), max_conns);
+            assert_eq!(ctrl.quotas().available_handshakes(), max_hs);
+            drop(held);
+
+            // 3. Unblocking the timed-out blocking thread restores all peer_auth permits.
+            release_tx.send(())?;
+            done_rx.recv_timeout(Duration::from_secs(5))?;
+            tokio::task::yield_now().await;
+            for _ in 0..50 {
+                if ctrl.quotas().available_peer_auth_permits() == PEER_AUTH_CONCURRENCY_LIMIT {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                ctrl.quotas().available_peer_auth_permits(),
+                PEER_AUTH_CONCURRENCY_LIMIT
+            );
+
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn blocking_peer_auth_permit_survives_task_abort_and_recovers() -> Result<(), Box<dyn Error>> {
+        let rt = Builder::new_current_thread()
+            .max_blocking_threads(MAX_BLOCKING_THREADS)
+            .enable_time()
+            .build()?;
+
+        let (ctrl, started_rx, release_tx, done_rx) = blocking_uid_controller()?;
+        let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41000));
+        let remote = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 51000));
+        let max_conns = usize::from(ctrl.config().effective_max_connections());
+        let max_hs = usize::from(MAX_PENDING_HANDSHAKES);
+
+        rt.block_on(async {
+            let task = {
+                let ctrl_clone = Arc::clone(&ctrl);
+                tokio::spawn(async move { ctrl_clone.admit_connection_async(local, remote).await })
+            };
+            // Pump the current_thread runtime until the spawned task enters spawn_blocking.
+            let mut started = false;
+            for _ in 0..400 {
+                if started_rx.try_recv().is_ok() {
+                    started = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(started, "blocking peer auth task must start");
+            assert_eq!(ctrl.quotas().available_connections(), max_conns - 1);
+            assert_eq!(ctrl.quotas().available_handshakes(), max_hs - 1);
+            assert_eq!(
+                ctrl.quotas().available_peer_auth_permits(),
+                PEER_AUTH_CONCURRENCY_LIMIT - 1
+            );
+
+            task.abort();
+            assert!(task.await.is_err());
+
+            // Connection & handshake slots free immediately on abort; peer_auth stays held until thread exits.
+            assert_eq!(ctrl.quotas().available_connections(), max_conns);
+            assert_eq!(ctrl.quotas().available_handshakes(), max_hs);
+            assert_eq!(
+                ctrl.quotas().available_peer_auth_permits(),
+                PEER_AUTH_CONCURRENCY_LIMIT - 1
+            );
+
+            release_tx.send(())?;
+            done_rx.recv_timeout(Duration::from_secs(5))?;
+            tokio::task::yield_now().await;
+            for _ in 0..50 {
+                if ctrl.quotas().available_peer_auth_permits() == PEER_AUTH_CONCURRENCY_LIMIT {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                ctrl.quotas().available_peer_auth_permits(),
+                PEER_AUTH_CONCURRENCY_LIMIT
+            );
 
             Ok::<(), Box<dyn Error>>(())
         })?;
