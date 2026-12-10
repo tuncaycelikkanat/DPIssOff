@@ -130,15 +130,13 @@ fn non_utf8_argument_is_rejected_safely() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn unimplemented_subcommands_fail_honestly_on_stderr() -> Result<(), Box<dyn Error>> {
-    for (args, expected) in [(vec!["run"], "run"), (vec!["stop"], "stop")] {
-        let out = run_cli(&args)?;
-        assert_eq!(out.status.code(), Some(1));
-        assert!(out.stdout.is_empty());
+    let out = run_cli(["run", "demo", "--detach"])?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
 
-        let stderr = String::from_utf8(out.stderr)?;
-        assert!(stderr.contains("not implemented"));
-        assert!(stderr.contains(expected));
-    }
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(stderr.contains("not implemented"));
+    assert!(stderr.contains("run --detach"));
     Ok(())
 }
 
@@ -377,5 +375,63 @@ fn config_validate_rejects_symlinks_and_fifos_without_blocking() -> Result<(), B
     assert!(out_fifo.stdout.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn run_and_stop_subcommands_enforce_profile_runtime_and_target_contracts()
+-> Result<(), Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_dpissoff");
+    let cfg_home = temp_test_dir("run-stop-cli")?;
+
+    // 1. `run` on a missing profile returns exit 5 (`InvalidProfile`) without creating files.
+    let out_missing = Command::new(bin)
+        .args(["run", "missing"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()?;
+    assert_eq!(out_missing.status.code(), Some(5));
+    assert!(out_missing.stdout.is_empty());
+
+    // 2. Create `demo` profile; `run demo` and `stop demo` without `XDG_RUNTIME_DIR` fail
+    //    honestly with exit 3 (`EnvironmentUnavailable`, no `/tmp` fallback).
+    let out_new = Command::new(bin)
+        .args(["profile", "new", "demo", "--exec", "/usr/bin/true"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()?;
+    assert_eq!(out_new.status.code(), Some(0));
+
+    let out_run_no_rt = Command::new(bin)
+        .args(["run", "demo"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()?;
+    assert_eq!(out_run_no_rt.status.code(), Some(3));
+    assert!(out_run_no_rt.stdout.is_empty());
+
+    let out_stop_no_rt = Command::new(bin)
+        .args(["stop", "demo"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()?;
+    assert_eq!(out_stop_no_rt.status.code(), Some(3));
+    assert!(out_stop_no_rt.stdout.is_empty());
+
+    // 3. Invalid target identifiers must be rejected cleanly without echoing raw bytes.
+    for bad in ["BAD", "../evil"] {
+        let out_bad_run = Command::new(bin).args(["run", bad]).output()?;
+        assert_ne!(out_bad_run.status.code(), Some(0));
+        assert!(out_bad_run.stdout.is_empty());
+        let run_err = String::from_utf8(out_bad_run.stderr)?;
+        assert!(!run_err.contains(bad));
+
+        let out_bad_stop = Command::new(bin).args(["stop", bad]).output()?;
+        assert_ne!(out_bad_stop.status.code(), Some(0));
+        assert!(out_bad_stop.stdout.is_empty());
+        let stop_err = String::from_utf8(out_bad_stop.stderr)?;
+        assert!(!stop_err.contains(bad));
+    }
+
+    let _ = fs::remove_dir_all(&cfg_home);
     Ok(())
 }

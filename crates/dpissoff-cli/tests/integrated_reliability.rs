@@ -12,6 +12,10 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dpissoff_cli::cli::{
+    StopTarget, build_controlled_session_metadata, execute_run_with_stores,
+    execute_stop_with_storage,
+};
 use dpissoff_cli::profile_store::{NewProfileSpec, ProfileStore};
 use dpissoff_cli::runtime::{SessionStorage, current_non_root_euid};
 use dpissoff_cli::session::{
@@ -27,7 +31,7 @@ use dpissoff_core::session::{
     ProcessIdentity, ProcessVerification, RawSessionMetadata, SessionId, SessionMetadata,
     StaleReason,
 };
-use dpissoff_core::{CoreError, CoreResult};
+use dpissoff_core::{CoreError, CoreResult, ExitCode};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -470,14 +474,14 @@ fn cli_exit_codes_json_consistency_and_file_privacy_regressions() -> Result<(), 
         assert!(out.stderr.is_empty());
     }
 
-    // Exit 1: unimplemented runtime subcommands
-    for sub in ["run", "stop"] {
-        let out = Command::new(bin).arg(sub).output()?;
-        assert_eq!(out.status.code(), Some(1));
-        assert!(out.stdout.is_empty());
-        let stderr = String::from_utf8(out.stderr)?;
-        assert!(stderr.contains("not implemented"));
-    }
+    // Exit 1: unimplemented detach flag on `run` and missing runtime target behavior
+    let out_detach = Command::new(bin)
+        .args(["run", "demo", "--detach"])
+        .output()?;
+    assert_eq!(out_detach.status.code(), Some(1));
+    assert!(out_detach.stdout.is_empty());
+    let detach_stderr = String::from_utf8(out_detach.stderr)?;
+    assert!(detach_stderr.contains("not implemented"));
 
     // Exit 2: usage error and non-reflected control characters
     let out_unknown = Command::new(bin).arg("--definitely-unknown").output()?;
@@ -778,5 +782,217 @@ fn controlled_process_session_handles_cancellation_metadata_updates_and_drop_cle
     ));
     assert!(storage.list_session_ids()?.is_empty());
 
+    Ok(())
+}
+
+#[test]
+fn cli_run_status_stop_and_cancellation_contracts_work_consistently() -> Result<(), Box<dyn Error>>
+{
+    let cfg_home = temp_private_dir("cli-run-stop")?;
+    let uid = current_non_root_euid()?;
+    let profile_store = ProfileStore::with_base_dir(cfg_home.clone(), uid);
+    let storage = Arc::new(ThreadSafeMockStorage::default());
+    let inspector = LinuxProcessInspector::from_current_process()?;
+
+    let ok_name = ProfileName::parse("ok-proc")?;
+    let fail_name = ProfileName::parse("fail-proc")?;
+    let sleep_name = ProfileName::parse("sleep-proc")?;
+
+    profile_store.create_profile(&NewProfileSpec {
+        name: ok_name.clone(),
+        exec: "/usr/bin/true".to_owned(),
+        args: Vec::new(),
+        kind: "generic".to_owned(),
+        domains: vec!["example.com".to_owned()],
+        strategies: vec!["tlsrec:sni".to_owned()],
+        ports: vec![443],
+        lockfile: None,
+    })?;
+    profile_store.create_profile(&NewProfileSpec {
+        name: fail_name.clone(),
+        exec: "/usr/bin/false".to_owned(),
+        args: Vec::new(),
+        kind: "generic".to_owned(),
+        domains: vec!["example.com".to_owned()],
+        strategies: vec!["tlsrec:sni".to_owned()],
+        ports: vec![443],
+        lockfile: None,
+    })?;
+    profile_store.create_profile(&NewProfileSpec {
+        name: sleep_name.clone(),
+        exec: "/usr/bin/sleep".to_owned(),
+        args: vec!["30".to_owned()],
+        kind: "generic".to_owned(),
+        domains: vec!["example.com".to_owned()],
+        strategies: vec!["tlsrec:sni".to_owned()],
+        ports: vec![443],
+        lockfile: None,
+    })?;
+
+    // 1. `/usr/bin/true` returns ExitCode::Success (0) with balanced JSON and cleaned storage.
+    let cancel_never = AtomicBool::new(false);
+    let sid_ok = SessionId::parse("50000001")?;
+    let st_ok = Arc::clone(&storage);
+    let res_ok = execute_run_with_stores(
+        &profile_store,
+        Arc::clone(&storage),
+        move |child_id, prof, v4| {
+            let meta =
+                build_controlled_session_metadata(sid_ok.clone(), prof, child_id, child_id, v4)?;
+            st_ok.insert(meta.clone()).map_err(|_| {
+                CoreError::RuntimeDirectory("failed inserting mock session".to_owned())
+            })?;
+            Ok(meta)
+        },
+        &ok_name,
+        true,
+        &cancel_never,
+    );
+    assert_eq!(res_ok.exit_code, ExitCode::Success);
+    assert!(check_balanced_json_object(&res_ok.stdout));
+    assert!(res_ok.stdout.contains("\"succeeded\": true"));
+    assert!(res_ok.stdout.contains("\"metadata_removed\": true"));
+    assert!(storage.list_session_ids()?.is_empty());
+
+    // 2. `/usr/bin/false` MUST report ExitCode::RuntimeError (1), never ExitCode::Success (0).
+    let sid_fail = SessionId::parse("50000002")?;
+    let st_fail = Arc::clone(&storage);
+    let res_fail = execute_run_with_stores(
+        &profile_store,
+        Arc::clone(&storage),
+        move |child_id, prof, v4| {
+            let meta =
+                build_controlled_session_metadata(sid_fail.clone(), prof, child_id, child_id, v4)?;
+            st_fail.insert(meta.clone()).map_err(|_| {
+                CoreError::RuntimeDirectory("failed inserting mock session".to_owned())
+            })?;
+            Ok(meta)
+        },
+        &fail_name,
+        true,
+        &cancel_never,
+    );
+    assert_eq!(res_fail.exit_code, ExitCode::RuntimeError);
+    assert!(check_balanced_json_object(&res_fail.stdout));
+    assert!(res_fail.stdout.contains("\"exit_status\": \"exited(1)\""));
+    assert!(res_fail.stdout.contains("\"succeeded\": false"));
+    assert!(storage.list_session_ids()?.is_empty());
+
+    // 3. `stop` on nonexistent target fails honestly (`ExitCode::RuntimeError`, exit 1).
+    let stop_missing = execute_stop_with_storage(
+        Arc::clone(&storage),
+        inspector,
+        &StopTarget::Profile(sleep_name.clone()),
+        false,
+    );
+    assert_eq!(stop_missing.exit_code, ExitCode::RuntimeError);
+    assert!(stop_missing.stdout.is_empty());
+
+    // 4. Long-lived `/usr/bin/sleep 30` supervised in worker thread: status sees `Active`,
+    //    `execute_stop_with_storage` stops it cleanly (`exit 0`), and `run` exits `1`.
+    let sid_sleep = SessionId::parse("50000003")?;
+    let sid_sleep_check = sid_sleep.clone();
+    let cfg_clone = cfg_home.clone();
+    let st_run = Arc::clone(&storage);
+    let name_clone = sleep_name.clone();
+    let run_thread = thread::spawn(move || {
+        let ps = ProfileStore::with_base_dir(cfg_clone, uid);
+        let cancel_flag = AtomicBool::new(false);
+        let st_inner = Arc::clone(&st_run);
+        execute_run_with_stores(
+            &ps,
+            st_run,
+            move |child_id, prof, v4| {
+                let meta = build_controlled_session_metadata(
+                    sid_sleep.clone(),
+                    prof,
+                    child_id,
+                    child_id,
+                    v4,
+                )?;
+                st_inner.insert(meta.clone()).map_err(|_| {
+                    CoreError::RuntimeDirectory("failed inserting mock session".to_owned())
+                })?;
+                Ok(meta)
+            },
+            &name_clone,
+            true,
+            &cancel_flag,
+        )
+    });
+
+    let mgr = SessionManager::new(Arc::clone(&storage), inspector);
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_active = false;
+    while Instant::now() < wait_deadline {
+        let rep = mgr.reconcile_sessions(false, Duration::ZERO)?;
+        if rep.sessions.len() == 1
+            && rep.sessions[0].session_id == sid_sleep_check
+            && rep.sessions[0].health == SessionHealth::Active
+        {
+            saw_active = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_active);
+
+    let stop_ok = execute_stop_with_storage(
+        Arc::clone(&storage),
+        inspector,
+        &StopTarget::Profile(sleep_name.clone()),
+        true,
+    );
+    assert_eq!(stop_ok.exit_code, ExitCode::Success);
+    assert!(check_balanced_json_object(&stop_ok.stdout));
+    assert!(stop_ok.stdout.contains("\"all_succeeded\": true"));
+
+    let run_outcome = run_thread
+        .join()
+        .map_err(|_| "run worker thread panicked")?;
+    assert_eq!(run_outcome.exit_code, ExitCode::RuntimeError);
+    assert!(check_balanced_json_object(&run_outcome.stdout));
+    assert!(run_outcome.stdout.contains("\"succeeded\": false"));
+    assert!(storage.list_session_ids()?.is_empty());
+
+    // 5. Cancellation flag terminates controlled process, removes metadata, and reports `exit 1`.
+    let cancel_shared = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel_shared);
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        cancel_trigger.store(true, Ordering::Release);
+    });
+    let sid_cancel = SessionId::parse("50000004")?;
+    let st_cancel = Arc::clone(&storage);
+    let res_cancel = execute_run_with_stores(
+        &profile_store,
+        Arc::clone(&storage),
+        move |child_id, prof, v4| {
+            let meta = build_controlled_session_metadata(
+                sid_cancel.clone(),
+                prof,
+                child_id,
+                child_id,
+                v4,
+            )?;
+            st_cancel.insert(meta.clone()).map_err(|_| {
+                CoreError::RuntimeDirectory("failed inserting mock session".to_owned())
+            })?;
+            Ok(meta)
+        },
+        &sleep_name,
+        true,
+        &cancel_shared,
+    );
+    canceller
+        .join()
+        .map_err(|_| "canceller worker thread panicked")?;
+    assert_eq!(res_cancel.exit_code, ExitCode::RuntimeError);
+    assert!(check_balanced_json_object(&res_cancel.stdout));
+    assert!(res_cancel.stdout.contains("\"cancelled\": true"));
+    assert!(res_cancel.stdout.contains("\"metadata_removed\": true"));
+    assert!(storage.list_session_ids()?.is_empty());
+
+    let _ = fs::remove_dir_all(&cfg_home);
     Ok(())
 }
