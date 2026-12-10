@@ -15,6 +15,7 @@
 use std::error::Error;
 use std::fmt;
 use std::future::{Future, poll_fn};
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -187,7 +188,7 @@ impl UpstreamConnector for DirectTcpConnector {
                 return Err(UpstreamConnectError::TimedOut);
             };
             let stream = res.map_err(|err| UpstreamConnectError::from_io_error(&err))?;
-            let _ = configure_relay_socket(&stream);
+            configure_relay_socket(&stream).map_err(|_| UpstreamConnectError::Other)?;
             let local_addr = stream
                 .local_addr()
                 .map_err(|err| UpstreamConnectError::from_io_error(&err))?;
@@ -218,23 +219,26 @@ where
     if !initial_client_bytes.is_empty() {
         match tokio::time::timeout(
             config.idle_timeout,
-            upstream.write_all(initial_client_bytes),
+            write_all_counted(
+                &mut upstream,
+                initial_client_bytes,
+                &c2u_bytes,
+                &progress_seq,
+            ),
         )
         .await
         {
-            Ok(Ok(())) => {
-                c2u_bytes.store(initial_client_bytes.len() as u64, Ordering::Relaxed);
-            }
-            Ok(Err(_)) => {
+            Ok(Ok(())) => {}
+            Ok(Err(())) => {
                 return RelayStats {
-                    client_to_upstream_bytes: 0,
+                    client_to_upstream_bytes: c2u_bytes.load(Ordering::Acquire),
                     upstream_to_client_bytes: 0,
                     termination: RelayTermination::IoError,
                 };
             }
             Err(_) => {
                 return RelayStats {
-                    client_to_upstream_bytes: 0,
+                    client_to_upstream_bytes: c2u_bytes.load(Ordering::Acquire),
                     upstream_to_client_bytes: 0,
                     termination: RelayTermination::IdleTimeout,
                 };
@@ -242,6 +246,7 @@ where
         }
     }
 
+    let half_close_limit = config.half_close_timeout.min(config.idle_timeout);
     let (mut client_r, mut client_w) = tokio::io::split(client);
     let (mut up_r, mut up_w) = tokio::io::split(upstream);
 
@@ -251,7 +256,7 @@ where
     let mut c2u_fut = pin!(c2u_fut);
     let mut u2c_fut = pin!(u2c_fut);
     let mut idle_sleep = pin!(tokio::time::sleep(config.idle_timeout));
-    let mut half_close_sleep = pin!(tokio::time::sleep(config.half_close_timeout));
+    let mut half_close_sleep = pin!(tokio::time::sleep(half_close_limit));
 
     let mut c2u_done: Option<Result<(), ()>> = None;
     let mut u2c_done: Option<Result<(), ()>> = None;
@@ -265,7 +270,7 @@ where
                 if res.is_ok() && u2c_done.is_none() {
                     half_close_sleep
                         .as_mut()
-                        .reset(Instant::now() + config.half_close_timeout);
+                        .reset(Instant::now() + half_close_limit);
                 }
             }
         }
@@ -276,7 +281,7 @@ where
                 if res.is_ok() && c2u_done.is_none() {
                     half_close_sleep
                         .as_mut()
-                        .reset(Instant::now() + config.half_close_timeout);
+                        .reset(Instant::now() + half_close_limit);
                 }
             }
         }
@@ -315,6 +320,30 @@ where
     }
 }
 
+async fn write_all_counted<W>(
+    writer: &mut W,
+    data: &[u8],
+    counter: &AtomicU64,
+    progress_seq: &AtomicU64,
+) -> Result<(), ()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut written = 0_usize;
+    while written < data.len() {
+        let Ok(n) = writer.write(&data[written..]).await else {
+            return Err(());
+        };
+        if n == 0 {
+            return Err(());
+        }
+        written += n;
+        counter.fetch_add(n as u64, Ordering::Release);
+        progress_seq.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
 async fn copy_half<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -332,14 +361,13 @@ where
             return Err(());
         };
         if n == 0 {
-            let _ = writer.shutdown().await;
-            return Ok(());
+            return match writer.shutdown().await {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == ErrorKind::NotConnected => Ok(()),
+                Err(_) => Err(()),
+            };
         }
-        if writer.write_all(&buf[..n]).await.is_err() {
-            return Err(());
-        }
-        counter.fetch_add(n as u64, Ordering::Release);
-        progress_seq.fetch_add(1, Ordering::Relaxed);
+        write_all_counted(writer, &buf[..n], counter, progress_seq).await?;
     }
 }
 
@@ -487,6 +515,148 @@ mod tests {
             assert!(!text.is_empty());
             assert!(!text.chars().any(char::is_control));
         }
+
+        Ok(())
+    }
+
+    struct PartialFailIo {
+        read_chunks: Vec<Vec<u8>>,
+        write_budget: usize,
+        fail_shutdown: bool,
+    }
+
+    impl AsyncRead for PartialFailIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if let Some(chunk) = self.read_chunks.first_mut() {
+                let to_copy = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..to_copy]);
+                if to_copy == chunk.len() {
+                    self.read_chunks.remove(0);
+                } else {
+                    chunk.drain(..to_copy);
+                }
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for PartialFailIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.write_budget == 0 {
+                return Poll::Ready(Err(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "simulated write error",
+                )));
+            }
+            let allow = buf.len().min(self.write_budget);
+            self.write_budget -= allow;
+            Poll::Ready(Ok(allow))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.fail_shutdown {
+                Poll::Ready(Err(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "simulated shutdown error",
+                )))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    #[test]
+    fn relay_partial_write_and_shutdown_errors_preserve_accurate_counters()
+    -> Result<(), Box<dyn Error>> {
+        let rt = test_rt()?;
+        rt.block_on(async {
+            let cfg = RelayConfig {
+                connect_timeout: Duration::from_secs(1),
+                half_close_timeout: Duration::from_secs(1),
+                idle_timeout: Duration::from_secs(1),
+                buffer_bytes: 1024,
+            };
+
+            // 1. Initial pipelined bytes partially accepted (3 of 10), then BrokenPipe.
+            let (_client_app, client_proxy) = duplex(1024);
+            let upstream_partial_init = PartialFailIo {
+                read_chunks: Vec::new(),
+                write_budget: 3,
+                fail_shutdown: false,
+            };
+            let init_stats =
+                relay_bidirectional(client_proxy, upstream_partial_init, b"0123456789", cfg).await;
+            assert_eq!(init_stats.termination, RelayTermination::IoError);
+            assert_eq!(init_stats.client_to_upstream_bytes, 3);
+            assert_eq!(init_stats.upstream_to_client_bytes, 0);
+
+            // 2. Copy loop partially accepts (5 of 12) bytes, then BrokenPipe.
+            let (mut client_app_2, client_proxy_2) = duplex(1024);
+            let upstream_partial_copy = PartialFailIo {
+                read_chunks: Vec::new(),
+                write_budget: 5,
+                fail_shutdown: false,
+            };
+            client_app_2.write_all(b"hello_world!").await?;
+            let copy_stats =
+                relay_bidirectional(client_proxy_2, upstream_partial_copy, &[], cfg).await;
+            assert_eq!(copy_stats.termination, RelayTermination::IoError);
+            assert_eq!(copy_stats.client_to_upstream_bytes, 5);
+
+            // 3. Upstream rejects shutdown on client EOF -> IoError (not CleanEof).
+            let (mut client_app_3, client_proxy_3) = duplex(1024);
+            let upstream_shutdown_fail = PartialFailIo {
+                read_chunks: Vec::new(),
+                write_budget: 16,
+                fail_shutdown: true,
+            };
+            client_app_3.write_all(b"abc").await?;
+            client_app_3.shutdown().await?;
+            let shutdown_stats =
+                relay_bidirectional(client_proxy_3, upstream_shutdown_fail, &[], cfg).await;
+            assert_eq!(shutdown_stats.termination, RelayTermination::IoError);
+            assert_eq!(shutdown_stats.client_to_upstream_bytes, 3);
+
+            // 4. Half-close drain is bounded by shorter idle_timeout.
+            let (mut client_app_4, client_proxy_4) = duplex(1024);
+            let (upstream_proxy_4, _upstream_stalled_4) = duplex(1024);
+            client_app_4.shutdown().await?;
+            let bounded_hc_cfg = RelayConfig {
+                connect_timeout: Duration::from_secs(1),
+                half_close_timeout: Duration::from_secs(30),
+                idle_timeout: Duration::from_millis(35),
+                buffer_bytes: 1024,
+            };
+            let start = Instant::now();
+            let bounded_stats =
+                relay_bidirectional(client_proxy_4, upstream_proxy_4, &[], bounded_hc_cfg).await;
+            assert_eq!(
+                bounded_stats.termination,
+                RelayTermination::HalfCloseTimeout
+            );
+            assert!(start.elapsed() < Duration::from_secs(1));
+
+            Ok::<(), Box<dyn Error>>(())
+        })?;
 
         Ok(())
     }

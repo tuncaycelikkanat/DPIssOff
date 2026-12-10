@@ -694,3 +694,171 @@ fn tcp_relay_concurrent_connections_quota_saturation_and_graceful_shutdown()
 
     Ok(())
 }
+
+#[test]
+fn upstream_connect_timeout_exceeds_socks5_handshake_timeout_and_replies_honestly()
+-> Result<(), Box<dyn Error>> {
+    if current_process_euid() == 0 {
+        return Err("tests must run non-root (REQ-V2-S01)".into());
+    }
+    let rt = build_rt()?;
+
+    struct DelayedLoopbackConnector {
+        redirect_target: SocketAddr,
+        delay: Duration,
+        stall: bool,
+    }
+
+    impl UpstreamConnector for DelayedLoopbackConnector {
+        fn connect(&self, target: SocketAddr, timeout: Duration) -> ConnectFuture<'_> {
+            let actual = if target.ip() == IpAddr::V4(PUBLIC_TEST_IP) {
+                self.redirect_target
+            } else {
+                target
+            };
+            let delay = self.delay;
+            let stall = self.stall;
+            Box::pin(async move {
+                let fut = async move {
+                    if stall {
+                        pending::<()>().await;
+                    }
+                    tokio::time::sleep(delay).await;
+                    let stream = TcpStream::connect(actual)
+                        .await
+                        .map_err(|err| UpstreamConnectError::from_io_error(&err))?;
+                    configure_relay_socket(&stream).map_err(|_| UpstreamConnectError::Other)?;
+                    let local = stream
+                        .local_addr()
+                        .map_err(|err| UpstreamConnectError::from_io_error(&err))?;
+                    Ok((stream, local))
+                };
+                match tokio::time::timeout(timeout, fut).await {
+                    Ok(res) => res,
+                    Err(_) => Err(UpstreamConnectError::TimedOut),
+                }
+            })
+        }
+    }
+
+    rt.block_on(async {
+        let upstream_listener =
+            TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
+        let upstream_addr = upstream_listener.local_addr()?;
+        let upstream_task = tokio::spawn(async move {
+            let (mut s, _) = upstream_listener.accept().await?;
+            let mut buf = [0_u8; 8];
+            let n = s.read(&mut buf).await?;
+            s.write_all(&buf[..n]).await?;
+            s.shutdown().await?;
+            Ok::<(), std::io::Error>(())
+        });
+
+        let timeouts = TimeoutBudget::try_new(500, 500, 1_000, 200, 5_000, 10_000)?;
+        let budget = ResourceBudget::try_new(8, timeouts)?;
+        let proxy_cfg = ProxyConfig::from_current_rlimit(IpAddr::V4(Ipv4Addr::LOCALHOST), budget)?;
+        let policy = DestinationPolicy::new(false, &[443])?;
+
+        // Case 1: `connect` finishes in 600ms (> 500ms socks5_handshake_ms, < 800ms connect_timeout)
+        // -> must succeed (`0x00`) and relay bytes instead of aborting at 500ms.
+        let controller_ok = ProxyAdmissionController::new(
+            proxy_cfg,
+            LocalPeerAuthorizer::from_current_process(LinuxPeerUidProvider)?,
+            BoundedResolver::new(policy.clone(), budget, Arc::new(FixedPublicDns)),
+        );
+        let proxy_ok = LocalLoopbackProxy::bind_ephemeral(controller_ok).await?;
+        let addr_ok = proxy_ok.local_addr();
+        let (tx1, rx1) = oneshot::channel::<()>();
+        let task1 = tokio::spawn(async move {
+            proxy_ok
+                .serve_with_connector_until(
+                    Arc::new(DelayedLoopbackConnector {
+                        redirect_target: upstream_addr,
+                        delay: Duration::from_millis(600),
+                        stall: false,
+                    }),
+                    RelayConfig {
+                        connect_timeout: Duration::from_millis(850),
+                        half_close_timeout: Duration::from_secs(1),
+                        idle_timeout: Duration::from_secs(1),
+                        buffer_bytes: 4096,
+                    },
+                    Duration::from_millis(200),
+                    async {
+                        let _ = rx1.await;
+                    },
+                )
+                .await
+        });
+
+        let mut client1 = TcpStream::connect(addr_ok).await?;
+        let rep1 = socks5_handshake(
+            &mut client1,
+            &make_domain_connect("slow.example.test", 443)?,
+        )
+        .await?;
+        assert_eq!(rep1[1], Socks5ReplyCode::Succeeded.as_byte());
+        client1.write_all(b"ok").await?;
+        client1.shutdown().await?;
+        let mut echoed = Vec::new();
+        client1.read_to_end(&mut echoed).await?;
+        assert_eq!(echoed, b"ok");
+        let _ = tx1.send(());
+        assert_eq!(task1.await?, Ok(()));
+        upstream_task.await??;
+
+        // Case 2: stalled connect with `connect_timeout = 650ms` (> 500ms socks5_handshake_ms)
+        // -> must return RFC 1928 `0x04` HostUnreachable instead of silent EOF at 500ms.
+        let controller_to = ProxyAdmissionController::new(
+            proxy_cfg,
+            LocalPeerAuthorizer::from_current_process(LinuxPeerUidProvider)?,
+            BoundedResolver::new(policy, budget, Arc::new(FixedPublicDns)),
+        );
+        let proxy_to = LocalLoopbackProxy::bind_ephemeral(controller_to).await?;
+        let addr_to = proxy_to.local_addr();
+        let ctrl_to = Arc::clone(proxy_to.controller());
+        let (tx2, rx2) = oneshot::channel::<()>();
+        let task2 = tokio::spawn(async move {
+            proxy_to
+                .serve_with_connector_until(
+                    Arc::new(DelayedLoopbackConnector {
+                        redirect_target: upstream_addr,
+                        delay: Duration::ZERO,
+                        stall: true,
+                    }),
+                    RelayConfig {
+                        connect_timeout: Duration::from_millis(650),
+                        half_close_timeout: Duration::from_secs(1),
+                        idle_timeout: Duration::from_secs(1),
+                        buffer_bytes: 4096,
+                    },
+                    Duration::from_millis(200),
+                    async {
+                        let _ = rx2.await;
+                    },
+                )
+                .await
+        });
+
+        let mut client2 = TcpStream::connect(addr_to).await?;
+        let rep2 = socks5_handshake(
+            &mut client2,
+            &make_domain_connect("stall.example.test", 443)?,
+        )
+        .await?;
+        assert_eq!(rep2[1], Socks5ReplyCode::HostUnreachable.as_byte());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            ctrl_to.quotas().available_handshakes(),
+            usize::from(MAX_PENDING_HANDSHAKES)
+        );
+        assert_eq!(ctrl_to.quotas().available_connections(), 8);
+
+        let _ = tx2.send(());
+        assert_eq!(task2.await?, Ok(()));
+
+        Ok::<(), Box<dyn Error>>(())
+    })?;
+
+    Ok(())
+}

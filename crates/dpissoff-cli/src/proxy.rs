@@ -701,11 +701,14 @@ async fn handle_socks5_connection<P, B, C>(
         return;
     }
 
-    let _ = configure_relay_socket(&stream);
+    if configure_relay_socket(&stream).is_err() {
+        drop(stream);
+        return;
+    }
     let handshake_timeout =
         Duration::from_millis(controller.config().timeouts().socks5_handshake_ms());
 
-    let established = tokio::time::timeout(handshake_timeout, async {
+    let parsed_request = tokio::time::timeout(handshake_timeout, async {
         // Phase 1: Bounded SOCKS5 greeting (`<= 257` bytes).
         let mut greet_buf = [0_u8; MAX_SOCKS5_GREETING_BYTES];
         let mut greet_len = 0_usize;
@@ -797,41 +800,59 @@ async fn handle_socks5_connection<P, B, C>(
         };
 
         // Handshake-only mode (`serve_until`) avoids outbound connects and returns honest `0x01`.
-        let Some((connector, relay_cfg)) = relay else {
+        if relay.is_none() {
             let reply = encode_socks5_reply(Socks5ReplyCode::GeneralFailure, local_addr);
             let _ = stream.write_all(&reply).await;
             let _ = stream.shutdown().await;
             return None;
-        };
-
-        // Phase 4: Establish upstream TCP socket, send `0x00` reply, and hand over to relay.
-        let (upstream, upstream_local) = match connector
-            .connect(verified_target, relay_cfg.connect_timeout)
-            .await
-        {
-            Ok(connected) => connected,
-            Err(err) => {
-                let reply = encode_socks5_reply(err.socks5_reply_code(), local_addr);
-                let _ = stream.write_all(&reply).await;
-                let _ = stream.shutdown().await;
-                return None;
-            }
-        };
-
-        let ok_reply = encode_socks5_reply(Socks5ReplyCode::Succeeded, upstream_local);
-        if stream.write_all(&ok_reply).await.is_err() {
-            return None;
         }
+
         let pipelined_app = req_buf[req_consumed..req_len].to_vec();
-        Some((upstream, pipelined_app, relay_cfg))
+        Some((verified_target, pipelined_app))
     })
     .await;
+
+    let Ok(Some((verified_target, pipelined_app))) = parsed_request else {
+        drop(hs_permit);
+        return;
+    };
+
+    let Some((connector, relay_cfg)) = relay else {
+        drop(hs_permit);
+        return;
+    };
+
+    // Phase 4: Establish upstream TCP socket under its own `connect_timeout` budget so
+    // `socks5_handshake_ms` does not prematurely truncate legitimate upstream connect timeouts
+    // or suppress RFC 1928 connect error replies (`0x04` / `0x05`).
+    let (upstream, upstream_local) = match connector
+        .connect(verified_target, relay_cfg.connect_timeout)
+        .await
+    {
+        Ok(connected) => connected,
+        Err(err) => {
+            let reply = encode_socks5_reply(err.socks5_reply_code(), local_addr);
+            let _ = tokio::time::timeout(handshake_timeout, async {
+                let _ = stream.write_all(&reply).await;
+                let _ = stream.shutdown().await;
+            })
+            .await;
+            drop(hs_permit);
+            return;
+        }
+    };
+
+    let ok_reply = encode_socks5_reply(Socks5ReplyCode::Succeeded, upstream_local);
+    let reply_sent = matches!(
+        tokio::time::timeout(handshake_timeout, stream.write_all(&ok_reply)).await,
+        Ok(Ok(()))
+    );
 
     // Release handshake-phase quota immediately before long-lived TCP relay starts;
     // `_conn_permit` remains held until relay completes or task is cancelled.
     drop(hs_permit);
 
-    if let Ok(Some((upstream, pipelined_app, relay_cfg))) = established {
+    if reply_sent {
         let _stats = relay_bidirectional(stream, upstream, &pipelined_app, relay_cfg).await;
     }
 }
