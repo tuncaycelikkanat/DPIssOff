@@ -553,9 +553,17 @@ fn managed_session_cleans_up_on_error_and_tokio_abort_cancellation() -> Result<(
         .build()?;
 
     let s_err = make_session("dead0001", 801, 8001, 802, 8002, 43001)?;
+    let s_bystander = make_session("dead0003", 805, 8005, 806, 8006, 43003)?;
     storage.insert_valid(s_err.clone())?;
+    storage.insert_valid(s_bystander.clone())?;
     let err_res: CoreResult<()> = {
-        let _guard = ManagedSession::new(Arc::clone(&storage), s_err.clone());
+        let mut guard = ManagedSession::new(Arc::clone(&storage), s_err.clone());
+        // Cross-session update attempt must fail closed without modifying bystander.
+        assert!(matches!(
+            guard.update(s_bystander.clone()),
+            Err(CoreError::InvalidMetadata(_))
+        ));
+        assert_eq!(guard.metadata(), &s_err);
         Err(CoreError::RuntimeDirectory(
             "simulated startup failure".to_owned(),
         ))
@@ -565,6 +573,10 @@ fn managed_session_cleans_up_on_error_and_tokio_abort_cancellation() -> Result<(
         storage
             .read_session_if_exists(s_err.session_id())?
             .is_none()
+    );
+    assert_eq!(
+        storage.read_session_if_exists(s_bystander.session_id())?,
+        Some(s_bystander)
     );
 
     // Tokio task cancellation (`abort()`) must still drop `ManagedSession` and prune its record.

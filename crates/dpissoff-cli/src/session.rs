@@ -335,8 +335,25 @@ impl<S: SessionStorage> ManagedSession<S> {
         &self.metadata
     }
 
-    /// Updates persisted session metadata and refreshes the guard's tracked snapshot.
+    /// Updates persisted session metadata after enforcing immutable identity continuity
+    /// (`session_id`, `profile_name`, `dpissoff_identity`, `scope_unit`), then refreshes
+    /// the guard's tracked snapshot.
     pub fn update(&mut self, updated: SessionMetadata) -> CoreResult<()> {
+        if !self.active {
+            return Err(CoreError::InvalidMetadata(
+                "cannot update an inactive managed session".to_owned(),
+            ));
+        }
+        if updated.session_id() != self.metadata.session_id()
+            || updated.profile_name() != self.metadata.profile_name()
+            || updated.dpissoff_identity() != self.metadata.dpissoff_identity()
+            || updated.scope_unit() != self.metadata.scope_unit()
+        {
+            return Err(CoreError::InvalidMetadata(
+                "managed session update rejected because immutable session identity changed"
+                    .to_owned(),
+            ));
+        }
         let _ = self.storage.update_session(&updated)?;
         self.metadata = updated;
         Ok(())
@@ -853,6 +870,59 @@ mod tests {
         assert_eq!(
             storage.read_session_if_exists(initial.session_id())?,
             Some(replacement)
+        );
+
+        // Attempting `ManagedSession::update` with another session's ID or changed immutable
+        // identity must fail closed BEFORE touching storage, leaving other sessions intact.
+        let owned = sample_meta("bbbbbbbb", 100, 1000, 101, 1001)?;
+        let victim = sample_meta("cccccccc", 200, 2000, 201, 2001)?;
+        storage.insert_valid(owned.clone())?;
+        storage.insert_valid(victim.clone())?;
+
+        {
+            let mut checked_guard = ManagedSession::new(Arc::clone(&storage), owned.clone());
+            assert!(matches!(
+                checked_guard.update(victim.clone()),
+                Err(CoreError::InvalidMetadata(_))
+            ));
+
+            let mut changed_pid = owned.to_raw();
+            changed_pid.dpissoff_pid = 999;
+            assert!(matches!(
+                checked_guard.update(SessionMetadata::try_new(changed_pid)?),
+                Err(CoreError::InvalidMetadata(_))
+            ));
+
+            let mut changed_ticks = owned.to_raw();
+            changed_ticks.dpissoff_start_time_ticks = 9999;
+            assert!(matches!(
+                checked_guard.update(SessionMetadata::try_new(changed_ticks)?),
+                Err(CoreError::InvalidMetadata(_))
+            ));
+
+            let other_profile = ProfileName::parse("firefox")?;
+            let mut changed_profile = owned.to_raw();
+            changed_profile.profile_name = other_profile.as_str().to_owned();
+            changed_profile.scope_unit = owned.session_id().scope_unit(&other_profile);
+            assert!(matches!(
+                checked_guard.update(SessionMetadata::try_new(changed_profile)?),
+                Err(CoreError::InvalidMetadata(_))
+            ));
+
+            assert_eq!(checked_guard.metadata(), &owned);
+            assert_eq!(
+                storage.read_session_if_exists(victim.session_id())?,
+                Some(victim.clone())
+            );
+        }
+        assert!(
+            storage
+                .read_session_if_exists(owned.session_id())?
+                .is_none()
+        );
+        assert_eq!(
+            storage.read_session_if_exists(victim.session_id())?,
+            Some(victim)
         );
 
         Ok(())
