@@ -17,10 +17,9 @@ jobs:
     name: Build, Lint & Test (stable)
     runs-on: ubuntu-latest
     steps:
-      # NOTE (M1-005): No remote repository or network access exists during local setup.
-      # Pin verified immutable commit SHAs for third-party actions before enabling remote CI.
+      # M1-005: Third-party GitHub Actions are pinned to verified immutable commit SHAs.
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
 
       - name: Verify active stable Rust toolchain
         run: |
@@ -45,7 +44,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
 
       - name: Install MSRV 1.85.0 toolchain
         run: |
@@ -64,9 +63,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
 
       - name: Run cargo-deny check
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           arguments: --locked check
