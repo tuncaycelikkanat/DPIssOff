@@ -18,6 +18,10 @@ use dpissoff_core::{CoreError, CoreResult, ensure_non_root_euid, parse_proc_stat
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, geteuid, pidfd_open, pidfd_send_signal};
 
+const DEFAULT_KILL_REAP_TIMEOUT: Duration = Duration::from_millis(500);
+const DEFAULT_DROP_TIMEOUT: Duration = Duration::from_millis(100);
+const REAP_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
 const PROXY_ENV_VARS: [&str; 6] = [
     "ALL_PROXY",
     "HTTPS_PROXY",
@@ -319,8 +323,7 @@ impl ControlledChildGuard {
         let pid_wrapped = match u32_to_pid(pid) {
             Some(p) => p,
             None => {
-                let _ = child.kill();
-                let _ = child.wait();
+                abort_unreaped_child(&mut child);
                 return Err(CoreError::RuntimeDirectory(
                     "spawned child returned invalid pid".to_owned(),
                 ));
@@ -330,8 +333,7 @@ impl ControlledChildGuard {
         let pidfd = match pidfd_open(pid_wrapped, PidfdFlags::NONBLOCK) {
             Ok(fd) => fd,
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                abort_unreaped_child(&mut child);
                 return Err(CoreError::RuntimeDirectory(
                     "failed to open pidfd for spawned child process".to_owned(),
                 ));
@@ -341,8 +343,7 @@ impl ControlledChildGuard {
         let identity = match inspect_process_identity(pid) {
             Ok(id) => id,
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                abort_unreaped_child(&mut child);
                 return Err(err);
             }
         };
@@ -383,58 +384,138 @@ impl ControlledChildGuard {
     }
 
     /// Sends `SIGTERM` via `pidfd_send_signal`, waits up to `grace`, and escalates to
-    /// `SIGKILL` before reaping with `wait()`.
+    /// `SIGKILL` with a bounded reap timeout so cleanup cannot block indefinitely.
     pub fn terminate_gracefully(&mut self, grace: Duration) -> CoreResult<ExitStatus> {
-        if let Some(status) = self.try_wait()? {
-            return Ok(status);
-        }
-
-        let _ = self.handle.send_signal(ProcessSignal::Term);
-        let deadline = Instant::now() + grace;
-        loop {
-            if let Some(status) = self.try_wait()? {
-                return Ok(status);
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        let _ = self.handle.send_signal(ProcessSignal::Kill);
-        let Some(mut child) = self.child.take() else {
-            return Err(CoreError::RuntimeDirectory(
-                "child process handle missing during wait".to_owned(),
-            ));
-        };
-        child.wait().map_err(|_| {
-            CoreError::RuntimeDirectory("failed to reap controlled child process".to_owned())
-        })
+        terminate_child_with_signaler(
+            &mut self.child,
+            &self.handle,
+            grace,
+            DEFAULT_KILL_REAP_TIMEOUT,
+        )
     }
 }
 
 impl Drop for ControlledChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            match child.try_wait() {
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => {
-                    let _ = self.handle.send_signal(ProcessSignal::Term);
-                    let deadline = Instant::now() + Duration::from_millis(100);
-                    loop {
-                        if let Ok(Some(_)) = child.try_wait() {
-                            return;
-                        }
-                        if Instant::now() >= deadline {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    let _ = self.handle.send_signal(ProcessSignal::Kill);
-                    let _ = child.wait();
-                }
+            drop_child_with_signaler(
+                &mut child,
+                &self.handle,
+                DEFAULT_DROP_TIMEOUT,
+                DEFAULT_DROP_TIMEOUT,
+            );
+        }
+    }
+}
+
+fn abort_unreaped_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = reap_child_bounded(child, DEFAULT_DROP_TIMEOUT);
+}
+
+fn reap_child_bounded(child: &mut Child, timeout: Duration) -> CoreResult<Option<ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let status = child.try_wait().map_err(|_| {
+            CoreError::RuntimeDirectory("failed to poll controlled child status".to_owned())
+        })?;
+        if status.is_some() {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(REAP_POLL_INTERVAL);
+    }
+}
+
+fn terminate_child_with_signaler<S: SignallableProcess>(
+    child_slot: &mut Option<Child>,
+    signaler: &S,
+    grace: Duration,
+    kill_reap_timeout: Duration,
+) -> CoreResult<ExitStatus> {
+    let Some(child) = child_slot.as_mut() else {
+        return Err(CoreError::RuntimeDirectory(
+            "child process has already been reaped".to_owned(),
+        ));
+    };
+    if let Some(status) = child
+        .try_wait()
+        .map_err(|_| CoreError::RuntimeDirectory("failed to poll controlled child status".into()))?
+    {
+        *child_slot = None;
+        return Ok(status);
+    }
+
+    match signaler.send_signal(ProcessSignal::Term) {
+        Ok(()) => {
+            if let Some(status) = reap_child_bounded(child, grace)? {
+                *child_slot = None;
+                return Ok(status);
             }
         }
+        Err(SignalError::ProcessExited) => {
+            if let Some(status) = reap_child_bounded(child, kill_reap_timeout)? {
+                *child_slot = None;
+                return Ok(status);
+            }
+            return Err(CoreError::RuntimeDirectory(
+                "exited controlled child process did not complete reap within bounded timeout"
+                    .to_owned(),
+            ));
+        }
+        Err(SignalError::PermissionDenied | SignalError::Unsupported | SignalError::Failed) => {}
+    }
+
+    match signaler.send_signal(ProcessSignal::Kill) {
+        Ok(()) | Err(SignalError::ProcessExited) => {
+            if let Some(status) = reap_child_bounded(child, kill_reap_timeout)? {
+                *child_slot = None;
+                Ok(status)
+            } else {
+                Err(CoreError::RuntimeDirectory(
+                    "controlled child process did not exit within bounded SIGKILL reap timeout"
+                        .to_owned(),
+                ))
+            }
+        }
+        Err(SignalError::PermissionDenied | SignalError::Unsupported | SignalError::Failed) => {
+            Err(CoreError::RuntimeDirectory(
+                "failed to deliver termination signal to controlled child process".to_owned(),
+            ))
+        }
+    }
+}
+
+fn drop_child_with_signaler<S: SignallableProcess>(
+    child: &mut Child,
+    signaler: &S,
+    term_grace: Duration,
+    kill_reap_timeout: Duration,
+) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+
+    match signaler.send_signal(ProcessSignal::Term) {
+        Ok(()) => {
+            if matches!(reap_child_bounded(child, term_grace), Ok(Some(_))) {
+                return;
+            }
+        }
+        Err(SignalError::ProcessExited) => {
+            let _ = reap_child_bounded(child, kill_reap_timeout);
+            return;
+        }
+        Err(SignalError::PermissionDenied | SignalError::Unsupported | SignalError::Failed) => {}
+    }
+
+    match signaler.send_signal(ProcessSignal::Kill) {
+        Ok(()) | Err(SignalError::ProcessExited) => {
+            let _ = reap_child_bounded(child, kill_reap_timeout);
+        }
+        Err(SignalError::PermissionDenied | SignalError::Unsupported | SignalError::Failed) => {}
     }
 }
 
@@ -535,6 +616,85 @@ mod tests {
             ControlledChildGuard::spawn_absolute(Path::new("sleep"), &["1"]),
             Err(CoreError::InvalidArgument(_))
         ));
+        Ok(())
+    }
+
+    struct StubSignaler {
+        term_res: Result<(), SignalError>,
+        kill_res: Result<(), SignalError>,
+    }
+
+    impl SignallableProcess for StubSignaler {
+        fn send_signal(&self, signal: ProcessSignal) -> Result<(), SignalError> {
+            match signal {
+                ProcessSignal::Term => self.term_res,
+                ProcessSignal::Kill => self.kill_res,
+            }
+        }
+    }
+
+    #[test]
+    fn controlled_child_termination_and_drop_handle_signal_errors_and_bounded_timeouts()
+    -> Result<(), Box<dyn Error>> {
+        // 1. Signal error (PermissionDenied) must fail fast without waiting `grace` or blocking.
+        let child = Command::new("/usr/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut slot = Some(child);
+        let denied = StubSignaler {
+            term_res: Err(SignalError::PermissionDenied),
+            kill_res: Err(SignalError::PermissionDenied),
+        };
+        let started = Instant::now();
+        let res = terminate_child_with_signaler(
+            &mut slot,
+            &denied,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        assert!(matches!(res, Err(CoreError::RuntimeDirectory(_))));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Clean up the spawned child via `drop_child_with_signaler` failure path + real kill.
+        if let Some(mut c) = slot.take() {
+            let started_drop = Instant::now();
+            drop_child_with_signaler(
+                &mut c,
+                &denied,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            );
+            assert!(started_drop.elapsed() < Duration::from_secs(1));
+            let _ = c.kill();
+            let _ = reap_child_bounded(&mut c, Duration::from_millis(500));
+        }
+
+        // 2. Short-lived child hitting `SignalError::ProcessExited` skips `grace` and reaps
+        //    within `kill_reap_timeout`.
+        let short_child = Command::new("/usr/bin/sleep")
+            .arg("0.03")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut slot_done = Some(short_child);
+        let exited_sig = StubSignaler {
+            term_res: Err(SignalError::ProcessExited),
+            kill_res: Err(SignalError::ProcessExited),
+        };
+        let started_exited = Instant::now();
+        let status = terminate_child_with_signaler(
+            &mut slot_done,
+            &exited_sig,
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        )?;
+        assert!(status.success());
+        assert!(started_exited.elapsed() < Duration::from_secs(1));
+
         Ok(())
     }
 }
