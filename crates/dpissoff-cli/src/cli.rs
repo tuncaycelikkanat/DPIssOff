@@ -291,7 +291,7 @@ fn parse_profile_rm_args(tail: &[&str]) -> CoreResult<Command> {
 fn parse_profile_new_args(tail: &[&str]) -> CoreResult<Command> {
     let Some((&raw_name, opts)) = tail.split_first() else {
         return Err(CoreError::InvalidArgument(
-            "usage: dpissoff profile new <name> --exec <path> [--kind generic|chromium] [--port <port>] [--domain <pattern>] [--strategy <spec>]"
+            "usage: dpissoff profile new <name> --exec <path> [--kind generic|chromium] [--port <port>] [--domain <pattern>] [--strategy <spec>] [--arg <arg>] [--lockfile <hint>]"
                 .to_owned(),
         ));
     };
@@ -964,7 +964,7 @@ Usage:
   {APP_NAME} doctor [--json] [--redact]
   {APP_NAME} profile list [--json]
   {APP_NAME} profile show <name> [--json]
-  {APP_NAME} profile new <name> --exec <path> [--kind generic|chromium] [--port <port>] [--domain <pattern>] [--strategy <spec>]
+  {APP_NAME} profile new <name> --exec <path> [--kind generic|chromium] [--port <port>] [--domain <pattern>] [--strategy <spec>] [--arg <arg>] [--lockfile <hint>]
   {APP_NAME} profile validate <path|name>
   {APP_NAME} profile rm <name>
   {APP_NAME} config validate <path>
@@ -1181,6 +1181,8 @@ mod tests {
         assert!(help.contains("Mind your own packets."));
         assert!(help.contains("profile list"));
         assert!(help.contains("profile new"));
+        assert!(help.contains("--arg <arg>"));
+        assert!(help.contains("--lockfile <hint>"));
         assert!(help.contains("not implemented yet"));
         assert_eq!(version_text(), format!("dpissoff {expected_version}"));
         assert_eq!(format_status_json(&[]), "{\n  \"sessions\": []\n}");
