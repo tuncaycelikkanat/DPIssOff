@@ -1,0 +1,21 @@
+# Synthetic single-record TLS ClientHello with SNI "example.com" and supported_versions TLS 1.3
+# Record Header: type=0x16, version=0x0301, payload_len=74 (0x004a)
+16 03 01 00 4a
+# Handshake Header: ClientHello=0x01, len=70 (0x000046)
+01 00 00 46
+# legacy_version TLS 1.2 (0x0303)
+03 03
+# 32-byte synthetic random
+00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f
+10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f
+# session_id_len=0, cipher_suites_len=2 (TLS_AES_128_GCM_SHA256), compression_methods_len=1 (null)
+00
+00 02 13 01
+01 00
+# extensions_len=27 (0x001b)
+00 1b
+# SNI extension (0x0000): ext_len=16, list_len=14, host_name(0x00), len=11 ("example.com")
+00 00 00 10 00 0e 00 00 0b
+65 78 61 6d 70 6c 65 2e 63 6f 6d
+# supported_versions extension (0x002b): ext_len=3, list_len=2, TLS 1.3 (0x0304)
+00 2b 00 03 02 03 04

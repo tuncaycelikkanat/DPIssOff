@@ -173,46 +173,9 @@ pub struct DomainPattern(String);
 impl DomainPattern {
     /// Validates a DNS domain pattern, rejecting schemes, ports, paths, and invalid wildcards.
     pub fn parse(raw: &str) -> CoreResult<Self> {
-        if raw.is_empty() || raw.len() > 253 {
-            return Err(CoreError::InvalidProfile(
-                "domain pattern must be 1..=253 bytes".to_owned(),
-            ));
-        }
-        if has_control_chars(raw) || raw.chars().any(char::is_whitespace) {
-            return Err(CoreError::InvalidProfile(
-                "domain pattern must not contain whitespace or control characters".to_owned(),
-            ));
-        }
-
-        let host_part = raw.strip_prefix("*.").unwrap_or(raw);
-        if host_part.contains('*') || host_part.is_empty() {
-            return Err(CoreError::InvalidProfile(
-                "domain wildcard is only allowed as a single leading '*.' prefix".to_owned(),
-            ));
-        }
-
-        for label in host_part.split('.') {
-            if label.is_empty() || label.len() > 63 {
-                return Err(CoreError::InvalidProfile(
-                    "domain label must be 1..=63 bytes".to_owned(),
-                ));
-            }
-            if label.starts_with('-') || label.ends_with('-') {
-                return Err(CoreError::InvalidProfile(
-                    "domain label cannot start or end with '-'".to_owned(),
-                ));
-            }
-            if !label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
-                return Err(CoreError::InvalidProfile(
-                    "domain label contains invalid hostname characters".to_owned(),
-                ));
-            }
-        }
-
-        Ok(Self(raw.to_ascii_lowercase()))
+        let normalized = crate::domain::validate_domain_pattern(raw)
+            .map_err(|err| CoreError::InvalidProfile(err.detail().to_owned()))?;
+        Ok(Self(normalized))
     }
 
     /// Returns the canonical lowercase domain pattern.
@@ -621,6 +584,7 @@ mod tests {
         assert!(StrategySpec::parse("split:16385").is_err());
         assert!(DomainPattern::parse("https://discord.com").is_err());
         assert!(DomainPattern::parse("discord.*.com").is_err());
+        assert!(DomainPattern::parse("*.com").is_err());
         assert!(DomainPattern::parse("-bad.com").is_err());
 
         let zero_port = r#"

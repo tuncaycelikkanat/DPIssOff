@@ -44,8 +44,8 @@ Herhangi bir göreve başlamadan önce şu sırayla incele:
 ## 4. Mimari, Crate ve Güvenlik Kuralları (İhlal Edilemez)
 
 1. **2-Crate Sınırı ([docs/REPOSITORY_STRUCTURE.md](./docs/REPOSITORY_STRUCTURE.md)):**
-   - `dpissoff-core`: `#![forbid(unsafe_code)]`, sıfır I/O, sıfır `tokio`, sıfır OS çağrısı.
-   - `unsafe` yalnızca `crates/dpissoff-cli/src/sys/` içinde (`NETLINK_SOCK_DIAG`, `pidfd_open`, `setsockopt`, `euid`/`getrlimit`) bulunabilir; her blok hemen üzerinde `// SAFETY: ...` yorumu taşır.
+   - Hem `dpissoff-core` hem `dpissoff-cli` üzerinde `#![forbid(unsafe_code)]` korunur (`dpissoff-core` sıfır I/O, sıfır `tokio`, sıfır OS çağrısı içerir).
+   - `crates/dpissoff-cli/src/sys/` altındaki Linux syscall adaptörleri (`NETLINK_SOCK_DIAG`, `pidfd_open`, `getrlimit`, opsiyonel `setsockopt`) proje kodunda doğrudan `unsafe` ihtiyacını ortadan kaldırmak için `rustix`'in güvenli Rust API'lerini tercih eder; bu yaklaşım bağımlılıkların kendi içlerinde `unsafe` içermediği garantisini vermez. `rustix` MSRV (`1.85.0`) veya `deny.toml` ile uyumsuz çıkarsa `libc` / `unsafe` seçeneğine otomatik geçiş yapılmaz (açık yeniden karar gerekir); tam MSRV ve `Cargo.lock` uyumluluğu M3 Part 2 bağımlılık eklemesinde doğrulanacaktır.
 2. **Root Reddi (`REQ-V2-S01`):** `dpissoff` başlangıçta `euid == 0` kontrolü yapıp hemen çıkmalıdır; MVP'de capability, `sudo`, firewall veya sistem DNS değişikliği yasaktır.
 3. **Shell Yasağı (`REQ-V2-S05`):** `sh -c`, `bash -c` veya shell string birleştirme kesinlikle yasaktır. Alt süreçler yalnızca `argv` dizisiyle ve mutlak yol doğrulanarak (`systemd-run --user --scope --slice=app.slice ... -- <exec>`) çalıştırılır.
 4. **Ortam Değişkeni Sızıntısı Yasağı:** Hedef uygulamaya `ALL_PROXY` / `HTTPS_PROXY` gibi env değişkenleri enjekte etme.

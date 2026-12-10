@@ -28,5 +28,12 @@ DPIssOff ağ ayrıştırıcıları (`ClientHello`, HTTP `Host`, SOCKS5) güvenil
 ## Status
 **ACCEPTED** — `POC-13` (`OQ-11`) gerçek host benchmarkları ile doğrulandı.
 
+## Amendment — M3 Güvenlik Karar Hizalaması (`97142fa` sonrası)
+- **Gerekçe:** `rustix` (`net`, `process`), `NETLINK_SOCK_DIAG`, `getrlimit` ve `pidfd_open` gereksinimlerini güvenli Rust API'leriyle (`OwnedFd`, tip güvenli `Errno`) karşılayabildiği için `dpissoff-cli/src/sys/` içinde doğrudan `unsafe` yazma ihtiyacı ortadan kalkmaktadır.
+- **`#![forbid(unsafe_code)]`:** Mevcut 2-crate yapısında `#![forbid(unsafe_code)]` hem `dpissoff-core` hem de `dpissoff-cli` üzerinde korunacaktır.
+- **Bağımlılık Sınırı:** `rustix` tercihi yalnızca proje kaynak kodundaki doğrudan `unsafe` ihtiyacını azaltmayı amaçlar; üçüncü parti bağımlılıkların kendi içlerinde `unsafe` içermediği garantisini vermez.
+- **Otomatik Fallback Yok:** `rustix` MSRV `1.85.0` veya `deny.toml` politikalarıyla uyumsuz çıkarsa `libc` / `unsafe` seçeneğine otomatik geçiş yapılmaz; yeni bir mimari/güvenlik kararı gerekir.
+- **Doğrulama Durumu:** MSRV `1.85.0`, dual lisans (`MIT OR Apache-2.0`) ve `cargo deny check` uyumluluğu `Cargo.toml`/`Cargo.lock` üzerinden **henüz tam doğrulanmamıştır** (`rustix` henüz workspace'e eklenmemiştir; M3 Part 2 bağımlılık eklemesinde doğrulanacaktır).
+
 ## Supersedes
 Revises archived V1 `ADR-0001` (`0001-language-rust.md`).

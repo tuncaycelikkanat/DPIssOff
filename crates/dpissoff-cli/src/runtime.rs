@@ -488,34 +488,96 @@ fn verify_existing_base_dir(base_dir: &Path, expected_uid: u32) -> CoreResult<()
             "XDG_RUNTIME_DIR must have exact 0700 permissions".to_owned(),
         ));
     }
+    let uid_map = fs::read_to_string("/proc/self/uid_map").map_err(|_| {
+        CoreError::FilesystemSecurity("unable to inspect /proc/self/uid_map".to_owned())
+    })?;
+    if !validate_uid_map_for_user(&uid_map, expected_uid) {
+        return Err(CoreError::FilesystemSecurity(
+            "process /proc/self/uid_map is malformed or ambiguous for current user".to_owned(),
+        ));
+    }
+
     for ancestor in base_dir.ancestors().skip(1) {
-        let anc_meta = fs::metadata(ancestor).map_err(|_| {
+        let anc_meta = fs::symlink_metadata(ancestor).map_err(|_| {
             CoreError::FilesystemSecurity(
                 "XDG_RUNTIME_DIR ancestor directory cannot be inspected".to_owned(),
             )
         })?;
-        if !anc_meta.is_dir() {
+        if anc_meta.file_type().is_symlink() || !anc_meta.is_dir() {
             return Err(CoreError::FilesystemSecurity(
-                "XDG_RUNTIME_DIR ancestor path is not a directory".to_owned(),
+                "XDG_RUNTIME_DIR ancestor path must be a real directory, not a symlink".to_owned(),
             ));
         }
-        let anc_uid = anc_meta.uid();
-        // Allow root (0), the verified user, or Linux's user-namespace overflow UID (65534)
-        // for OS root-owned ancestors like `/` or sticky `/tmp` when running inside rootless
-        // user namespaces.
-        if anc_uid != 0 && anc_uid != 65_534 && anc_uid != expected_uid {
-            return Err(CoreError::FilesystemSecurity(
-                "XDG_RUNTIME_DIR ancestor is owned by another non-root user".to_owned(),
-            ));
+        check_ancestor_trust(anc_meta.uid(), anc_meta.mode(), expected_uid)?;
+    }
+    Ok(())
+}
+
+/// Strictly validates `/proc/self/uid_map` for `expected_uid`.
+///
+/// Rejects (`false`) empty maps, malformed lines, non-numeric fields, zero-length
+/// mappings, `u32` range overflows, and maps where `expected_uid` is not covered.
+fn validate_uid_map_for_user(uid_map: &str, expected_uid: u32) -> bool {
+    const MAX_UID_SPACE: u64 = (u32::MAX as u64) + 1;
+
+    let mut any_entry = false;
+    let mut expected_uid_mapped = false;
+
+    for line in uid_map.lines() {
+        if line.trim().is_empty() {
+            continue;
         }
-        let anc_mode = anc_meta.mode();
-        let world_writable = (anc_mode & 0o002) != 0;
-        let sticky = (anc_mode & 0o1000) != 0;
-        if world_writable && !sticky {
-            return Err(CoreError::FilesystemSecurity(
-                "XDG_RUNTIME_DIR ancestor is world-writable without sticky bit".to_owned(),
-            ));
+        let mut parts = line.split_whitespace();
+        let (Some(inside), Some(outside), Some(len)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if parts.next().is_some() {
+            return false;
         }
+        let (Ok(inside_uid), Ok(outside_uid), Ok(range_len)) = (
+            inside.parse::<u32>(),
+            outside.parse::<u32>(),
+            len.parse::<u32>(),
+        ) else {
+            return false;
+        };
+        if range_len == 0 {
+            return false;
+        }
+        let inside_end = u64::from(inside_uid).saturating_add(u64::from(range_len));
+        let outside_end = u64::from(outside_uid).saturating_add(u64::from(range_len));
+        if inside_end > MAX_UID_SPACE || outside_end > MAX_UID_SPACE {
+            return false;
+        }
+
+        any_entry = true;
+        let inside_start = u64::from(inside_uid);
+        let exp = u64::from(expected_uid);
+        if exp >= inside_start && exp < inside_end {
+            expected_uid_mapped = true;
+        }
+    }
+
+    any_entry && expected_uid_mapped
+}
+
+/// Verifies ancestor directory ownership (`0` or `expected_uid`) and mode bits.
+///
+/// Ambiguous ownership states (including `overflowuid` in unmapped-root user namespaces,
+/// which conflates host root `0` with all other unmapped host UIDs) fail closed.
+fn check_ancestor_trust(anc_uid: u32, anc_mode: u32, expected_uid: u32) -> CoreResult<()> {
+    let writable_by_group_or_other = (anc_mode & 0o022) != 0;
+    let sticky = (anc_mode & 0o1000) != 0;
+    if writable_by_group_or_other && !sticky {
+        return Err(CoreError::FilesystemSecurity(
+            "XDG_RUNTIME_DIR ancestor is group/world-writable without sticky bit".to_owned(),
+        ));
+    }
+    if anc_uid != 0 && anc_uid != expected_uid {
+        return Err(CoreError::FilesystemSecurity(
+            "XDG_RUNTIME_DIR ancestor is owned by an untrusted UID".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -698,5 +760,65 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn ancestor_trust_enforces_strict_ownership_uid_map_and_group_write_bits() {
+        assert!(validate_uid_map_for_user(
+            "         0          0 4294967295\n",
+            1000
+        ));
+        assert!(validate_uid_map_for_user(
+            "      1000       1000          1\n",
+            1000
+        ));
+
+        // Fail closed on empty, malformed, non-numeric, zero-length, overflowing, or unmapped uid_maps.
+        for bad_map in [
+            "",
+            "   \n\n",
+            "1000 1000\n",
+            "1000 1000 1 extra\n",
+            "1000 not_a_num 1\n",
+            "1000 1000 1\ngarbage_second_line\n",
+            "1000 1000 0\n",
+            "1000 1000 1\n2000 2000 0\n",
+            "4294967295 1000 2\n",
+            "1000 4294967295 2\n",
+            // expected_uid (1000) is not mapped in this map -> ambiguous namespace state
+            "2000 2000 1\n",
+        ] {
+            assert!(
+                !validate_uid_map_for_user(bad_map, 1000),
+                "expected fail-closed uid_map validation for {bad_map:?}"
+            );
+        }
+
+        // Ambiguous / untrusted UIDs (including overflowuid 65534) must always fail closed,
+        // even on sticky or 0755 directories.
+        for untrusted_uid in [65_534_u32, 1001, 2000] {
+            for mode in [0o755_u32, 0o1777] {
+                assert!(matches!(
+                    check_ancestor_trust(untrusted_uid, mode, 1000),
+                    Err(CoreError::FilesystemSecurity(_))
+                ));
+            }
+        }
+
+        // Root (0) and expected_uid are trusted only when not group/world-writable without sticky bit.
+        assert!(check_ancestor_trust(0, 0o755, 1000).is_ok());
+        assert!(check_ancestor_trust(0, 0o1777, 1000).is_ok());
+        assert!(check_ancestor_trust(1000, 0o700, 1000).is_ok());
+        assert!(check_ancestor_trust(1000, 0o1775, 1000).is_ok());
+
+        // Group/world-writable without sticky bit must always be rejected.
+        assert!(matches!(
+            check_ancestor_trust(0, 0o0777, 1000),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+        assert!(matches!(
+            check_ancestor_trust(1000, 0o0775, 1000),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
     }
 }

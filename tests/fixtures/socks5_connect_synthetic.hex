@@ -1,0 +1,4 @@
+# Synthetic RFC 1928 SOCKS5 CONNECT request to example.com:443 (non-operational offline fixture)
+05 01 00 03 0b
+65 78 61 6d 70 6c 65 2e 63 6f 6d
+01 bb
