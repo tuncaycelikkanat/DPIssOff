@@ -104,8 +104,14 @@ pub enum Socks5ReplyCode {
     GeneralFailure = 0x01,
     /// Connection not allowed by ruleset (`0x02`, SSRF or port policy denial).
     ConnectionNotAllowed = 0x02,
+    /// Network unreachable (`0x03`, upstream connect ENETUNREACH).
+    NetworkUnreachable = 0x03,
     /// Host unreachable / DNS resolution timeout or failure (`0x04`).
     HostUnreachable = 0x04,
+    /// Connection refused (`0x05`, upstream connect ECONNREFUSED).
+    ConnectionRefused = 0x05,
+    /// TTL expired / upstream connect timeout (`0x06`).
+    TtlExpired = 0x06,
     /// Command not supported (`0x07`, e.g. `BIND` or `UDP ASSOCIATE`).
     CommandNotSupported = 0x07,
     /// Address type not supported (`0x08`).

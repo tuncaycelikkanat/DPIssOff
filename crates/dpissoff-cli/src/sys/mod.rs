@@ -2,3 +2,4 @@
 //! (`docs/REPOSITORY_STRUCTURE.md` §4, `ADR-V2-001`).
 
 pub mod sock_diag;
+pub mod sockopt;
