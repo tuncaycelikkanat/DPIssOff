@@ -37,8 +37,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
+use crate::executor::{RelayConfig, UpstreamConnector, relay_bidirectional};
 use crate::resolver::{BoundedResolver, DnsLookupBackend, ResolverError};
 use crate::sys::sock_diag::{LocalPeerAuthorizer, PeerUidProvider};
+use crate::sys::sockopt::configure_relay_socket;
+
+/// Default graceful drain window waited before aborting remaining relay tasks on shutdown.
+pub const DEFAULT_SHUTDOWN_DRAIN: Duration = Duration::from_secs(1);
 
 /// Fixed concurrent blocking peer-UID lookup cap matching Tokio's blocking pool (`M3-F07`).
 pub const PEER_AUTH_CONCURRENCY_LIMIT: usize = MAX_BLOCKING_THREADS;
@@ -524,10 +529,42 @@ where
         &self.controller
     }
 
-    /// Runs the bounded accept loop until `shutdown` resolves, then aborts and drains
-    /// all in-flight connection tasks so every permit is cleanly released.
+    /// Runs the bounded handshake-only accept loop until `shutdown` resolves, then aborts and
+    /// drains all in-flight tasks so every permit is cleanly released (no external dials).
     pub async fn serve_until<F>(self, shutdown: F) -> Result<(), ProxyError>
     where
+        F: Future<Output = ()>,
+    {
+        self.serve_internal::<NoRelayConnector, F>(None, Duration::ZERO, shutdown)
+            .await
+    }
+
+    /// Runs the full bounded SOCKS5 `CONNECT` accept + pass-through TCP relay loop until
+    /// `shutdown` resolves, waiting up to `shutdown_drain` for active relays to complete before
+    /// aborting remaining tasks and releasing all quotas.
+    pub async fn serve_with_connector_until<C, F>(
+        self,
+        connector: Arc<C>,
+        relay_config: RelayConfig,
+        shutdown_drain: Duration,
+        shutdown: F,
+    ) -> Result<(), ProxyError>
+    where
+        C: UpstreamConnector,
+        F: Future<Output = ()>,
+    {
+        self.serve_internal(Some((connector, relay_config)), shutdown_drain, shutdown)
+            .await
+    }
+
+    async fn serve_internal<C, F>(
+        self,
+        relay: Option<(Arc<C>, RelayConfig)>,
+        shutdown_drain: Duration,
+        shutdown: F,
+    ) -> Result<(), ProxyError>
+    where
+        C: UpstreamConnector,
         F: Future<Output = ()>,
     {
         enum LoopEvent {
@@ -571,14 +608,16 @@ where
                     };
                     let controller = Arc::clone(&self.controller);
                     let local_addr = self.local_addr;
+                    let task_relay = relay.as_ref().map(|(conn, cfg)| (Arc::clone(conn), *cfg));
                     tasks.spawn(async move {
-                        handle_socks5_handshake(
+                        handle_socks5_connection(
                             stream,
                             local_addr,
                             remote_addr,
                             controller,
                             conn_permit,
                             hs_permit,
+                            task_relay,
                         )
                         .await;
                     });
@@ -612,6 +651,12 @@ where
             }
         }
 
+        if !shutdown_drain.is_zero() {
+            let _ = tokio::time::timeout(shutdown_drain, async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+        }
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
         if fatal_accept {
@@ -622,16 +667,30 @@ where
     }
 }
 
-async fn handle_socks5_handshake<P, B>(
+struct NoRelayConnector;
+
+impl UpstreamConnector for NoRelayConnector {
+    fn connect(
+        &self,
+        _target: SocketAddr,
+        _timeout: Duration,
+    ) -> crate::executor::ConnectFuture<'_> {
+        Box::pin(async { Err(crate::executor::UpstreamConnectError::Other) })
+    }
+}
+
+async fn handle_socks5_connection<P, B, C>(
     mut stream: TcpStream,
     local_addr: SocketAddr,
     remote_addr: SocketAddr,
     controller: Arc<ProxyAdmissionController<P, B>>,
     _conn_permit: ConnectionPermit,
-    _hs_permit: HandshakePermit,
+    hs_permit: HandshakePermit,
+    relay: Option<(Arc<C>, RelayConfig)>,
 ) where
     P: PeerUidProvider + Send + Sync + 'static,
     B: DnsLookupBackend + 'static,
+    C: UpstreamConnector,
 {
     if controller
         .authorize_peer_async(local_addr, remote_addr)
@@ -641,9 +700,12 @@ async fn handle_socks5_handshake<P, B>(
         drop(stream);
         return;
     }
+
+    let _ = configure_relay_socket(&stream);
     let handshake_timeout =
         Duration::from_millis(controller.config().timeouts().socks5_handshake_ms());
-    let _ = tokio::time::timeout(handshake_timeout, async {
+
+    let established = tokio::time::timeout(handshake_timeout, async {
         // Phase 1: Bounded SOCKS5 greeting (`<= 257` bytes).
         let mut greet_buf = [0_u8; MAX_SOCKS5_GREETING_BYTES];
         let mut greet_len = 0_usize;
@@ -655,17 +717,17 @@ async fn handle_socks5_handshake<P, B>(
                 }
                 Ok(ParseStatus::Incomplete { .. }) => {
                     if greet_len == MAX_SOCKS5_GREETING_BYTES {
-                        return;
+                        return None;
                     }
                     let Ok(n) = stream.read(&mut greet_buf[greet_len..]).await else {
-                        return;
+                        return None;
                     };
                     if n == 0 {
-                        return;
+                        return None;
                     }
                     greet_len += n;
                 }
-                Err(_) => return,
+                Err(_) => return None,
             }
         };
 
@@ -674,38 +736,37 @@ async fn handle_socks5_handshake<P, B>(
             .await
             .is_err()
         {
-            return;
+            return None;
         }
         if selected_method == AUTH_METHOD_NO_ACCEPTABLE {
             let _ = stream.shutdown().await;
-            return;
+            return None;
         }
 
-        // Phase 2: Bounded SOCKS5 request (`<= 262` bytes), preserving pipelined trailing bytes.
+        // Phase 2: Bounded SOCKS5 request (`<= 262` bytes) preserving any trailing app payload.
         let mut req_buf = [0_u8; MAX_SOCKS5_REQUEST_BYTES];
         let mut req_len = greet_len.saturating_sub(pipelined_start);
         if req_len > 0 {
             req_buf[..req_len].copy_from_slice(&greet_buf[pipelined_start..greet_len]);
         }
 
-        loop {
+        let req_consumed = loop {
             match parse_request(&req_buf[..req_len]) {
-                Ok(ParseStatus::Complete { .. }) | Err(ProtocolError::Unsupported { .. }) => {
-                    break;
-                }
+                Ok(ParseStatus::Complete { consumed, .. }) => break consumed,
+                Err(ProtocolError::Unsupported { .. }) => break req_len,
                 Ok(ParseStatus::Incomplete { .. }) => {
                     if req_len == MAX_SOCKS5_REQUEST_BYTES {
                         let reply =
                             encode_socks5_reply(Socks5ReplyCode::GeneralFailure, local_addr);
                         let _ = stream.write_all(&reply).await;
                         let _ = stream.shutdown().await;
-                        return;
+                        return None;
                     }
                     let Ok(n) = stream.read(&mut req_buf[req_len..]).await else {
-                        return;
+                        return None;
                     };
                     if n == 0 {
-                        return;
+                        return None;
                     }
                     req_len += n;
                 }
@@ -713,27 +774,66 @@ async fn handle_socks5_handshake<P, B>(
                     let reply = encode_socks5_reply(Socks5ReplyCode::GeneralFailure, local_addr);
                     let _ = stream.write_all(&reply).await;
                     let _ = stream.shutdown().await;
-                    return;
+                    return None;
                 }
             }
-        }
+        };
 
-        // Phase 3: Evaluate parsed SOCKS5 request + SSRF/DNS policy; upstream relay (`executor.rs`)
-        // is deferred, so even valid targets reply honestly with `0x01` without dialing out.
-        let reply_code = match controller
-            .evaluate_socks5_request(&req_buf[..req_len])
+        // Phase 3: Evaluate parsed SOCKS5 request + SSRF/DNS policy.
+        let verified_target = match controller
+            .evaluate_socks5_request(&req_buf[..req_consumed])
             .await
         {
-            Ok(_verified_target) => Socks5ReplyCode::GeneralFailure,
-            Err(err) => err
-                .socks5_reply_code()
-                .unwrap_or(Socks5ReplyCode::GeneralFailure),
+            Ok(target) => target,
+            Err(err) => {
+                let code = err
+                    .socks5_reply_code()
+                    .unwrap_or(Socks5ReplyCode::GeneralFailure);
+                let reply = encode_socks5_reply(code, local_addr);
+                let _ = stream.write_all(&reply).await;
+                let _ = stream.shutdown().await;
+                return None;
+            }
         };
-        let reply = encode_socks5_reply(reply_code, local_addr);
-        let _ = stream.write_all(&reply).await;
-        let _ = stream.shutdown().await;
+
+        // Handshake-only mode (`serve_until`) avoids outbound connects and returns honest `0x01`.
+        let Some((connector, relay_cfg)) = relay else {
+            let reply = encode_socks5_reply(Socks5ReplyCode::GeneralFailure, local_addr);
+            let _ = stream.write_all(&reply).await;
+            let _ = stream.shutdown().await;
+            return None;
+        };
+
+        // Phase 4: Establish upstream TCP socket, send `0x00` reply, and hand over to relay.
+        let (upstream, upstream_local) = match connector
+            .connect(verified_target, relay_cfg.connect_timeout)
+            .await
+        {
+            Ok(connected) => connected,
+            Err(err) => {
+                let reply = encode_socks5_reply(err.socks5_reply_code(), local_addr);
+                let _ = stream.write_all(&reply).await;
+                let _ = stream.shutdown().await;
+                return None;
+            }
+        };
+
+        let ok_reply = encode_socks5_reply(Socks5ReplyCode::Succeeded, upstream_local);
+        if stream.write_all(&ok_reply).await.is_err() {
+            return None;
+        }
+        let pipelined_app = req_buf[req_consumed..req_len].to_vec();
+        Some((upstream, pipelined_app, relay_cfg))
     })
     .await;
+
+    // Release handshake-phase quota immediately before long-lived TCP relay starts;
+    // `_conn_permit` remains held until relay completes or task is cancelled.
+    drop(hs_permit);
+
+    if let Ok(Some((upstream, pipelined_app, relay_cfg))) = established {
+        let _stats = relay_bidirectional(stream, upstream, &pipelined_app, relay_cfg).await;
+    }
 }
 
 #[cfg(test)]
