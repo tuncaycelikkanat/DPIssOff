@@ -475,9 +475,7 @@ fn cli_exit_codes_json_consistency_and_file_privacy_regressions() -> Result<(), 
     }
 
     // Exit 1: unimplemented detach flag on `run` and missing runtime target behavior
-    let out_detach = Command::new(bin)
-        .args(["run", "demo", "--detach"])
-        .output()?;
+    let out_detach = Command::new(bin).args(["run", "demo", "--detach"]).output()?;
     assert_eq!(out_detach.status.code(), Some(1));
     assert!(out_detach.stdout.is_empty());
     let detach_stderr = String::from_utf8(out_detach.stderr)?;
@@ -947,9 +945,7 @@ fn cli_run_status_stop_and_cancellation_contracts_work_consistently() -> Result<
     assert!(check_balanced_json_object(&stop_ok.stdout));
     assert!(stop_ok.stdout.contains("\"all_succeeded\": true"));
 
-    let run_outcome = run_thread
-        .join()
-        .map_err(|_| "run worker thread panicked")?;
+    let run_outcome = run_thread.join().map_err(|_| "run worker thread panicked")?;
     assert_eq!(run_outcome.exit_code, ExitCode::RuntimeError);
     assert!(check_balanced_json_object(&run_outcome.stdout));
     assert!(run_outcome.stdout.contains("\"succeeded\": false"));

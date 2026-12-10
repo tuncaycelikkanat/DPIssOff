@@ -1286,10 +1286,7 @@ mod tests {
                 exit_on_kill: false,
             },
         )?;
-        let mgr3 = SessionManager::new(
-            Arc::clone(&storage),
-            ArcMockInspector(Arc::clone(&mock_proc3)),
-        );
+        let mgr3 = SessionManager::new(Arc::clone(&storage), ArcMockInspector(Arc::clone(&mock_proc3)));
         assert_eq!(
             mgr3.terminate_session_with_app(
                 distinct_fail.session_id(),
