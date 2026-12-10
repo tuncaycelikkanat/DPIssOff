@@ -4,13 +4,17 @@
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dpissoff_core::config::{LogLevel, MAX_CONFIG_BYTES, ValidatedConfig};
+use dpissoff_core::config::{CONFIG_SCHEMA_VERSION, LogLevel, MAX_CONFIG_BYTES, ValidatedConfig};
 use dpissoff_core::profile::{MAX_PROFILE_BYTES, ProfileName, ValidatedProfile};
-use dpissoff_core::session::StaleReason;
+use dpissoff_core::session::{
+    ProcessIdentity, RawSessionMetadata, SessionId, SessionMetadata, StaleReason,
+};
 use dpissoff_core::{APP_NAME, CoreError, CoreResult, ExitCode, SLOGAN, VERSION};
 
 use crate::doctor::run_doctor;
@@ -18,9 +22,22 @@ use crate::log::{OperationalEvent, PrivacyLogger, json_quoted_string};
 use crate::profile_store::{
     NewProfileSpec, ProfileEntry, ProfileStore, format_strategy, read_verified_toml_file,
 };
-use crate::runtime::{RuntimeStore, current_non_root_euid};
-use crate::session::{SessionHealth, SessionManager, SessionSnapshot};
-use crate::sys::pidfd::LinuxProcessInspector;
+use crate::runtime::{RuntimeStore, SessionStorage, current_non_root_euid};
+use crate::session::{
+    ControlledProcessSession, SessionHealth, SessionManager, SessionSnapshot, TerminateOutcome,
+};
+use crate::sys::pidfd::{
+    ChildExitOutcome, LinuxProcessInspector, ProcessInspector, current_process_identity,
+};
+
+/// Target selector accepted by `dpissoff stop <session-id|profile> [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopTarget {
+    /// Exact 8-hex session ID.
+    Session(SessionId),
+    /// Configured profile name (stops all matching active/stale sessions).
+    Profile(ProfileName),
+}
 
 /// Parsed CLI command routed after strict `OsStr` UTF-8 and control-char validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +86,20 @@ pub enum Command {
     ConfigValidate {
         /// Configuration file path supplied by caller.
         path: PathBuf,
+    },
+    /// Launch and supervise a controlled local process bound to a validated profile (`run <profile> [--json]`).
+    Run {
+        /// Validated profile name.
+        profile: ProfileName,
+        /// Render machine-readable JSON summary on exit.
+        json: bool,
+    },
+    /// Stop active controlled session(s) matching a session ID or profile name (`stop <target> [--json]`).
+    Stop {
+        /// Session ID (8 hex chars) or profile name.
+        target: StopTarget,
+        /// Render machine-readable JSON summary.
+        json: bool,
     },
 }
 
@@ -136,12 +167,84 @@ where
         "doctor" => parse_doctor_args(rest),
         "profile" => parse_profile_args(rest),
         "config" => parse_config_args(rest),
-        "run" => Err(CoreError::NotImplemented("run")),
-        "stop" => Err(CoreError::NotImplemented("stop")),
+        "run" => parse_run_args(rest),
+        "stop" => parse_stop_args(rest),
         _ => Err(CoreError::InvalidArgument(
             "unrecognized option or command (try '--help')".to_owned(),
         )),
     }
+}
+
+fn parse_run_args(rest: &[&str]) -> CoreResult<Command> {
+    let mut profile_raw: Option<&str> = None;
+    let mut json = false;
+    for &arg in rest {
+        if arg == "--json" {
+            if json {
+                return Err(CoreError::InvalidArgument(
+                    "duplicate '--json' option".to_owned(),
+                ));
+            }
+            json = true;
+        } else if arg == "--detach" {
+            return Err(CoreError::NotImplemented("run --detach"));
+        } else if arg.starts_with('-') {
+            return Err(CoreError::InvalidArgument(
+                "unrecognized option for 'run'".to_owned(),
+            ));
+        } else if profile_raw.is_none() {
+            profile_raw = Some(arg);
+        } else {
+            return Err(CoreError::InvalidArgument(
+                "usage: dpissoff run <profile> [--json]".to_owned(),
+            ));
+        }
+    }
+    let Some(name) = profile_raw else {
+        return Err(CoreError::InvalidArgument(
+            "usage: dpissoff run <profile> [--json]".to_owned(),
+        ));
+    };
+    Ok(Command::Run {
+        profile: ProfileName::parse(name)?,
+        json,
+    })
+}
+
+fn parse_stop_args(rest: &[&str]) -> CoreResult<Command> {
+    let mut target_raw: Option<&str> = None;
+    let mut json = false;
+    for &arg in rest {
+        if arg == "--json" {
+            if json {
+                return Err(CoreError::InvalidArgument(
+                    "duplicate '--json' option".to_owned(),
+                ));
+            }
+            json = true;
+        } else if arg.starts_with('-') {
+            return Err(CoreError::InvalidArgument(
+                "unrecognized option for 'stop'".to_owned(),
+            ));
+        } else if target_raw.is_none() {
+            target_raw = Some(arg);
+        } else {
+            return Err(CoreError::InvalidArgument(
+                "usage: dpissoff stop <session-id|profile> [--json]".to_owned(),
+            ));
+        }
+    }
+    let Some(raw) = target_raw else {
+        return Err(CoreError::InvalidArgument(
+            "usage: dpissoff stop <session-id|profile> [--json]".to_owned(),
+        ));
+    };
+    let target = if let Ok(sid) = SessionId::parse(raw) {
+        StopTarget::Session(sid)
+    } else {
+        StopTarget::Profile(ProfileName::parse(raw)?)
+    };
+    Ok(Command::Stop { target, json })
 }
 
 fn parse_status_args(rest: &[&str]) -> CoreResult<Command> {
@@ -399,6 +502,13 @@ fn parse_config_args(rest: &[&str]) -> CoreResult<Command> {
 /// Executes a validated [`Command`] and returns deterministic output and [`ExitCode`].
 #[must_use]
 pub fn execute_command(cmd: Command) -> CommandExecution {
+    let never_cancel = AtomicBool::new(false);
+    execute_command_with_cancel(cmd, &never_cancel)
+}
+
+/// Executes a validated [`Command`] while observing an external cancellation flag.
+#[must_use]
+pub fn execute_command_with_cancel(cmd: Command, cancel: &AtomicBool) -> CommandExecution {
     match cmd {
         Command::Help => CommandExecution {
             exit_code: ExitCode::Success,
@@ -418,6 +528,8 @@ pub fn execute_command(cmd: Command) -> CommandExecution {
         Command::ProfileRm { name } => execute_profile_rm(&name),
         Command::ProfileValidate { path } => execute_profile_validate(&path),
         Command::ConfigValidate { path } => execute_config_validate(&path),
+        Command::Run { profile, json } => execute_run(&profile, json, cancel),
+        Command::Stop { target, json } => execute_stop(&target, json),
     }
 }
 
@@ -741,6 +853,390 @@ fn execute_profile_validate(path: &Path) -> CommandExecution {
     }
 }
 
+/// Builds validated [`SessionMetadata`] for a controlled local process session.
+pub fn build_controlled_session_metadata(
+    session_id: SessionId,
+    profile: &ValidatedProfile,
+    owner: ProcessIdentity,
+    app: ProcessIdentity,
+    listen_v4: SocketAddrV4,
+) -> CoreResult<SessionMetadata> {
+    let started_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    SessionMetadata::try_new(RawSessionMetadata {
+        version: CONFIG_SCHEMA_VERSION,
+        scope_unit: session_id.scope_unit(profile.name()),
+        session_id,
+        profile_name: profile.name().as_str().to_owned(),
+        dpissoff_pid: owner.pid(),
+        dpissoff_start_time_ticks: owner.start_time_ticks(),
+        app_pid: app.pid(),
+        app_start_time_ticks: app.start_time_ticks(),
+        listen_v4: Some(listen_v4),
+        listen_v6: None,
+        started_at_unix,
+    })
+}
+
+fn reserve_ephemeral_loopback_v4() -> CoreResult<SocketAddrV4> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| {
+        CoreError::RuntimeDirectory(
+            "failed to reserve ephemeral loopback address for session metadata".to_owned(),
+        )
+    })?;
+    let local = listener.local_addr().map_err(|_| {
+        CoreError::RuntimeDirectory("failed to inspect reserved loopback address".to_owned())
+    })?;
+    match local {
+        std::net::SocketAddr::V4(v4) if v4.port() != 0 => Ok(v4),
+        _ => Err(CoreError::RuntimeDirectory(
+            "reserved loopback address was not valid IPv4".to_owned(),
+        )),
+    }
+}
+
+fn execute_run(profile: &ProfileName, json: bool, cancel: &AtomicBool) -> CommandExecution {
+    let profile_store = match ProfileStore::from_env() {
+        Ok(s) => s,
+        Err(err) => return err_exec(&err),
+    };
+    if let Err(err) = profile_store.show_profile(profile) {
+        return err_exec(&err);
+    }
+
+    let runtime_store = match RuntimeStore::from_env() {
+        Ok(s) => Arc::new(s),
+        Err(err) => return err_exec(&err),
+    };
+    let owner_id = match current_process_identity() {
+        Ok(id) => id,
+        Err(err) => return err_exec(&err),
+    };
+
+    let persist_store = Arc::clone(&runtime_store);
+    execute_run_with_stores(
+        &profile_store,
+        runtime_store,
+        |child_id, validated, reserved_v4| {
+            let (meta, _) = persist_store.reserve_session(|sid| {
+                build_controlled_session_metadata(sid, validated, owner_id, child_id, reserved_v4)
+            })?;
+            Ok(meta)
+        },
+        profile,
+        json,
+        cancel,
+    )
+}
+
+/// Runs a controlled local executable bound to `profile` across [`ProfileStore`] and
+/// [`SessionStorage`] without configuring network routing or proxy injection.
+pub fn execute_run_with_stores<S, P>(
+    profile_store: &ProfileStore,
+    storage: Arc<S>,
+    mut persist: P,
+    profile: &ProfileName,
+    json: bool,
+    cancel: &AtomicBool,
+) -> CommandExecution
+where
+    S: SessionStorage,
+    P: FnMut(ProcessIdentity, &ValidatedProfile, SocketAddrV4) -> CoreResult<SessionMetadata>,
+{
+    let (validated, write_warn) = match profile_store.show_profile(profile) {
+        Ok(ok) => ok,
+        Err(err) => return err_exec(&err),
+    };
+
+    let logger = PrivacyLogger::new(LogLevel::Info, false);
+    let mut stderr = String::new();
+    if write_warn {
+        if let Some(warn) = logger.format_operational(
+            LogLevel::Warn,
+            "profile",
+            OperationalEvent::PermissionWarning { target: "profile" },
+        ) {
+            let _ = writeln!(stderr, "{warn}");
+        }
+    }
+
+    let reserved_v4 = match reserve_ephemeral_loopback_v4() {
+        Ok(addr) => addr,
+        Err(err) => return err_exec(&err),
+    };
+
+    let arg_refs: Vec<&str> = validated.args().iter().map(String::as_str).collect();
+    let session = match ControlledProcessSession::start(
+        storage,
+        Path::new(validated.exec().as_str()),
+        &arg_refs,
+        |child_id| persist(child_id, &validated, reserved_v4),
+    ) {
+        Ok(sess) => sess,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {err}");
+            return CommandExecution {
+                exit_code: err.exit_code(),
+                stdout: String::new(),
+                stderr,
+            };
+        }
+    };
+
+    let session_id = session
+        .metadata()
+        .map_or_else(|| "unknown".to_owned(), |m| m.session_id().to_string());
+    let app_pid = session.child_identity().map_or(0, |id| id.pid());
+
+    let report = match session.wait_until_exit_or_cancel(
+        cancel,
+        Duration::from_millis(10),
+        Duration::from_millis(500),
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {err}");
+            return CommandExecution {
+                exit_code: err.exit_code(),
+                stdout: String::new(),
+                stderr,
+            };
+        }
+    };
+
+    let succeeded = report.exit.is_success() && !report.cancelled && report.metadata_removed;
+    let exit_code = if succeeded {
+        ExitCode::Success
+    } else {
+        ExitCode::RuntimeError
+    };
+    let exit_label = match report.exit {
+        ChildExitOutcome::Exited(code) => format!("exited({code})"),
+        ChildExitOutcome::Signaled(sig) => format!("signaled({sig})"),
+        ChildExitOutcome::Unknown => "unknown".to_owned(),
+    };
+
+    if json {
+        let json_body = format_run_json(
+            &session_id,
+            validated.name().as_str(),
+            app_pid,
+            &exit_label,
+            report.cancelled,
+            report.metadata_removed,
+            succeeded,
+        );
+        return CommandExecution {
+            exit_code,
+            stdout: format!("{json_body}\n"),
+            stderr,
+        };
+    }
+
+    if succeeded {
+        let stdout = format!(
+            "session {} profile={} app_pid={} exit={} metadata_removed={}\n",
+            session_id,
+            validated.name().as_str(),
+            app_pid,
+            exit_label,
+            report.metadata_removed
+        );
+        CommandExecution {
+            exit_code,
+            stdout,
+            stderr,
+        }
+    } else {
+        let _ = writeln!(
+            stderr,
+            "error: controlled session {session_id} ended unsuccessfully ({exit_label}, cancelled={})",
+            report.cancelled
+        );
+        CommandExecution {
+            exit_code,
+            stdout: String::new(),
+            stderr,
+        }
+    }
+}
+
+fn execute_stop(target: &StopTarget, json: bool) -> CommandExecution {
+    let store = match RuntimeStore::from_env() {
+        Ok(s) => s,
+        Err(err) => return err_exec(&err),
+    };
+
+    let layout_exists = match store.verify_existing_layout_readonly() {
+        Ok(exists) => exists,
+        Err(err) => return err_exec(&err),
+    };
+    if !layout_exists {
+        return CommandExecution {
+            exit_code: ExitCode::RuntimeError,
+            stdout: String::new(),
+            stderr: "error: no matching session found\n".to_owned(),
+        };
+    }
+
+    let inspector = match LinuxProcessInspector::from_current_process() {
+        Ok(insp) => insp,
+        Err(err) => return err_exec(&err),
+    };
+    execute_stop_with_storage(Arc::new(store), inspector, target, json)
+}
+
+/// Stops persisted controlled session(s) matching `target` via [`SessionManager`] and
+/// refuses to report unverifiable or failed terminations as success.
+pub fn execute_stop_with_storage<S, I>(
+    storage: Arc<S>,
+    inspector: I,
+    target: &StopTarget,
+    json: bool,
+) -> CommandExecution
+where
+    S: SessionStorage,
+    I: ProcessInspector,
+{
+    let manager = SessionManager::new(storage, inspector);
+    let report = match manager.reconcile_sessions(false, Duration::ZERO) {
+        Ok(r) => r,
+        Err(err) => return err_exec(&err),
+    };
+
+    let matching_ids: Vec<SessionId> = report
+        .sessions
+        .iter()
+        .filter(|snap| match (target, &snap.metadata) {
+            (StopTarget::Session(id), _) => &snap.session_id == id,
+            (StopTarget::Profile(prof), Some(meta)) => meta.profile_name() == prof.as_str(),
+            (StopTarget::Profile(_), None) => false,
+        })
+        .map(|snap| snap.session_id.clone())
+        .collect();
+
+    if matching_ids.is_empty() {
+        return CommandExecution {
+            exit_code: ExitCode::RuntimeError,
+            stdout: String::new(),
+            stderr: "error: no matching session found\n".to_owned(),
+        };
+    }
+
+    let mut outcomes = Vec::with_capacity(matching_ids.len());
+    for sid in matching_ids {
+        match manager.terminate_session_with_app(&sid, Duration::from_millis(500), true) {
+            Ok(outcome) => outcomes.push((sid, outcome)),
+            Err(err) => return err_exec(&err),
+        }
+    }
+
+    let all_succeeded = outcomes.iter().all(|(_, outcome)| {
+        matches!(
+            outcome,
+            TerminateOutcome::AlreadyStalePruned(_)
+                | TerminateOutcome::TerminatedGracefully
+                | TerminateOutcome::TerminatedForced
+        )
+    });
+    let exit_code = if all_succeeded {
+        ExitCode::Success
+    } else {
+        ExitCode::RuntimeError
+    };
+
+    if json {
+        return CommandExecution {
+            exit_code,
+            stdout: format!("{}\n", format_stop_json(&outcomes, all_succeeded)),
+            stderr: String::new(),
+        };
+    }
+
+    if all_succeeded {
+        CommandExecution {
+            exit_code,
+            stdout: format!("{}\n", format_stop_human(&outcomes)),
+            stderr: String::new(),
+        }
+    } else {
+        CommandExecution {
+            exit_code,
+            stdout: String::new(),
+            stderr: format!("error: {}\n", format_stop_human(&outcomes)),
+        }
+    }
+}
+
+const fn terminate_outcome_label(outcome: TerminateOutcome) -> &'static str {
+    match outcome {
+        TerminateOutcome::NotFound => "not_found",
+        TerminateOutcome::AlreadyStalePruned(_) => "already_stale_pruned",
+        TerminateOutcome::TerminatedGracefully => "terminated_gracefully",
+        TerminateOutcome::TerminatedForced => "terminated_forced",
+        TerminateOutcome::Unverifiable => "unverifiable",
+    }
+}
+
+fn format_run_json(
+    session_id: &str,
+    profile: &str,
+    app_pid: u32,
+    exit_status: &str,
+    cancelled: bool,
+    metadata_removed: bool,
+    succeeded: bool,
+) -> String {
+    let mut out = String::from("{\n");
+    let _ = writeln!(out, "  \"session_id\": {},", json_quoted_string(session_id));
+    let _ = writeln!(out, "  \"profile\": {},", json_quoted_string(profile));
+    let _ = writeln!(out, "  \"app_pid\": {app_pid},");
+    let _ = writeln!(
+        out,
+        "  \"exit_status\": {},",
+        json_quoted_string(exit_status)
+    );
+    let _ = writeln!(out, "  \"cancelled\": {cancelled},");
+    let _ = writeln!(out, "  \"metadata_removed\": {metadata_removed},");
+    let _ = writeln!(out, "  \"succeeded\": {succeeded}");
+    out.push('}');
+    out
+}
+
+fn format_stop_human(outcomes: &[(SessionId, TerminateOutcome)]) -> String {
+    outcomes
+        .iter()
+        .map(|(sid, outcome)| format!("stopped {sid} ({})", terminate_outcome_label(*outcome)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_stop_json(outcomes: &[(SessionId, TerminateOutcome)], all_succeeded: bool) -> String {
+    let mut out = String::from("{\n  \"stopped\": [\n");
+    for (idx, (sid, outcome)) in outcomes.iter().enumerate() {
+        out.push_str("    {\n");
+        let _ = writeln!(
+            out,
+            "      \"session_id\": {},",
+            json_quoted_string(sid.as_str())
+        );
+        let _ = writeln!(
+            out,
+            "      \"outcome\": {}",
+            json_quoted_string(terminate_outcome_label(*outcome))
+        );
+        if idx + 1 < outcomes.len() {
+            out.push_str("    },\n");
+        } else {
+            out.push_str("    }\n");
+        }
+    }
+    let _ = writeln!(out, "  ],\n  \"all_succeeded\": {all_succeeded}");
+    out.push('}');
+    out
+}
+
 const fn health_label(health: SessionHealth) -> &'static str {
     match health {
         SessionHealth::Active => "active",
@@ -960,6 +1456,8 @@ Application-selective DPI circumvention for Linux (rootless CLI foundation).
 Usage:
   {APP_NAME} --help | -h
   {APP_NAME} --version | -V
+  {APP_NAME} run <profile> [--json]
+  {APP_NAME} stop <session-id|profile> [--json]
   {APP_NAME} status [--json]
   {APP_NAME} doctor [--json] [--redact]
   {APP_NAME} profile list [--json]
@@ -974,7 +1472,7 @@ Options:
   -V, --version    Print version information and exit
 
 Status:
-  Session launcher and traffic proxy runtime commands ('run', 'stop') are not implemented yet."
+  'run' and 'stop' supervise controlled local processes only; '--detach', network proxy routing, '--proxy-server' injection, systemd-run scoping, and DPI strategies remain pending."
     )
 }
 
@@ -993,11 +1491,12 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use dpissoff_core::profile::ProfileName;
+    use dpissoff_core::session::SessionId;
     use dpissoff_core::{CoreError, ExitCode};
 
     use super::{
-        Command, NewProfileSpec, execute_command, format_profiles_json, format_status_json,
-        help_text, parse_args, version_text,
+        Command, NewProfileSpec, StopTarget, execute_command, format_profiles_json,
+        format_status_json, help_text, parse_args, version_text,
     };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1083,6 +1582,27 @@ mod tests {
                 path: PathBuf::from("/tmp/config.toml")
             })
         );
+        assert_eq!(
+            parse_args(["run", "demo", "--json"]),
+            Ok(Command::Run {
+                profile: ProfileName::parse("demo")?,
+                json: true
+            })
+        );
+        assert_eq!(
+            parse_args(["stop", "deadbeef", "--json"]),
+            Ok(Command::Stop {
+                target: StopTarget::Session(SessionId::parse("deadbeef")?),
+                json: true
+            })
+        );
+        assert_eq!(
+            parse_args(["stop", "demo"]),
+            Ok(Command::Stop {
+                target: StopTarget::Profile(ProfileName::parse("demo")?),
+                json: false
+            })
+        );
         Ok(())
     }
 
@@ -1118,6 +1638,12 @@ mod tests {
             vec!["profile", "rm"],
             vec!["config", "validate"],
             vec!["config", "unknown"],
+            vec!["run"],
+            vec!["run", "demo", "--bad"],
+            vec!["run", "demo", "--json", "--json"],
+            vec!["stop"],
+            vec!["stop", "demo", "--bad"],
+            vec!["stop", "demo", "--json", "--json"],
         ] {
             let res = parse_args(bad);
             assert!(matches!(res, Err(CoreError::InvalidArgument(_))));
@@ -1125,6 +1651,14 @@ mod tests {
 
         assert!(matches!(
             parse_args(["profile", "rm", "BAD_NAME"]),
+            Err(CoreError::InvalidProfile(_))
+        ));
+        assert!(matches!(
+            parse_args(["run", "BAD_NAME"]),
+            Err(CoreError::InvalidProfile(_))
+        ));
+        assert!(matches!(
+            parse_args(["stop", "BAD_TARGET"]),
             Err(CoreError::InvalidProfile(_))
         ));
     }
@@ -1162,12 +1696,10 @@ mod tests {
 
     #[test]
     fn rejects_unimplemented_subcommands_explicitly() {
-        for (args, expected) in [(vec!["run"], "run"), (vec!["stop"], "stop")] {
-            let res = parse_args(args);
-            assert_eq!(res, Err(CoreError::NotImplemented(expected)));
-            if let Err(err) = res {
-                assert_eq!(err.exit_code(), ExitCode::RuntimeError);
-            }
+        let res = parse_args(["run", "demo", "--detach"]);
+        assert_eq!(res, Err(CoreError::NotImplemented("run --detach")));
+        if let Err(err) = res {
+            assert_eq!(err.exit_code(), ExitCode::RuntimeError);
         }
     }
 
@@ -1183,7 +1715,9 @@ mod tests {
         assert!(help.contains("profile new"));
         assert!(help.contains("--arg <arg>"));
         assert!(help.contains("--lockfile <hint>"));
-        assert!(help.contains("not implemented yet"));
+        assert!(help.contains("run <profile>"));
+        assert!(help.contains("stop <session-id|profile>"));
+        assert!(help.contains("remain pending"));
         assert_eq!(version_text(), format!("dpissoff {expected_version}"));
         assert_eq!(format_status_json(&[]), "{\n  \"sessions\": []\n}");
         assert_eq!(format_profiles_json(&[]), "{\n  \"profiles\": []\n}");
