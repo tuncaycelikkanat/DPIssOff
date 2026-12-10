@@ -196,6 +196,41 @@ impl RuntimeStore {
         self.expected_uid
     }
 
+    /// Verifies `$XDG_RUNTIME_DIR` (`0700`, owned by `expected_uid`, real dir, ancestor
+    /// chain, and `/proc/self/uid_map`) read-only without creating directories on disk.
+    pub fn verify_base_dir_readonly(&self) -> CoreResult<()> {
+        verify_existing_base_dir(self.paths.base_dir(), self.expected_uid)
+    }
+
+    /// Verifies runtime layout read-only without mutating disk:
+    /// - Returns `Ok(false)` when `<base>/dpissoff` or `<base>/dpissoff/sessions` does not exist yet
+    ///   (after validating `$XDG_RUNTIME_DIR` and any existing parent).
+    /// - Returns `Ok(true)` when `sessions/` exists and passes `0700` non-symlink ownership checks.
+    pub fn verify_existing_layout_readonly(&self) -> CoreResult<bool> {
+        self.verify_base_dir_readonly()?;
+
+        match fs::symlink_metadata(self.paths.runtime_root()) {
+            Ok(meta) => verify_private_dir_meta(&meta, self.expected_uid)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(_) => {
+                return Err(CoreError::FilesystemSecurity(
+                    "failed to inspect runtime root directory metadata".to_owned(),
+                ));
+            }
+        }
+
+        match fs::symlink_metadata(self.paths.sessions_dir()) {
+            Ok(meta) => {
+                verify_private_dir_meta(&meta, self.expected_uid)?;
+                Ok(true)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(CoreError::FilesystemSecurity(
+                "failed to inspect runtime sessions directory metadata".to_owned(),
+            )),
+        }
+    }
+
     /// Verifies `$XDG_RUNTIME_DIR` (`0700`, owned by `expected_uid`, real dir) and
     /// creates/verifies `dpissoff/` and `dpissoff/sessions/` (`0700`, owner-matched, non-symlink).
     pub fn ensure_layout(&self) -> CoreResult<()> {
