@@ -1,0 +1,860 @@
+//! Process-bound session lifecycle coordination, stale pruning, and RAII session guards
+//! (`REQ-V2-F04`, `REQ-V2-F10`, `REQ-V2-I03`, `T-V2-4.2`).
+
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use dpissoff_core::session::{ProcessVerification, SessionId, SessionMetadata, StaleReason};
+use dpissoff_core::{CoreError, CoreResult};
+
+use crate::runtime::SessionStorage;
+use crate::sys::pidfd::{
+    ProcessInspector, ProcessOpenOutcome, ProcessSignal, SignalError, SignallableProcess,
+};
+
+const KILL_CONFIRM_MIN_WAIT: Duration = Duration::from_millis(50);
+const KILL_CONFIRM_MAX_WAIT: Duration = Duration::from_millis(250);
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Observed runtime health of a persisted session record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionHealth {
+    /// Both `dpissoff` session owner and launched application are live and verified.
+    Active,
+    /// `dpissoff` owner is live, while the recorded target application process exited or changed.
+    AppExited,
+    /// Session metadata is stale or corrupt and eligible for safe pruning.
+    Stale(StaleReason),
+    /// Process or filesystem state could not be verified (fail closed; no destructive action).
+    Unverifiable,
+}
+
+/// Snapshot of a single persisted session inspected during reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSnapshot {
+    /// Validated 8-hex session ID.
+    pub session_id: SessionId,
+    /// Parsed and validated metadata, if readable and schema-valid.
+    pub metadata: Option<SessionMetadata>,
+    /// Classified liveness/staleness state.
+    pub health: SessionHealth,
+    /// `true` if this reconciliation pass pruned the stale/corrupt session record.
+    pub pruned: bool,
+}
+
+/// Summary produced by [`SessionManager::reconcile_sessions`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReconcileReport {
+    /// Inspected sessions sorted deterministically by `session_id`.
+    pub sessions: Vec<SessionSnapshot>,
+    /// Count of stale/corrupt session metadata files safely removed.
+    pub pruned_sessions: usize,
+    /// Count of orphaned `.tmp-*` files safely removed.
+    pub pruned_temp_files: usize,
+}
+
+/// Outcome of [`SessionManager::terminate_session`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminateOutcome {
+    /// No metadata file existed for `session_id`.
+    NotFound,
+    /// Recorded owner had already exited / been PID-reused / was corrupt; zero signals sent.
+    AlreadyStalePruned(StaleReason),
+    /// Verified `dpissoff` owner exited cleanly after `SIGTERM` via `pidfd`.
+    TerminatedGracefully,
+    /// Verified `dpissoff` owner ignored `SIGTERM` within grace period and exited after `SIGKILL`.
+    TerminatedForced,
+    /// Verification or signal delivery failed closed; session record preserved and not forcefully purged.
+    Unverifiable,
+}
+
+/// Coordinates runtime session listing, stale pruning, PID-reuse-safe termination, and
+/// orphaned temp-file cleanup across [`SessionStorage`] and [`ProcessInspector`].
+#[derive(Debug, Clone)]
+pub struct SessionManager<S, I> {
+    storage: Arc<S>,
+    inspector: I,
+}
+
+impl<S, I> SessionManager<S, I>
+where
+    S: SessionStorage,
+    I: ProcessInspector,
+{
+    /// Creates a new [`SessionManager`].
+    #[must_use]
+    pub const fn new(storage: Arc<S>, inspector: I) -> Self {
+        Self { storage, inspector }
+    }
+
+    /// Returns the underlying session storage handle.
+    #[must_use]
+    pub const fn storage(&self) -> &Arc<S> {
+        &self.storage
+    }
+
+    /// Returns the process inspector used for PID + start-time verification.
+    #[must_use]
+    pub const fn inspector(&self) -> &I {
+        &self.inspector
+    }
+
+    /// Inspects all persisted sessions (and optionally prunes stale/corrupt records and
+    /// orphaned `.tmp-*` files) without ever emitting signals.
+    pub fn reconcile_sessions(
+        &self,
+        prune_stale: bool,
+        min_temp_age: Duration,
+    ) -> CoreResult<ReconcileReport> {
+        let pruned_temp_files = if prune_stale {
+            self.storage.prune_orphaned_temp_files(min_temp_age)?
+        } else {
+            0
+        };
+
+        let ids = self.storage.list_session_ids()?;
+        let mut sessions = Vec::with_capacity(ids.len());
+        let mut pruned_sessions = 0_usize;
+
+        for session_id in ids {
+            match self.storage.read_session_if_exists(&session_id) {
+                Ok(None) => {}
+                Ok(Some(metadata)) => {
+                    let owner_id = metadata.dpissoff_identity();
+                    let (health, should_prune) = match self.inspector.verify(owner_id) {
+                        ProcessVerification::Alive => {
+                            let health = match self.inspector.verify(metadata.app_identity()) {
+                                ProcessVerification::Alive => SessionHealth::Active,
+                                ProcessVerification::Exited
+                                | ProcessVerification::Zombie
+                                | ProcessVerification::PidReused { .. } => SessionHealth::AppExited,
+                                ProcessVerification::Unverifiable => SessionHealth::Unverifiable,
+                            };
+                            (health, false)
+                        }
+                        ProcessVerification::Exited | ProcessVerification::Zombie => {
+                            (SessionHealth::Stale(StaleReason::OwnerExited), prune_stale)
+                        }
+                        ProcessVerification::PidReused { .. } => (
+                            SessionHealth::Stale(StaleReason::OwnerPidReused),
+                            prune_stale,
+                        ),
+                        ProcessVerification::Unverifiable => (SessionHealth::Unverifiable, false),
+                    };
+
+                    let pruned = if should_prune {
+                        self.storage
+                            .remove_session_if_identity_matches(&session_id, owner_id)?
+                    } else {
+                        false
+                    };
+                    if pruned {
+                        pruned_sessions += 1;
+                    }
+
+                    sessions.push(SessionSnapshot {
+                        session_id,
+                        metadata: Some(metadata),
+                        health,
+                        pruned,
+                    });
+                }
+                Err(CoreError::InvalidMetadata(_)) => {
+                    let pruned = if prune_stale {
+                        self.storage.remove_verified_corrupt_session(&session_id)?
+                    } else {
+                        false
+                    };
+                    if pruned {
+                        pruned_sessions += 1;
+                    }
+                    sessions.push(SessionSnapshot {
+                        session_id,
+                        metadata: None,
+                        health: SessionHealth::Stale(StaleReason::CorruptMetadata),
+                        pruned,
+                    });
+                }
+                Err(CoreError::FilesystemSecurity(_)) => {
+                    sessions.push(SessionSnapshot {
+                        session_id,
+                        metadata: None,
+                        health: SessionHealth::Unverifiable,
+                        pruned: false,
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(ReconcileReport {
+            sessions,
+            pruned_sessions,
+            pruned_temp_files,
+        })
+    }
+
+    /// Stops a running session only after pinning `pidfd` and verifying UID +
+    /// `(dpissoff_pid, dpissoff_start_time_ticks)`. Never signals on PID reuse, zombie,
+    /// corrupt metadata, or unverifiable inspection states.
+    pub fn terminate_session(
+        &self,
+        session_id: &SessionId,
+        grace_timeout: Duration,
+        escalate_sigkill: bool,
+    ) -> CoreResult<TerminateOutcome> {
+        let metadata = match self.storage.read_session_if_exists(session_id) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => return Ok(TerminateOutcome::NotFound),
+            Err(CoreError::InvalidMetadata(_)) => {
+                let _ = self.storage.remove_verified_corrupt_session(session_id)?;
+                return Ok(TerminateOutcome::AlreadyStalePruned(
+                    StaleReason::CorruptMetadata,
+                ));
+            }
+            Err(CoreError::FilesystemSecurity(_)) => {
+                return Ok(TerminateOutcome::Unverifiable);
+            }
+            Err(err) => return Err(err),
+        };
+
+        let owner_id = metadata.dpissoff_identity();
+        let handle = match self.inspector.open_verified(owner_id) {
+            ProcessOpenOutcome::Alive(handle) => handle,
+            ProcessOpenOutcome::Exited | ProcessOpenOutcome::Zombie => {
+                let _ = self
+                    .storage
+                    .remove_session_if_identity_matches(session_id, owner_id)?;
+                return Ok(TerminateOutcome::AlreadyStalePruned(
+                    StaleReason::OwnerExited,
+                ));
+            }
+            ProcessOpenOutcome::PidReused { .. } => {
+                let _ = self
+                    .storage
+                    .remove_session_if_identity_matches(session_id, owner_id)?;
+                return Ok(TerminateOutcome::AlreadyStalePruned(
+                    StaleReason::OwnerPidReused,
+                ));
+            }
+            ProcessOpenOutcome::Unverifiable => return Ok(TerminateOutcome::Unverifiable),
+        };
+
+        match handle.send_signal(ProcessSignal::Term) {
+            Ok(()) => {}
+            Err(SignalError::ProcessExited) => {
+                let _ = self
+                    .storage
+                    .remove_session_if_identity_matches(session_id, owner_id)?;
+                return Ok(TerminateOutcome::AlreadyStalePruned(
+                    StaleReason::OwnerExited,
+                ));
+            }
+            Err(SignalError::PermissionDenied | SignalError::Unsupported | SignalError::Failed) => {
+                return Ok(TerminateOutcome::Unverifiable);
+            }
+        }
+
+        if self.wait_until_not_alive(owner_id, grace_timeout) {
+            let _ = self
+                .storage
+                .remove_session_if_identity_matches(session_id, owner_id)?;
+            return Ok(TerminateOutcome::TerminatedGracefully);
+        }
+
+        if !escalate_sigkill {
+            return Ok(TerminateOutcome::Unverifiable);
+        }
+
+        match handle.send_signal(ProcessSignal::Kill) {
+            Ok(()) | Err(SignalError::ProcessExited) => {}
+            Err(SignalError::PermissionDenied | SignalError::Unsupported | SignalError::Failed) => {
+                return Ok(TerminateOutcome::Unverifiable);
+            }
+        }
+
+        let kill_wait = grace_timeout.clamp(KILL_CONFIRM_MIN_WAIT, KILL_CONFIRM_MAX_WAIT);
+        if self.wait_until_not_alive(owner_id, kill_wait) {
+            let _ = self
+                .storage
+                .remove_session_if_identity_matches(session_id, owner_id)?;
+            return Ok(TerminateOutcome::TerminatedForced);
+        }
+
+        Ok(TerminateOutcome::Unverifiable)
+    }
+
+    fn wait_until_not_alive(
+        &self,
+        owner_id: dpissoff_core::session::ProcessIdentity,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.inspector.verify(owner_id) {
+                ProcessVerification::Exited
+                | ProcessVerification::Zombie
+                | ProcessVerification::PidReused { .. } => return true,
+                ProcessVerification::Alive => {}
+                ProcessVerification::Unverifiable => return false,
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+}
+
+/// RAII lifecycle guard owning a persisted session metadata record.
+///
+/// Guarantees identity-verified cleanup on explicit [`Self::finish`] or when dropped
+/// early due to errors or task cancellation.
+#[derive(Debug)]
+pub struct ManagedSession<S: SessionStorage> {
+    storage: Arc<S>,
+    metadata: SessionMetadata,
+    active: bool,
+}
+
+impl<S: SessionStorage> ManagedSession<S> {
+    /// Wraps an already-persisted [`SessionMetadata`] entry for automatic cleanup on drop.
+    #[must_use]
+    pub const fn new(storage: Arc<S>, metadata: SessionMetadata) -> Self {
+        Self {
+            storage,
+            metadata,
+            active: true,
+        }
+    }
+
+    /// Returns the currently tracked [`SessionMetadata`].
+    #[must_use]
+    pub const fn metadata(&self) -> &SessionMetadata {
+        &self.metadata
+    }
+
+    /// Updates persisted session metadata and refreshes the guard's tracked snapshot.
+    pub fn update(&mut self, updated: SessionMetadata) -> CoreResult<()> {
+        let _ = self.storage.update_session(&updated)?;
+        self.metadata = updated;
+        Ok(())
+    }
+
+    /// Explicitly removes the session record if still owned by this session's identity and
+    /// disarms the `Drop` guard.
+    pub fn finish(mut self) -> CoreResult<()> {
+        self.active = false;
+        let _ = self.storage.remove_session_if_identity_matches(
+            self.metadata.session_id(),
+            self.metadata.dpissoff_identity(),
+        )?;
+        Ok(())
+    }
+}
+
+impl<S: SessionStorage> Drop for ManagedSession<S> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = self.storage.remove_session_if_identity_matches(
+                self.metadata.session_id(),
+                self.metadata.dpissoff_identity(),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::error::Error;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use dpissoff_core::config::CONFIG_SCHEMA_VERSION;
+    use dpissoff_core::profile::ProfileName;
+    use dpissoff_core::session::{ProcessIdentity, RawSessionMetadata};
+
+    use super::*;
+
+    #[derive(Debug)]
+    enum MockSlot {
+        Valid(SessionMetadata),
+        Corrupt,
+        SecurityViolation,
+    }
+
+    #[derive(Debug, Default)]
+    struct MockStorage {
+        slots: Mutex<BTreeMap<SessionId, MockSlot>>,
+        temp_pruned: AtomicUsize,
+    }
+
+    impl MockStorage {
+        fn insert_valid(&self, meta: SessionMetadata) -> Result<(), Box<dyn Error>> {
+            let mut guard = self
+                .slots
+                .lock()
+                .map_err(|_| "mock storage mutex poisoned")?;
+            guard.insert(meta.session_id().clone(), MockSlot::Valid(meta));
+            Ok(())
+        }
+
+        fn insert_slot(&self, id: SessionId, slot: MockSlot) -> Result<(), Box<dyn Error>> {
+            let mut guard = self
+                .slots
+                .lock()
+                .map_err(|_| "mock storage mutex poisoned")?;
+            guard.insert(id, slot);
+            Ok(())
+        }
+    }
+
+    impl SessionStorage for MockStorage {
+        fn list_session_ids(&self) -> CoreResult<Vec<SessionId>> {
+            let guard = self
+                .slots
+                .lock()
+                .map_err(|_| CoreError::RuntimeDirectory("mutex poisoned".to_owned()))?;
+            Ok(guard.keys().cloned().collect())
+        }
+
+        fn read_session_if_exists(
+            &self,
+            session_id: &SessionId,
+        ) -> CoreResult<Option<SessionMetadata>> {
+            let guard = self
+                .slots
+                .lock()
+                .map_err(|_| CoreError::RuntimeDirectory("mutex poisoned".to_owned()))?;
+            match guard.get(session_id) {
+                None => Ok(None),
+                Some(MockSlot::Valid(meta)) => Ok(Some(meta.clone())),
+                Some(MockSlot::Corrupt) => {
+                    Err(CoreError::InvalidMetadata("corrupt metadata".to_owned()))
+                }
+                Some(MockSlot::SecurityViolation) => Err(CoreError::FilesystemSecurity(
+                    "untrusted file ownership".to_owned(),
+                )),
+            }
+        }
+
+        fn update_session(&self, metadata: &SessionMetadata) -> CoreResult<PathBuf> {
+            let mut guard = self
+                .slots
+                .lock()
+                .map_err(|_| CoreError::RuntimeDirectory("mutex poisoned".to_owned()))?;
+            let id = metadata.session_id().clone();
+            match guard.get(&id) {
+                Some(MockSlot::Valid(existing)) => {
+                    if existing.profile_name() != metadata.profile_name()
+                        || existing.dpissoff_identity() != metadata.dpissoff_identity()
+                        || existing.scope_unit() != metadata.scope_unit()
+                    {
+                        return Err(CoreError::InvalidMetadata("identity mismatch".to_owned()));
+                    }
+                    guard.insert(id, MockSlot::Valid(metadata.clone()));
+                    Ok(PathBuf::from("mock"))
+                }
+                Some(_) => Err(CoreError::FilesystemSecurity("bad slot".to_owned())),
+                None => Err(CoreError::InvalidMetadata("missing".to_owned())),
+            }
+        }
+
+        fn remove_session_if_exists(&self, session_id: &SessionId) -> CoreResult<bool> {
+            let mut guard = self
+                .slots
+                .lock()
+                .map_err(|_| CoreError::RuntimeDirectory("mutex poisoned".to_owned()))?;
+            Ok(guard.remove(session_id).is_some())
+        }
+
+        fn remove_session_if_identity_matches(
+            &self,
+            session_id: &SessionId,
+            expected_owner: ProcessIdentity,
+        ) -> CoreResult<bool> {
+            let mut guard = self
+                .slots
+                .lock()
+                .map_err(|_| CoreError::RuntimeDirectory("mutex poisoned".to_owned()))?;
+            let matches_owner = matches!(
+                guard.get(session_id),
+                Some(MockSlot::Valid(existing)) if existing.dpissoff_identity() == expected_owner
+            );
+            if matches_owner {
+                guard.remove(session_id);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+
+        fn remove_verified_corrupt_session(&self, session_id: &SessionId) -> CoreResult<bool> {
+            let mut guard = self
+                .slots
+                .lock()
+                .map_err(|_| CoreError::RuntimeDirectory("mutex poisoned".to_owned()))?;
+            if matches!(guard.get(session_id), Some(MockSlot::Corrupt)) {
+                guard.remove(session_id);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+
+        fn prune_orphaned_temp_files(&self, _min_age: Duration) -> CoreResult<usize> {
+            Ok(self.temp_pruned.swap(0, Ordering::AcqRel))
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct MockProcState {
+        verification: ProcessVerification,
+        exit_on_term: bool,
+        exit_on_kill: bool,
+    }
+
+    struct MockInspector {
+        states: Mutex<BTreeMap<(u32, u64), MockProcState>>,
+        sent_signals: Mutex<Vec<(ProcessIdentity, ProcessSignal)>>,
+    }
+
+    impl MockInspector {
+        fn new() -> Self {
+            Self {
+                states: Mutex::new(BTreeMap::new()),
+                sent_signals: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn set_state(
+            &self,
+            id: ProcessIdentity,
+            state: MockProcState,
+        ) -> Result<(), Box<dyn Error>> {
+            let mut guard = self.states.lock().map_err(|_| "mutex poisoned")?;
+            guard.insert((id.pid(), id.start_time_ticks()), state);
+            Ok(())
+        }
+
+        fn signals(&self) -> Result<Vec<(ProcessIdentity, ProcessSignal)>, Box<dyn Error>> {
+            let guard = self.sent_signals.lock().map_err(|_| "mutex poisoned")?;
+            Ok(guard.clone())
+        }
+    }
+
+    struct ArcMockInspector(Arc<MockInspector>);
+
+    struct ArcMockHandle {
+        id: ProcessIdentity,
+        inspector: Arc<MockInspector>,
+    }
+
+    impl SignallableProcess for ArcMockHandle {
+        fn send_signal(&self, signal: ProcessSignal) -> Result<(), SignalError> {
+            let mut sigs = self
+                .inspector
+                .sent_signals
+                .lock()
+                .map_err(|_| SignalError::Failed)?;
+            sigs.push((self.id, signal));
+            drop(sigs);
+
+            let mut states = self
+                .inspector
+                .states
+                .lock()
+                .map_err(|_| SignalError::Failed)?;
+            if let Some(entry) = states.get_mut(&(self.id.pid(), self.id.start_time_ticks())) {
+                let should_exit = match signal {
+                    ProcessSignal::Term => entry.exit_on_term,
+                    ProcessSignal::Kill => entry.exit_on_kill,
+                };
+                if should_exit {
+                    entry.verification = ProcessVerification::Exited;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl ProcessInspector for ArcMockInspector {
+        type Handle = ArcMockHandle;
+
+        fn open_verified(&self, expected: ProcessIdentity) -> ProcessOpenOutcome<Self::Handle> {
+            let Ok(guard) = self.0.states.lock() else {
+                return ProcessOpenOutcome::Unverifiable;
+            };
+            match guard
+                .get(&(expected.pid(), expected.start_time_ticks()))
+                .map(|s| s.verification)
+            {
+                Some(ProcessVerification::Alive) => ProcessOpenOutcome::Alive(ArcMockHandle {
+                    id: expected,
+                    inspector: Arc::clone(&self.0),
+                }),
+                Some(ProcessVerification::Zombie) => ProcessOpenOutcome::Zombie,
+                Some(ProcessVerification::Exited) | None => ProcessOpenOutcome::Exited,
+                Some(ProcessVerification::PidReused {
+                    observed_start_time_ticks,
+                }) => ProcessOpenOutcome::PidReused {
+                    observed_start_time_ticks,
+                },
+                Some(ProcessVerification::Unverifiable) => ProcessOpenOutcome::Unverifiable,
+            }
+        }
+    }
+
+    fn sample_meta(
+        id_hex: &str,
+        owner_pid: u32,
+        owner_ticks: u64,
+        app_pid: u32,
+        app_ticks: u64,
+    ) -> CoreResult<SessionMetadata> {
+        let id = SessionId::parse(id_hex)?;
+        let profile = ProfileName::parse("discord")?;
+        SessionMetadata::try_new(RawSessionMetadata {
+            version: CONFIG_SCHEMA_VERSION,
+            scope_unit: id.scope_unit(&profile),
+            session_id: id,
+            profile_name: profile.as_str().to_owned(),
+            dpissoff_pid: owner_pid,
+            dpissoff_start_time_ticks: owner_ticks,
+            app_pid,
+            app_start_time_ticks: app_ticks,
+            listen_v4: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40_000)),
+            listen_v6: None,
+            started_at_unix: 1_760_000_000,
+        })
+    }
+
+    #[test]
+    fn reconcile_and_terminate_enforce_pid_reuse_zero_signal_and_fail_closed()
+    -> Result<(), Box<dyn Error>> {
+        let storage = Arc::new(MockStorage::default());
+        storage.temp_pruned.store(2, Ordering::Release);
+        let mock_proc = Arc::new(MockInspector::new());
+
+        let m_active = sample_meta("11111111", 100, 1000, 101, 1001)?;
+        let m_app_exited = sample_meta("22222222", 200, 2000, 201, 2001)?;
+        let m_owner_zombie = sample_meta("33333333", 300, 3000, 301, 3001)?;
+        let m_reused = sample_meta("44444444", 400, 4000, 401, 4001)?;
+        let m_unverifiable = sample_meta("55555555", 500, 5000, 501, 5001)?;
+        let id_corrupt = SessionId::parse("66666666")?;
+        let id_sec = SessionId::parse("77777777")?;
+
+        for m in [
+            &m_active,
+            &m_app_exited,
+            &m_owner_zombie,
+            &m_reused,
+            &m_unverifiable,
+        ] {
+            storage.insert_valid(m.clone())?;
+        }
+        storage.insert_slot(id_corrupt.clone(), MockSlot::Corrupt)?;
+        storage.insert_slot(id_sec.clone(), MockSlot::SecurityViolation)?;
+
+        mock_proc.set_state(
+            m_active.dpissoff_identity(),
+            MockProcState {
+                verification: ProcessVerification::Alive,
+                exit_on_term: true,
+                exit_on_kill: true,
+            },
+        )?;
+        mock_proc.set_state(
+            m_active.app_identity(),
+            MockProcState {
+                verification: ProcessVerification::Alive,
+                exit_on_term: true,
+                exit_on_kill: true,
+            },
+        )?;
+        mock_proc.set_state(
+            m_app_exited.dpissoff_identity(),
+            MockProcState {
+                verification: ProcessVerification::Alive,
+                exit_on_term: false,
+                exit_on_kill: true,
+            },
+        )?;
+        mock_proc.set_state(
+            m_owner_zombie.dpissoff_identity(),
+            MockProcState {
+                verification: ProcessVerification::Zombie,
+                exit_on_term: false,
+                exit_on_kill: false,
+            },
+        )?;
+        mock_proc.set_state(
+            m_reused.dpissoff_identity(),
+            MockProcState {
+                verification: ProcessVerification::PidReused {
+                    observed_start_time_ticks: 9999,
+                },
+                exit_on_term: false,
+                exit_on_kill: false,
+            },
+        )?;
+        mock_proc.set_state(
+            m_unverifiable.dpissoff_identity(),
+            MockProcState {
+                verification: ProcessVerification::Unverifiable,
+                exit_on_term: false,
+                exit_on_kill: false,
+            },
+        )?;
+
+        let manager = SessionManager::new(
+            Arc::clone(&storage),
+            ArcMockInspector(Arc::clone(&mock_proc)),
+        );
+
+        // Non-mutating reconcile first: reports stale without deleting.
+        let dry = manager.reconcile_sessions(false, Duration::from_secs(60))?;
+        assert_eq!(dry.pruned_sessions, 0);
+        assert_eq!(dry.pruned_temp_files, 0);
+        assert_eq!(dry.sessions.len(), 7);
+        assert!(mock_proc.signals()?.is_empty());
+
+        // Pruning reconcile deletes ONLY zombie/reused/corrupt, preserving active, app_exited, and unverifiable.
+        let pruned = manager.reconcile_sessions(true, Duration::from_secs(60))?;
+        assert_eq!(pruned.pruned_sessions, 3);
+        assert_eq!(pruned.pruned_temp_files, 2);
+        assert!(mock_proc.signals()?.is_empty());
+        assert_eq!(
+            storage.list_session_ids()?,
+            vec![
+                m_active.session_id().clone(),
+                m_app_exited.session_id().clone(),
+                m_unverifiable.session_id().clone(),
+                id_sec.clone(),
+            ]
+        );
+
+        // Terminate PID-reused session directly -> zero signals and record pruned.
+        let m_reused_2 = sample_meta("88888888", 400, 4000, 401, 4001)?;
+        storage.insert_valid(m_reused_2.clone())?;
+        assert_eq!(
+            manager.terminate_session(m_reused_2.session_id(), Duration::from_millis(50), true)?,
+            TerminateOutcome::AlreadyStalePruned(StaleReason::OwnerPidReused)
+        );
+        assert!(mock_proc.signals()?.is_empty());
+        assert!(
+            storage
+                .read_session_if_exists(m_reused_2.session_id())?
+                .is_none()
+        );
+
+        // Unverifiable & security-violating sessions fail closed with zero signals and remain intact.
+        assert_eq!(
+            manager.terminate_session(
+                m_unverifiable.session_id(),
+                Duration::from_millis(20),
+                true
+            )?,
+            TerminateOutcome::Unverifiable
+        );
+        assert_eq!(
+            manager.terminate_session(&id_sec, Duration::from_millis(20), true)?,
+            TerminateOutcome::Unverifiable
+        );
+        assert!(mock_proc.signals()?.is_empty());
+
+        // Graceful SIGTERM termination.
+        assert_eq!(
+            manager.terminate_session(m_active.session_id(), Duration::from_millis(50), true)?,
+            TerminateOutcome::TerminatedGracefully
+        );
+        assert_eq!(
+            mock_proc.signals()?,
+            vec![(m_active.dpissoff_identity(), ProcessSignal::Term)]
+        );
+        assert!(
+            storage
+                .read_session_if_exists(m_active.session_id())?
+                .is_none()
+        );
+
+        // Stubborn session ignores SIGTERM -> escalates to SIGKILL.
+        assert_eq!(
+            manager.terminate_session(
+                m_app_exited.session_id(),
+                Duration::from_millis(20),
+                true
+            )?,
+            TerminateOutcome::TerminatedForced
+        );
+        assert_eq!(
+            mock_proc.signals()?,
+            vec![
+                (m_active.dpissoff_identity(), ProcessSignal::Term),
+                (m_app_exited.dpissoff_identity(), ProcessSignal::Term),
+                (m_app_exited.dpissoff_identity(), ProcessSignal::Kill),
+            ]
+        );
+        assert!(
+            storage
+                .read_session_if_exists(m_app_exited.session_id())?
+                .is_none()
+        );
+
+        assert_eq!(
+            manager.terminate_session(
+                &SessionId::parse("99999999")?,
+                Duration::from_millis(10),
+                true
+            )?,
+            TerminateOutcome::NotFound
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn managed_session_guard_updates_cleans_on_drop_and_respects_identity()
+    -> Result<(), Box<dyn Error>> {
+        let storage = Arc::new(MockStorage::default());
+        let initial = sample_meta("aaaaaaaa", 100, 1000, 101, 1001)?;
+        storage.insert_valid(initial.clone())?;
+
+        {
+            let mut guard = ManagedSession::new(Arc::clone(&storage), initial.clone());
+            let mut updated_raw = guard.metadata().to_raw();
+            updated_raw.listen_v4 = Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41_234));
+            let updated = SessionMetadata::try_new(updated_raw)?;
+            guard.update(updated)?;
+            assert_eq!(
+                storage
+                    .read_session_if_exists(initial.session_id())?
+                    .map(|m| m.listen_v4().map(|a| a.port())),
+                Some(Some(41_234))
+            );
+        }
+        assert!(
+            storage
+                .read_session_if_exists(initial.session_id())?
+                .is_none()
+        );
+
+        // Replacement record with same SessionId but different owner PID must NOT be deleted on Drop.
+        storage.insert_valid(initial.clone())?;
+        let guard = ManagedSession::new(Arc::clone(&storage), initial.clone());
+        let replacement = sample_meta("aaaaaaaa", 999, 9999, 998, 9998)?;
+        storage.insert_valid(replacement.clone())?;
+        drop(guard);
+        assert_eq!(
+            storage.read_session_if_exists(initial.session_id())?,
+            Some(replacement)
+        );
+
+        Ok(())
+    }
+}

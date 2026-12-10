@@ -20,14 +20,23 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime};
 
-use dpissoff_core::session::{MAX_SESSION_METADATA_BYTES, SessionId, SessionMetadata};
+use dpissoff_core::session::{
+    MAX_SESSION_METADATA_BYTES, ProcessIdentity, ProcessVerification, SessionId, SessionMetadata,
+};
 use dpissoff_core::{CoreError, CoreResult, ensure_non_root_euid, parse_proc_status_euid};
+
+use crate::sys::pidfd::{LinuxProcessInspector, ProcessInspector, current_process_identity};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum number of OS-entropy session ID generation retries upon rare collision.
 pub const MAX_SESSION_ID_RESERVATION_ATTEMPTS: usize = 8;
+const LOCK_ACQUIRE_ATTEMPTS: usize = 40;
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
+const MAX_LOCKFILE_BYTES: u64 = 64;
 
 /// Exact POSIX mode bits required on runtime directories (`0700`, no special bits).
 const REQUIRED_DIR_MODE: u32 = 0o700;
@@ -126,6 +135,12 @@ impl RuntimePaths {
     #[must_use]
     pub fn session_file(&self, session_id: &SessionId) -> PathBuf {
         self.sessions_dir.join(session_id.metadata_filename())
+    }
+
+    /// Returns `<base>/dpissoff/sessions/.lock-<session-id>` for same-UID lifecycle locking.
+    #[must_use]
+    pub fn session_lock_file(&self, session_id: &SessionId) -> PathBuf {
+        self.sessions_dir.join(format!(".lock-{session_id}"))
     }
 }
 
@@ -265,9 +280,11 @@ impl RuntimeStore {
 
     /// Atomically updates an **existing** `<sessions>/<session-id>.json` after
     /// verifying filesystem security boundaries and session identity continuity
-    /// (`profile_name`, `dpissoff_pid`, `dpissoff_start_time_ticks`, `scope_unit`).
+    /// (`profile_name`, `dpissoff_pid`, `dpissoff_start_time_ticks`, `scope_unit`),
+    /// serialized with [`Self::acquire_session_lock`].
     pub fn update_session(&self, metadata: &SessionMetadata) -> CoreResult<PathBuf> {
-        let existing = self.read_session(metadata.session_id())?;
+        let _lock = self.acquire_session_lock(metadata.session_id())?;
+        let existing = self.read_session_unlocked(metadata.session_id())?;
         if existing.profile_name() != metadata.profile_name()
             || existing.dpissoff_pid() != metadata.dpissoff_pid()
             || existing.dpissoff_start_time_ticks() != metadata.dpissoff_start_time_ticks()
@@ -296,13 +313,38 @@ impl RuntimeStore {
     /// wrong owners, non-`0600` modes, oversized payloads, and schema mismatches.
     pub fn read_session(&self, session_id: &SessionId) -> CoreResult<SessionMetadata> {
         self.ensure_layout()?;
+        self.read_session_unlocked(session_id)
+    }
+
+    /// Reads and validates `<sessions>/<session-id>.json`, returning `Ok(None)` when the
+    /// file does not exist (e.g. removed concurrently) while still failing closed on
+    /// security or metadata errors.
+    pub fn read_session_if_exists(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Option<SessionMetadata>> {
+        self.ensure_layout()?;
+        self.read_session_unlocked_opt(session_id)
+    }
+
+    fn read_session_unlocked(&self, session_id: &SessionId) -> CoreResult<SessionMetadata> {
+        match self.read_session_unlocked_opt(session_id)? {
+            Some(meta) => Ok(meta),
+            None => Err(CoreError::InvalidMetadata(
+                "session metadata file does not exist".to_owned(),
+            )),
+        }
+    }
+
+    fn read_session_unlocked_opt(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Option<SessionMetadata>> {
         let target = self.paths.session_file(session_id);
         let lstat_meta = match fs::symlink_metadata(&target) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Err(CoreError::InvalidMetadata(
-                    "session metadata file does not exist".to_owned(),
-                ));
+                return Ok(None);
             }
             Err(_) => {
                 return Err(CoreError::FilesystemSecurity(
@@ -318,9 +360,15 @@ impl RuntimeStore {
             )));
         }
 
-        let file = fs::File::open(&target).map_err(|_| {
-            CoreError::FilesystemSecurity("failed to open session metadata file".to_owned())
-        })?;
+        let file = match fs::File::open(&target) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => {
+                return Err(CoreError::FilesystemSecurity(
+                    "failed to open session metadata file".to_owned(),
+                ));
+            }
+        };
         let opened_meta = file.metadata().map_err(|_| {
             CoreError::FilesystemSecurity("failed to stat opened session metadata file".to_owned())
         })?;
@@ -346,22 +394,29 @@ impl RuntimeStore {
                 "session metadata id does not match requested filename".to_owned(),
             ));
         }
-        Ok(parsed)
+        Ok(Some(parsed))
     }
 
-    /// Safely removes `<sessions>/<session-id>.json` after verifying directory and
-    /// regular non-symlink `0600` file boundaries. `fs::remove_file` unlinks the
-    /// named entry without traversing symlinks.
+    /// Safely removes `<sessions>/<session-id>.json` after acquiring the session lock and
+    /// verifying regular non-symlink `0600` file boundaries.
     pub fn remove_session(&self, session_id: &SessionId) -> CoreResult<()> {
-        self.ensure_layout()?;
+        if self.remove_session_if_exists(session_id)? {
+            Ok(())
+        } else {
+            Err(CoreError::InvalidMetadata(
+                "session metadata file does not exist".to_owned(),
+            ))
+        }
+    }
+
+    /// Safely removes `<sessions>/<session-id>.json` if present, returning `Ok(false)` when
+    /// already absent. Serialized against concurrent `update_session` via lockfile.
+    pub fn remove_session_if_exists(&self, session_id: &SessionId) -> CoreResult<bool> {
+        let _lock = self.acquire_session_lock(session_id)?;
         let target = self.paths.session_file(session_id);
         let meta = match fs::symlink_metadata(&target) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Err(CoreError::InvalidMetadata(
-                    "session metadata file does not exist".to_owned(),
-                ));
-            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
             Err(_) => {
                 return Err(CoreError::FilesystemSecurity(
                     "failed to inspect session metadata file before removal".to_owned(),
@@ -369,9 +424,203 @@ impl RuntimeStore {
             }
         };
         verify_regular_private_file(&meta, self.expected_uid)?;
-        fs::remove_file(&target).map_err(|_| {
-            CoreError::FilesystemSecurity("failed to remove session metadata file".to_owned())
-        })
+        match fs::remove_file(&target) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(CoreError::FilesystemSecurity(
+                "failed to remove session metadata file".to_owned(),
+            )),
+        }
+    }
+
+    /// Removes `<sessions>/<session-id>.json` only if the locked record still belongs to
+    /// `expected_owner`, preventing stale cleanup from deleting a replacement session.
+    pub fn remove_session_if_identity_matches(
+        &self,
+        session_id: &SessionId,
+        expected_owner: ProcessIdentity,
+    ) -> CoreResult<bool> {
+        let _lock = self.acquire_session_lock(session_id)?;
+        let Some(current) = self.read_session_unlocked_opt(session_id)? else {
+            return Ok(false);
+        };
+        if current.dpissoff_identity() != expected_owner {
+            return Ok(false);
+        }
+        let target = self.paths.session_file(session_id);
+        match fs::remove_file(&target) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(CoreError::FilesystemSecurity(
+                "failed to remove verified session metadata file".to_owned(),
+            )),
+        }
+    }
+
+    /// Removes a corrupt `<sessions>/<session-id>.json` **only** if it fails strict metadata
+    /// parsing and passes `0600` regular non-symlink owner verification.
+    pub fn remove_verified_corrupt_session(&self, session_id: &SessionId) -> CoreResult<bool> {
+        let _lock = self.acquire_session_lock(session_id)?;
+        match self.read_session_unlocked_opt(session_id) {
+            Ok(Some(_)) => Ok(false),
+            Ok(None) => Ok(false),
+            Err(CoreError::InvalidMetadata(_)) => {
+                let target = self.paths.session_file(session_id);
+                let meta = match fs::symlink_metadata(&target) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+                    Err(_) => {
+                        return Err(CoreError::FilesystemSecurity(
+                            "failed to inspect corrupt session metadata file".to_owned(),
+                        ));
+                    }
+                };
+                verify_regular_private_file(&meta, self.expected_uid)?;
+                match fs::remove_file(&target) {
+                    Ok(()) => Ok(true),
+                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+                    Err(_) => Err(CoreError::FilesystemSecurity(
+                        "failed to remove corrupt session metadata file".to_owned(),
+                    )),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Lists valid `<session-id>.json` entries inside `<sessions>/`, ignoring internal
+    /// `.tmp-*` and `.lock-*` files and sorting deterministically.
+    pub fn list_session_ids(&self) -> CoreResult<Vec<SessionId>> {
+        self.ensure_layout()?;
+        let entries = fs::read_dir(self.paths.sessions_dir()).map_err(|_| {
+            CoreError::FilesystemSecurity("failed to read runtime sessions directory".to_owned())
+        })?;
+        let mut ids = Vec::new();
+        for entry_res in entries {
+            let entry = entry_res.map_err(|_| {
+                CoreError::FilesystemSecurity(
+                    "failed to iterate runtime sessions directory".to_owned(),
+                )
+            })?;
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if name.starts_with(".tmp-") || name.starts_with(".lock-") {
+                continue;
+            }
+            if let Some(stem) = name.strip_suffix(".json") {
+                if let Ok(id) = SessionId::parse(stem) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// Prunes verified `0600` regular `.tmp-<session-id>-*.json` orphan files older than
+    /// `min_age`, refusing to unlink symlinks or files owned by other UIDs.
+    pub fn prune_orphaned_temp_files(&self, min_age: Duration) -> CoreResult<usize> {
+        self.ensure_layout()?;
+        let entries = fs::read_dir(self.paths.sessions_dir()).map_err(|_| {
+            CoreError::FilesystemSecurity("failed to read runtime sessions directory".to_owned())
+        })?;
+        let now = SystemTime::now();
+        let mut pruned = 0_usize;
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|_| {
+                CoreError::FilesystemSecurity(
+                    "failed to iterate runtime sessions directory".to_owned(),
+                )
+            })?;
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !name.starts_with(".tmp-") || !name.ends_with(".json") {
+                continue;
+            }
+
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(_) => {
+                    return Err(CoreError::FilesystemSecurity(
+                        "failed to inspect orphaned temp session file".to_owned(),
+                    ));
+                }
+            };
+            verify_regular_private_file(&meta, self.expected_uid)?;
+
+            if !min_age.is_zero() {
+                let Ok(modified) = meta.modified() else {
+                    continue;
+                };
+                let Ok(elapsed) = now.duration_since(modified) else {
+                    continue;
+                };
+                if elapsed < min_age {
+                    continue;
+                }
+            }
+
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    pruned += 1;
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(CoreError::FilesystemSecurity(
+                        "failed to prune orphaned temporary session file".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        Ok(pruned)
+    }
+
+    /// Acquires an exclusive per-session lockfile (`<sessions>/.lock-<session-id>`) via
+    /// atomic `hard_link` of a verified `0600` temp file containing `<pid>:<start_ticks>`.
+    /// Reclaims stale locks only when the owning `(pid, start_time_ticks)` is verified
+    /// `Exited`, `Zombie`, or `PidReused`.
+    pub fn acquire_session_lock(&self, session_id: &SessionId) -> CoreResult<SessionFileLock> {
+        self.ensure_layout()?;
+        let self_id = current_process_identity()?;
+        let lock_payload = format!("{}:{}\n", self_id.pid(), self_id.start_time_ticks());
+        let lock_path = self.paths.session_lock_file(session_id);
+        let inspector = LinuxProcessInspector::with_expected_uid(self.expected_uid)?;
+
+        for _attempt in 0..LOCK_ACQUIRE_ATTEMPTS {
+            let tmp_path = self.write_private_temp_file(session_id, lock_payload.as_bytes())?;
+            let link_res = fs::hard_link(&tmp_path, &lock_path);
+            let _ = fs::remove_file(&tmp_path);
+
+            match link_res {
+                Ok(()) => {
+                    return Ok(SessionFileLock {
+                        path: lock_path,
+                        expected_uid: self.expected_uid,
+                    });
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    try_reclaim_stale_lock(&lock_path, self.expected_uid, &inspector)?;
+                    thread::sleep(LOCK_RETRY_DELAY);
+                }
+                Err(_) => {
+                    return Err(CoreError::FilesystemSecurity(
+                        "failed to create per-session lifecycle lockfile".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        Err(CoreError::FilesystemSecurity(
+            "timed out waiting for concurrent session lifecycle lock".to_owned(),
+        ))
     }
 
     fn write_private_temp_file(&self, session_id: &SessionId, bytes: &[u8]) -> CoreResult<PathBuf> {
@@ -428,6 +677,168 @@ impl RuntimeStore {
             .sessions_dir
             .join(format!(".tmp-{session_id}-{pid}-{seq}.json"))
     }
+}
+
+/// Exclusive per-session lockfile guard releasing `<sessions>/.lock-<session-id>` on `Drop`.
+#[derive(Debug)]
+pub struct SessionFileLock {
+    path: PathBuf,
+    expected_uid: u32,
+}
+
+impl Drop for SessionFileLock {
+    fn drop(&mut self) {
+        if let Ok(meta) = fs::symlink_metadata(&self.path) {
+            if verify_regular_private_file(&meta, self.expected_uid).is_ok() {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// Abstract session persistence backend for [`crate::session::SessionManager`] and
+/// offline concurrency tests.
+pub trait SessionStorage: Send + Sync {
+    /// Lists known session IDs in deterministic order.
+    fn list_session_ids(&self) -> CoreResult<Vec<SessionId>>;
+
+    /// Reads and validates a session record if present (`Ok(None)` when absent).
+    fn read_session_if_exists(&self, session_id: &SessionId)
+    -> CoreResult<Option<SessionMetadata>>;
+
+    /// Atomically updates an existing session record while preserving identity fields.
+    fn update_session(&self, metadata: &SessionMetadata) -> CoreResult<PathBuf>;
+
+    /// Removes a session record if present, returning `true` if deleted.
+    fn remove_session_if_exists(&self, session_id: &SessionId) -> CoreResult<bool>;
+
+    /// Removes a session record only if its stored owner matches `expected_owner`.
+    fn remove_session_if_identity_matches(
+        &self,
+        session_id: &SessionId,
+        expected_owner: ProcessIdentity,
+    ) -> CoreResult<bool>;
+
+    /// Removes a session file that fails schema/UTF-8 parsing while still passing `0600`
+    /// non-symlink ownership verification.
+    fn remove_verified_corrupt_session(&self, session_id: &SessionId) -> CoreResult<bool>;
+
+    /// Prunes orphaned temporary session files older than `min_age`.
+    fn prune_orphaned_temp_files(&self, min_age: Duration) -> CoreResult<usize>;
+}
+
+impl SessionStorage for RuntimeStore {
+    fn list_session_ids(&self) -> CoreResult<Vec<SessionId>> {
+        Self::list_session_ids(self)
+    }
+
+    fn read_session_if_exists(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Option<SessionMetadata>> {
+        Self::read_session_if_exists(self, session_id)
+    }
+
+    fn update_session(&self, metadata: &SessionMetadata) -> CoreResult<PathBuf> {
+        Self::update_session(self, metadata)
+    }
+
+    fn remove_session_if_exists(&self, session_id: &SessionId) -> CoreResult<bool> {
+        Self::remove_session_if_exists(self, session_id)
+    }
+
+    fn remove_session_if_identity_matches(
+        &self,
+        session_id: &SessionId,
+        expected_owner: ProcessIdentity,
+    ) -> CoreResult<bool> {
+        Self::remove_session_if_identity_matches(self, session_id, expected_owner)
+    }
+
+    fn remove_verified_corrupt_session(&self, session_id: &SessionId) -> CoreResult<bool> {
+        Self::remove_verified_corrupt_session(self, session_id)
+    }
+
+    fn prune_orphaned_temp_files(&self, min_age: Duration) -> CoreResult<usize> {
+        Self::prune_orphaned_temp_files(self, min_age)
+    }
+}
+
+fn try_reclaim_stale_lock(
+    lock_path: &Path,
+    expected_uid: u32,
+    inspector: &LinuxProcessInspector,
+) -> CoreResult<()> {
+    let lstat_meta = match fs::symlink_metadata(lock_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => {
+            return Err(CoreError::FilesystemSecurity(
+                "failed to inspect existing session lockfile".to_owned(),
+            ));
+        }
+    };
+    verify_regular_private_file(&lstat_meta, expected_uid)?;
+    if lstat_meta.len() > MAX_LOCKFILE_BYTES {
+        return Err(CoreError::FilesystemSecurity(
+            "session lockfile exceeded maximum permitted size".to_owned(),
+        ));
+    }
+
+    let file = match fs::File::open(lock_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => {
+            return Err(CoreError::FilesystemSecurity(
+                "failed to open existing session lockfile".to_owned(),
+            ));
+        }
+    };
+    let opened_meta = file.metadata().map_err(|_| {
+        CoreError::FilesystemSecurity("failed to stat opened session lockfile".to_owned())
+    })?;
+    verify_regular_private_file(&opened_meta, expected_uid)?;
+    if lstat_meta.dev() != opened_meta.dev() || lstat_meta.ino() != opened_meta.ino() {
+        return Ok(());
+    }
+
+    let mut raw = String::new();
+    if file
+        .take(MAX_LOCKFILE_BYTES.saturating_add(1))
+        .read_to_string(&mut raw)
+        .is_err()
+    {
+        return Err(CoreError::FilesystemSecurity(
+            "session lockfile contains invalid UTF-8".to_owned(),
+        ));
+    }
+
+    if let Some(lock_owner) = parse_lock_owner(&raw) {
+        match inspector.verify(lock_owner) {
+            ProcessVerification::Exited
+            | ProcessVerification::Zombie
+            | ProcessVerification::PidReused { .. } => match fs::remove_file(lock_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(CoreError::FilesystemSecurity(
+                        "failed to remove stale session lockfile".to_owned(),
+                    ));
+                }
+            },
+            ProcessVerification::Alive | ProcessVerification::Unverifiable => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_lock_owner(raw: &str) -> Option<ProcessIdentity> {
+    let trimmed = raw.trim();
+    let (pid_str, ticks_str) = trimmed.split_once(':')?;
+    let pid = pid_str.parse::<u32>().ok()?;
+    let ticks = ticks_str.parse::<u64>().ok()?;
+    ProcessIdentity::try_new(pid, ticks).ok()
 }
 
 fn validate_base_dir(base_dir: &Path) -> CoreResult<()> {
@@ -820,5 +1231,27 @@ mod tests {
             check_ancestor_trust(1000, 0o0775, 1000),
             Err(CoreError::FilesystemSecurity(_))
         ));
+    }
+
+    #[test]
+    fn session_lock_path_and_owner_parser_work_correctly() -> Result<(), Box<dyn Error>> {
+        let paths = RuntimePaths::from_base_dir(PathBuf::from("/run/user/1000"))?;
+        let id = SessionId::parse("cafebabe")?;
+        assert_eq!(
+            paths.session_lock_file(&id),
+            PathBuf::from("/run/user/1000/dpissoff/sessions/.lock-cafebabe")
+        );
+
+        let parsed = parse_lock_owner("4321:987654\n").ok_or("expected valid lock owner")?;
+        assert_eq!(parsed.pid(), 4321);
+        assert_eq!(parsed.start_time_ticks(), 987_654);
+
+        for invalid in ["", "0:123\n", "123:0\n", "abc:123\n", "123\n", "1:2:3\n"] {
+            assert!(
+                parse_lock_owner(invalid).is_none(),
+                "expected None for {invalid:?}"
+            );
+        }
+        Ok(())
     }
 }
