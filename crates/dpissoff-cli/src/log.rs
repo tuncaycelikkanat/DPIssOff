@@ -2,10 +2,11 @@
 //! `docs/MVP_SPECIFICATION.md` §5, `T-V2-4.4`).
 //!
 //! Security & privacy guarantees:
-//! - Strips/neutralizes all ASCII control characters (`\r`, `\n`, `\x1b`, `\x07`, NUL)
-//!   to prevent terminal escape / log injection.
-//! - Redacts credential-like key/value markers (`password`, `token`, `cookie`, `secret`,
-//!   `authorization`, `bearer`) at **every** verbosity level.
+//! - **Primary structural guarantee:** Callers must emit [`OperationalEvent`] or sanitized
+//!   destination-free events at `Error`/`Warn`/`Info` and never pass passwords, tokens,
+//!   cookies, headers, or traffic payloads into logger calls.
+//! - **Defense-in-depth fallback (`redact_text`):** Sanitizes control sequences and scrubs
+//!   incidental credential/header/URL patterns, without claiming completeness as a sole control.
 //! - Suppresses destination domain/IP metadata below [`LogLevel::Debug`], and emits a
 //!   mandatory one-time privacy notice when `Debug` or `Trace` is active.
 //! - Supports `--redact` masking for filesystem paths and destination metadata.
@@ -14,16 +15,64 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use dpissoff_core::config::LogLevel;
 
-const SENSITIVE_KEYS: [&str; 6] = [
+const SENSITIVE_KEY_FRAGMENTS: [&str; 9] = [
     "authorization",
-    "bearer",
+    "api_key",
+    "apikey",
     "cookie",
+    "passwd",
     "password",
     "secret",
     "token",
+    "auth",
 ];
 
+const HEADER_VALUE_KEYS: [&str; 3] = ["authorization", "cookie", "set-cookie"];
+
 const DEBUG_PRIVACY_WARNING: &str = "warning: debug/trace logging enabled; target domain/SNI and IP metadata may appear in diagnostics (payloads and credentials remain suppressed)";
+
+/// Structurally safe, bounded operational log events (`REQ-V2-S07`) guaranteed to contain
+/// no credentials, session secrets, headers, or traffic payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationalEvent<'a> {
+    /// Validated `config.toml` summary.
+    ConfigValid {
+        /// Config schema version.
+        version: u32,
+        /// Configured `max_connections`.
+        max_connections: u16,
+    },
+    /// Validated `<profile>.toml` summary.
+    ProfileValid {
+        /// Validated profile name.
+        name: &'a str,
+        /// Application kind (`chromium` / `generic`).
+        kind: &'a str,
+        /// Count of allowed destination ports.
+        ports: usize,
+    },
+    /// Group/world write bit (`mode & 0o022 != 0`) permission warning.
+    PermissionWarning {
+        /// Logical resource label (for example `"config"` or `"profile"`).
+        target: &'a str,
+    },
+    /// Configured profile executable was absent on host during offline validation.
+    ExecutableMissing,
+    /// Active runtime session count summary.
+    SessionCount {
+        /// Count of observed session records.
+        count: usize,
+    },
+    /// Read-only `doctor` summary counts.
+    DoctorSummary {
+        /// Number of passing checks.
+        passed: usize,
+        /// Total number of checks evaluated.
+        total: usize,
+        /// Whether all required checks passed.
+        ready: bool,
+    },
+}
 
 /// Sanitizes untrusted text by replacing all Unicode control characters with ASCII space
 /// so terminal control sequences and multi-line log forging are impossible.
@@ -64,17 +113,44 @@ pub(crate) fn json_quoted_string(raw: &str) -> String {
     out
 }
 
-/// Masks credential-like `key=value` / `key: value` / `bearer <value>` tokens and, when
-/// `redact_paths` is true, masks Unix filesystem paths (`/home/...`, `/run/...`, etc.).
+/// Defense-in-depth text sanitizer and credential scrubber.
+///
+/// Replaces control characters, scrubs credential keys (`token`, `secret`, `password`,
+/// `api_key`, `x-auth-*`), `Cookie`/`Authorization` header continuations, URL userinfo and
+/// query strings, and (when `redact_paths` is true) user/runtime paths.
 #[must_use]
 pub fn redact_text(input: &str, redact_paths: bool) -> String {
     let clean = sanitize_log_text(input);
     let mut tokens: Vec<String> = Vec::new();
     let mut mask_next = false;
+    let mut mask_cookie_header = false;
 
     for raw_tok in clean.split_whitespace() {
+        if mask_cookie_header {
+            let trimmed = raw_tok.trim_end_matches(';');
+            let is_url = raw_tok.contains("://");
+            let looks_like_cookie_pair =
+                !is_url && (trimmed.contains('=') || raw_tok.ends_with(';'));
+            if looks_like_cookie_pair
+                || (!is_url && tokens.last().is_some_and(|t| t.ends_with(':')))
+            {
+                if tokens.last().is_some_and(|t| t == "[REDACTED]") {
+                    if !raw_tok.ends_with(';') {
+                        mask_cookie_header = false;
+                    }
+                    continue;
+                }
+                tokens.push("[REDACTED]".to_owned());
+                if !raw_tok.ends_with(';') {
+                    mask_cookie_header = false;
+                }
+                continue;
+            }
+            mask_cookie_header = false;
+        }
+
         if mask_next {
-            if raw_tok.eq_ignore_ascii_case("bearer") {
+            if raw_tok.eq_ignore_ascii_case("bearer") || raw_tok.eq_ignore_ascii_case("basic") {
                 tokens.push(raw_tok.to_owned());
                 continue;
             }
@@ -83,23 +159,42 @@ pub fn redact_text(input: &str, redact_paths: bool) -> String {
             continue;
         }
 
-        let lower = raw_tok.to_ascii_lowercase();
-        let mut handled = false;
-        for key in SENSITIVE_KEYS {
-            if lower == key || lower == format!("{key}:") {
-                tokens.push(raw_tok.to_owned());
-                mask_next = true;
-                handled = true;
-                break;
-            }
-            if let Some(prefix_len) = find_key_sep_prefix(&lower, key) {
-                let prefix = &raw_tok[..prefix_len];
-                tokens.push(format!("{prefix}[REDACTED]"));
-                handled = true;
-                break;
-            }
+        if let Some(redacted_url) = redact_url_token(raw_tok) {
+            tokens.push(redacted_url);
+            continue;
         }
-        if handled {
+
+        let lower = raw_tok.to_ascii_lowercase();
+        if let Some(prefix_len) = find_compound_sensitive_prefix(&lower) {
+            let prefix = &raw_tok[..prefix_len];
+            let val = &raw_tok[prefix_len..];
+            if val.is_empty() {
+                tokens.push(raw_tok.to_owned());
+                let header_key = lower[..prefix_len - 1].trim_start_matches('-');
+                if header_key == "cookie" || header_key == "set-cookie" {
+                    mask_cookie_header = true;
+                } else {
+                    mask_next = true;
+                }
+            } else {
+                tokens.push(format!("{prefix}[REDACTED]"));
+            }
+            continue;
+        }
+
+        if !lower.contains('=')
+            && !lower.contains(':')
+            && (is_sensitive_key_name(&lower) || lower == "bearer")
+        {
+            tokens.push(raw_tok.to_owned());
+            if HEADER_VALUE_KEYS
+                .iter()
+                .any(|h| *h == lower && h.contains("cookie"))
+            {
+                mask_cookie_header = true;
+            } else {
+                mask_next = true;
+            }
             continue;
         }
 
@@ -122,15 +217,56 @@ pub fn redact_text(input: &str, redact_paths: bool) -> String {
     tokens.join(" ")
 }
 
-fn find_key_sep_prefix(lower_tok: &str, key: &str) -> Option<usize> {
-    let trimmed = lower_tok.trim_start_matches('-');
-    let offset = lower_tok.len().saturating_sub(trimmed.len());
-    for sep in ['=', ':'] {
-        if trimmed.starts_with(key) && trimmed.as_bytes().get(key.len()) == Some(&(sep as u8)) {
-            return Some(offset + key.len() + 1);
-        }
+fn is_sensitive_key_name(lower_bare: &str) -> bool {
+    let trimmed = lower_bare.trim_start_matches('-');
+    SENSITIVE_KEY_FRAGMENTS
+        .iter()
+        .any(|frag| trimmed.contains(frag))
+}
+
+fn find_compound_sensitive_prefix(lower_tok: &str) -> Option<usize> {
+    let sep_idx = lower_tok.find(['=', ':'])?;
+    if lower_tok.get(sep_idx..sep_idx + 3) == Some("://") {
+        return None;
     }
-    None
+    let key_part = &lower_tok[..sep_idx];
+    if is_sensitive_key_name(key_part) {
+        Some(sep_idx + 1)
+    } else {
+        None
+    }
+}
+
+fn redact_url_token(raw_tok: &str) -> Option<String> {
+    let scheme_end = raw_tok.find("://")?;
+    let after_scheme = &raw_tok[scheme_end + 3..];
+    let (without_query, had_query) = match after_scheme.find('?') {
+        Some(q_idx) => (&after_scheme[..q_idx], true),
+        None => (after_scheme, false),
+    };
+
+    let authority_end = without_query.find('/').unwrap_or(without_query.len());
+    let authority = &without_query[..authority_end];
+    let path_part = &without_query[authority_end..];
+
+    let redacted_authority = if let Some(at_idx) = authority.find('@') {
+        format!("[REDACTED]@{}", &authority[at_idx + 1..])
+    } else if !had_query {
+        return None;
+    } else {
+        authority.to_owned()
+    };
+
+    let mut out = format!(
+        "{}://{}{}",
+        &raw_tok[..scheme_end],
+        redacted_authority,
+        path_part
+    );
+    if had_query {
+        out.push_str("?[REDACTED]");
+    }
+    Some(out)
 }
 
 fn looks_like_sensitive_path(token: &str) -> bool {
@@ -199,6 +335,50 @@ impl PrivacyLogger {
         } else {
             None
         }
+    }
+
+    /// Formats a structurally safe [`OperationalEvent`] without accepting arbitrary raw
+    /// credential or payload strings (`M6-F01`, `REQ-V2-S07`).
+    #[must_use]
+    pub fn format_operational(
+        &self,
+        level: LogLevel,
+        component: &str,
+        event: OperationalEvent<'_>,
+    ) -> Option<String> {
+        if !self.level_enabled(level) {
+            return None;
+        }
+        let clean_comp = sanitize_log_text(component);
+        let body = match event {
+            OperationalEvent::ConfigValid {
+                version,
+                max_connections,
+            } => format!("config_valid version={version} max_connections={max_connections}"),
+            OperationalEvent::ProfileValid { name, kind, ports } => {
+                format!(
+                    "profile_valid name={} kind={} ports={ports}",
+                    sanitize_log_text(name),
+                    sanitize_log_text(kind)
+                )
+            }
+            OperationalEvent::PermissionWarning { target } => format!(
+                "{} permissions allow group/world write (mode & 0o022 != 0); recommend chmod 0600",
+                sanitize_log_text(target)
+            ),
+            OperationalEvent::ExecutableMissing => {
+                "configured executable path does not exist on host".to_owned()
+            }
+            OperationalEvent::SessionCount { count } => {
+                format!("sessions_inspected count={count}")
+            }
+            OperationalEvent::DoctorSummary {
+                passed,
+                total,
+                ready,
+            } => format!("doctor_complete passed={passed} total={total} ready={ready}"),
+        };
+        Some(format!("[{}] {}: {}", level.as_str(), clean_comp, body))
     }
 
     /// Formats a general operational log line if `level` is enabled, applying control-char
@@ -307,6 +487,37 @@ mod tests {
         assert_eq!(
             dest.as_deref(),
             Some("[debug] proxy: dial dest=[REDACTED_DEST]:443")
+        );
+
+        // Compound keys, Cookie header continuations, and URL userinfo/query redaction.
+        let hard = logger.format_event(
+            LogLevel::Info,
+            "http",
+            "api_key=ak_live_999 x-auth-token: tok_abc Cookie: a=1; session=xyz_secret https://alice:pw123@example.com/path?token=q99",
+        );
+        if let Some(h) = hard {
+            assert!(!h.contains("ak_live_999"));
+            assert!(!h.contains("tok_abc"));
+            assert!(!h.contains("xyz_secret"));
+            assert!(!h.contains("alice"));
+            assert!(!h.contains("pw123"));
+            assert!(!h.contains("q99"));
+            assert!(h.contains("example.com/path?[REDACTED]"));
+        } else {
+            assert!(hard.is_some());
+        }
+
+        // Primary structural operational events carry no secrets or free-form payloads.
+        let op = logger.format_operational(
+            LogLevel::Warn,
+            "profile",
+            OperationalEvent::PermissionWarning { target: "profile" },
+        );
+        assert_eq!(
+            op.as_deref(),
+            Some(
+                "[warn] profile: profile permissions allow group/world write (mode & 0o022 != 0); recommend chmod 0600"
+            )
         );
     }
 }
