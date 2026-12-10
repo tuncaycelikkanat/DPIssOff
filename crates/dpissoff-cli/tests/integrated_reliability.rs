@@ -7,22 +7,25 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use dpissoff_cli::profile_store::{NewProfileSpec, ProfileStore};
 use dpissoff_cli::runtime::{SessionStorage, current_non_root_euid};
-use dpissoff_cli::session::{SessionHealth, SessionManager, TerminateOutcome};
+use dpissoff_cli::session::{
+    ControlledProcessSession, SessionHealth, SessionManager, TerminateOutcome,
+};
 use dpissoff_cli::sys::pidfd::{
-    ControlledChildGuard, LinuxProcessInspector, ProcessInspector, ProcessOpenOutcome,
-    ProcessSignal, SignalError, SignallableProcess, current_process_identity,
+    ChildExitOutcome, ControlledChildGuard, LinuxProcessInspector, ProcessInspector,
+    ProcessOpenOutcome, ProcessSignal, SignalError, SignallableProcess, current_process_identity,
 };
 use dpissoff_core::config::CONFIG_SCHEMA_VERSION;
 use dpissoff_core::profile::ProfileName;
 use dpissoff_core::session::{
-    ProcessIdentity, RawSessionMetadata, SessionId, SessionMetadata, StaleReason,
+    ProcessIdentity, ProcessVerification, RawSessionMetadata, SessionId, SessionMetadata,
+    StaleReason,
 };
 use dpissoff_core::{CoreError, CoreResult};
 
@@ -596,5 +599,184 @@ fn cli_exit_codes_json_consistency_and_file_privacy_regressions() -> Result<(), 
     assert!(out_fifo.stdout.is_empty());
 
     let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn controlled_process_session_reports_exit_codes_and_rolls_back_on_startup_failure()
+-> Result<(), Box<dyn Error>> {
+    let storage = Arc::new(ThreadSafeMockStorage::default());
+    let cancel = AtomicBool::new(false);
+
+    // 1. `/usr/bin/true` exits 0 and removes its session metadata cleanly.
+    let sid_ok = SessionId::parse("30000001")?;
+    let storage_ok = Arc::clone(&storage);
+    let sess_ok =
+        ControlledProcessSession::start(Arc::clone(&storage), Path::new("/usr/bin/true"), &[], {
+            move |child_id| {
+                let meta = build_session_metadata("30000001", child_id, child_id, 42301)?;
+                let mut guard = storage_ok
+                    .sessions
+                    .lock()
+                    .map_err(|_| CoreError::RuntimeDirectory("mutex poisoned".to_owned()))?;
+                guard.insert(sid_ok, meta.clone());
+                Ok(meta)
+            }
+        })?;
+    let report_ok = sess_ok.wait_until_exit_or_cancel(
+        &cancel,
+        Duration::from_millis(5),
+        Duration::from_millis(100),
+    )?;
+    assert_eq!(report_ok.exit, ChildExitOutcome::Exited(0));
+    assert!(report_ok.exit.is_success());
+    assert!(!report_ok.cancelled);
+    assert!(report_ok.metadata_removed);
+    assert!(storage.list_session_ids()?.is_empty());
+
+    // 2. `/usr/bin/false` reports `Exited(1)` (`is_success() == false`) and removes metadata.
+    let sid_fail = SessionId::parse("30000002")?;
+    let storage_fail = Arc::clone(&storage);
+    let sess_fail = ControlledProcessSession::start(
+        Arc::clone(&storage),
+        Path::new("/usr/bin/false"),
+        &[],
+        move |child_id| {
+            let meta = build_session_metadata("30000002", child_id, child_id, 42302)?;
+            let mut guard = storage_fail
+                .sessions
+                .lock()
+                .map_err(|_| CoreError::RuntimeDirectory("mutex poisoned".to_owned()))?;
+            guard.insert(sid_fail, meta.clone());
+            Ok(meta)
+        },
+    )?;
+    let report_fail = sess_fail.wait_until_exit_or_cancel(
+        &cancel,
+        Duration::from_millis(5),
+        Duration::from_millis(100),
+    )?;
+    assert_eq!(report_fail.exit, ChildExitOutcome::Exited(1));
+    assert!(!report_fail.exit.is_success());
+    assert!(!report_fail.cancelled);
+    assert!(report_fail.metadata_removed);
+    assert!(storage.list_session_ids()?.is_empty());
+
+    // 3. Startup failure during persistence must terminate & reap the child (rollback).
+    let mut captured_child: Option<ProcessIdentity> = None;
+    let rollback_res = ControlledProcessSession::start(
+        Arc::clone(&storage),
+        Path::new("/usr/bin/sleep"),
+        &["30"],
+        |child_id| {
+            captured_child = Some(child_id);
+            Err(CoreError::RuntimeDirectory(
+                "simulated metadata persistence failure".to_owned(),
+            ))
+        },
+    );
+    assert!(matches!(rollback_res, Err(CoreError::RuntimeDirectory(_))));
+    let Some(rolled_back_id) = captured_child else {
+        return Err("expected child identity capture before rollback".into());
+    };
+    let inspector = LinuxProcessInspector::from_current_process()?;
+    assert!(matches!(
+        inspector.verify(rolled_back_id),
+        ProcessVerification::Exited | ProcessVerification::PidReused { .. }
+    ));
+    assert!(storage.list_session_ids()?.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn controlled_process_session_handles_cancellation_metadata_updates_and_drop_cleanup()
+-> Result<(), Box<dyn Error>> {
+    let storage = Arc::new(ThreadSafeMockStorage::default());
+    let inspector = LinuxProcessInspector::from_current_process()?;
+
+    // 1. AtomicBool cancellation terminates `/usr/bin/sleep 30`, reports signal, and clears metadata.
+    let sid_cancel = SessionId::parse("40000001")?;
+    let storage_cancel = Arc::clone(&storage);
+    let sess_cancel = ControlledProcessSession::start(
+        Arc::clone(&storage),
+        Path::new("/usr/bin/sleep"),
+        &["30"],
+        move |child_id| {
+            let meta = build_session_metadata("40000001", child_id, child_id, 42401)?;
+            let mut guard = storage_cancel
+                .sessions
+                .lock()
+                .map_err(|_| CoreError::RuntimeDirectory("mutex poisoned".to_owned()))?;
+            guard.insert(sid_cancel, meta.clone());
+            Ok(meta)
+        },
+    )?;
+    let cancel_id = sess_cancel
+        .child_identity()
+        .ok_or("missing active child identity")?;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel);
+    let trigger_thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        cancel_trigger.store(true, Ordering::Release);
+    });
+
+    let report = sess_cancel.wait_until_exit_or_cancel(
+        &cancel,
+        Duration::from_millis(5),
+        Duration::from_millis(100),
+    )?;
+    trigger_thread
+        .join()
+        .map_err(|_| "cancel trigger thread panicked")?;
+
+    assert!(matches!(report.exit, ChildExitOutcome::Signaled(_)));
+    assert!(report.cancelled);
+    assert!(report.metadata_removed);
+    assert!(matches!(
+        inspector.verify(cancel_id),
+        ProcessVerification::Exited | ProcessVerification::PidReused { .. }
+    ));
+    assert!(storage.list_session_ids()?.is_empty());
+
+    // 2. Metadata update + early Drop cleans up child process and session metadata atomically.
+    let sid_drop = SessionId::parse("40000002")?;
+    let sid_drop_check = sid_drop.clone();
+    let storage_drop = Arc::clone(&storage);
+    let mut sess_drop = ControlledProcessSession::start(
+        Arc::clone(&storage),
+        Path::new("/usr/bin/sleep"),
+        &["30"],
+        move |child_id| {
+            let meta = build_session_metadata("40000002", child_id, child_id, 42402)?;
+            let mut guard = storage_drop
+                .sessions
+                .lock()
+                .map_err(|_| CoreError::RuntimeDirectory("mutex poisoned".to_owned()))?;
+            guard.insert(sid_drop, meta.clone());
+            Ok(meta)
+        },
+    )?;
+    let drop_id = sess_drop
+        .child_identity()
+        .ok_or("missing active child identity for drop test")?;
+    let updated_meta = build_session_metadata("40000002", drop_id, drop_id, 42403)?;
+    sess_drop.update_metadata(updated_meta)?;
+    let stored_updated = storage
+        .read_session_if_exists(&sid_drop_check)?
+        .ok_or("expected stored updated metadata")?;
+    assert_eq!(stored_updated.listen_v4().map(|a| a.port()), Some(42403));
+    assert!(sess_drop.poll_exit()?.is_none());
+
+    drop(sess_drop);
+
+    assert!(matches!(
+        inspector.verify(drop_id),
+        ProcessVerification::Exited | ProcessVerification::PidReused { .. }
+    ));
+    assert!(storage.list_session_ids()?.is_empty());
+
     Ok(())
 }

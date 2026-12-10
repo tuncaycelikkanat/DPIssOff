@@ -8,6 +8,7 @@ use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -272,6 +273,37 @@ fn u32_to_pid(raw: u32) -> Option<Pid> {
     Pid::from_raw(signed)
 }
 
+/// Structured exit status classification for a reaped controlled child process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildExitOutcome {
+    /// Child terminated normally with the reported exit code.
+    Exited(i32),
+    /// Child terminated via a Unix signal.
+    Signaled(i32),
+    /// Termination reason was neither an exit code nor a Unix signal.
+    Unknown,
+}
+
+impl ChildExitOutcome {
+    /// Converts a platform [`ExitStatus`] into a structured [`ChildExitOutcome`].
+    #[must_use]
+    pub fn from_exit_status(status: ExitStatus) -> Self {
+        if let Some(code) = status.code() {
+            return Self::Exited(code);
+        }
+        if let Some(sig) = status.signal() {
+            return Self::Signaled(sig);
+        }
+        Self::Unknown
+    }
+
+    /// Returns `true` strictly when the child exited with status code `0`.
+    #[must_use]
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::Exited(0))
+    }
+}
+
 /// Owned child process guard capturing verified `(pid, start_time_ticks)` and a pinned
 /// `pidfd` on spawn, stripping proxy env variables, and reaping/stopping on `Drop`.
 #[derive(Debug)]
@@ -387,6 +419,21 @@ impl ControlledChildGuard {
             self.child = None;
         }
         Ok(status)
+    }
+
+    /// Waits up to `timeout` for the child to exit naturally and reaps it cleanly.
+    pub fn wait_bounded(&mut self, timeout: Duration) -> CoreResult<Option<ChildExitOutcome>> {
+        let Some(child) = self.child.as_mut() else {
+            return Err(CoreError::RuntimeDirectory(
+                "child process has already been reaped".to_owned(),
+            ));
+        };
+        let status = reap_child_bounded(child, timeout)?;
+        if let Some(exit_status) = status {
+            self.child = None;
+            return Ok(Some(ChildExitOutcome::from_exit_status(exit_status)));
+        }
+        Ok(None)
     }
 
     /// Sends `SIGTERM` via `pidfd_send_signal`, waits up to `grace`, and escalates to

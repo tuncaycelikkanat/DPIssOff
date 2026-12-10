@@ -1,23 +1,28 @@
 //! Process-bound session lifecycle coordination, stale pruning, and RAII session guards
 //! (`REQ-V2-F04`, `REQ-V2-F10`, `REQ-V2-I03`, `T-V2-4.2`).
 
+use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dpissoff_core::session::{ProcessVerification, SessionId, SessionMetadata, StaleReason};
+use dpissoff_core::session::{
+    ProcessIdentity, ProcessVerification, SessionId, SessionMetadata, StaleReason,
+};
 use dpissoff_core::{CoreError, CoreResult};
 
 use crate::runtime::SessionStorage;
 use crate::sys::pidfd::{
-    ControlledChildGuard, ProcessInspector, ProcessOpenOutcome, ProcessSignal, SignalError,
-    SignallableProcess,
+    ChildExitOutcome, ControlledChildGuard, ProcessInspector, ProcessOpenOutcome, ProcessSignal,
+    SignalError, SignallableProcess,
 };
 
 const KILL_CONFIRM_MIN_WAIT: Duration = Duration::from_millis(50);
 const KILL_CONFIRM_MAX_WAIT: Duration = Duration::from_millis(250);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const DEFAULT_ROLLBACK_GRACE: Duration = Duration::from_millis(150);
 
 /// Observed runtime health of a persisted session record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -415,6 +420,173 @@ impl<S: SessionStorage> Drop for ManagedSession<S> {
                 self.metadata.session_id(),
                 self.metadata.dpissoff_identity(),
             );
+        }
+    }
+}
+
+/// Summary of a completed or cancelled [`ControlledProcessSession`] run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlledRunReport {
+    /// Exit classification reported for the controlled child process.
+    pub exit: ChildExitOutcome,
+    /// `true` when termination was triggered via the cancellation flag.
+    pub cancelled: bool,
+    /// `true` when the persisted session metadata record was safely removed.
+    pub metadata_removed: bool,
+}
+
+/// Coordinates a controlled child process alongside its persisted session metadata record,
+/// enforcing startup rollback on persistence failure, structured exit reporting, and
+/// fail-closed metadata preservation if child cleanup fails.
+#[derive(Debug)]
+pub struct ControlledProcessSession<S: SessionStorage> {
+    child: Option<ControlledChildGuard>,
+    session: Option<ManagedSession<S>>,
+}
+
+impl<S: SessionStorage> ControlledProcessSession<S> {
+    /// Spawns `exec` without invoking a shell and binds it to persisted session metadata.
+    /// If `build_and_persist` fails, the child process is terminated and reaped before
+    /// returning the error (startup rollback).
+    pub fn start<F>(
+        storage: Arc<S>,
+        exec: &Path,
+        args: &[&str],
+        build_and_persist: F,
+    ) -> CoreResult<Self>
+    where
+        F: FnOnce(ProcessIdentity) -> CoreResult<SessionMetadata>,
+    {
+        let mut child = ControlledChildGuard::spawn_absolute(exec, args)?;
+        match build_and_persist(child.identity()) {
+            Ok(metadata) => Ok(Self {
+                child: Some(child),
+                session: Some(ManagedSession::new(storage, metadata)),
+            }),
+            Err(err) => {
+                let _ = child.terminate_gracefully(DEFAULT_ROLLBACK_GRACE);
+                Err(err)
+            }
+        }
+    }
+
+    /// Returns the tracked session metadata snapshot if the session is still active.
+    #[must_use]
+    pub fn metadata(&self) -> Option<&SessionMetadata> {
+        self.session.as_ref().map(ManagedSession::metadata)
+    }
+
+    /// Returns the captured `(pid, start_time_ticks)` identity of the child if active.
+    #[must_use]
+    pub fn child_identity(&self) -> Option<ProcessIdentity> {
+        self.child.as_ref().map(ControlledChildGuard::identity)
+    }
+
+    /// Updates persisted session metadata after enforcing immutable identity continuity.
+    pub fn update_metadata(&mut self, updated: SessionMetadata) -> CoreResult<()> {
+        let Some(session) = self.session.as_mut() else {
+            return Err(CoreError::InvalidMetadata(
+                "cannot update inactive controlled process session".to_owned(),
+            ));
+        };
+        session.update(updated)
+    }
+
+    /// Non-blockingly polls whether the controlled child has already exited and been reaped.
+    pub fn poll_exit(&mut self) -> CoreResult<Option<ChildExitOutcome>> {
+        let Some(child) = self.child.as_mut() else {
+            return Err(CoreError::RuntimeDirectory(
+                "controlled child is no longer active".to_owned(),
+            ));
+        };
+        Ok(child.try_wait()?.map(ChildExitOutcome::from_exit_status))
+    }
+
+    /// Polls until the child exits naturally or `cancel` becomes `true`.
+    /// Removes persisted session metadata only after the child is confirmed reaped.
+    pub fn wait_until_exit_or_cancel(
+        mut self,
+        cancel: &AtomicBool,
+        poll_interval: Duration,
+        shutdown_grace: Duration,
+    ) -> CoreResult<ControlledRunReport> {
+        let step = poll_interval.max(Duration::from_millis(1));
+        let Some(mut child) = self.child.take() else {
+            return Err(CoreError::RuntimeDirectory(
+                "controlled child is missing from session".to_owned(),
+            ));
+        };
+        let Some(session) = self.session.take() else {
+            let _ = child.terminate_gracefully(shutdown_grace);
+            return Err(CoreError::InvalidMetadata(
+                "managed session metadata handle is missing".to_owned(),
+            ));
+        };
+
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    session.finish()?;
+                    return Ok(ControlledRunReport {
+                        exit: ChildExitOutcome::from_exit_status(status),
+                        cancelled: false,
+                        metadata_removed: true,
+                    });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if let Err(term_err) = child.terminate_gracefully(shutdown_grace) {
+                        let _retained = session.retain_metadata();
+                        return Err(term_err);
+                    }
+                    let _retained = session.retain_metadata();
+                    return Err(err);
+                }
+            }
+
+            if cancel.load(Ordering::Acquire) {
+                let status = session.finish_with_child(&mut child, shutdown_grace)?;
+                return Ok(ControlledRunReport {
+                    exit: ChildExitOutcome::from_exit_status(status),
+                    cancelled: true,
+                    metadata_removed: true,
+                });
+            }
+
+            thread::sleep(step);
+        }
+    }
+
+    /// Explicitly terminates the controlled child with `grace` and removes metadata only if
+    /// termination succeeds; retains metadata fail-closed if child termination fails.
+    pub fn terminate(mut self, grace: Duration) -> CoreResult<ControlledRunReport> {
+        let Some(mut child) = self.child.take() else {
+            return Err(CoreError::RuntimeDirectory(
+                "controlled child is missing from session".to_owned(),
+            ));
+        };
+        let Some(session) = self.session.take() else {
+            let _ = child.terminate_gracefully(grace);
+            return Err(CoreError::InvalidMetadata(
+                "managed session metadata handle is missing".to_owned(),
+            ));
+        };
+
+        let status = session.finish_with_child(&mut child, grace)?;
+        Ok(ControlledRunReport {
+            exit: ChildExitOutcome::from_exit_status(status),
+            cancelled: false,
+            metadata_removed: true,
+        })
+    }
+}
+
+impl<S: SessionStorage> Drop for ControlledProcessSession<S> {
+    fn drop(&mut self) {
+        if let (Some(mut child), Some(session)) = (self.child.take(), self.session.take()) {
+            if !child.is_reaped() && child.terminate_gracefully(DEFAULT_ROLLBACK_GRACE).is_err() {
+                let _retained = session.retain_metadata();
+            }
         }
     }
 }
