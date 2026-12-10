@@ -125,6 +125,132 @@ pub struct RawSessionMetadata {
     pub started_at_unix: u64,
 }
 
+/// Verified non-zero `(pid, start_time_ticks)` tuple identifying a concrete Linux process
+/// instance across PID reuse (`REQ-V2-I03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProcessIdentity {
+    pid: u32,
+    start_time_ticks: u64,
+}
+
+impl ProcessIdentity {
+    /// Validates non-zero `pid` and `/proc/<pid>/stat` field 22 `start_time_ticks`.
+    pub fn try_new(pid: u32, start_time_ticks: u64) -> CoreResult<Self> {
+        if pid == 0 || start_time_ticks == 0 {
+            return Err(CoreError::InvalidMetadata(
+                "process pid and start_time_ticks must be positive non-zero values".to_owned(),
+            ));
+        }
+        Ok(Self {
+            pid,
+            start_time_ticks,
+        })
+    }
+
+    /// Process identifier (`pid > 0`).
+    #[must_use]
+    pub const fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// `/proc/<pid>/stat` field 22 start time in clock ticks (`> 0`).
+    #[must_use]
+    pub const fn start_time_ticks(&self) -> u64 {
+        self.start_time_ticks
+    }
+}
+
+/// Parsed fields from Linux `/proc/<pid>/stat` required for liveness and PID-reuse checks
+/// (`REQ-V2-I03`, `REQ-V2-F10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcStatInfo {
+    /// Kernel PID (field 1).
+    pub pid: u32,
+    /// Single-letter process state (field 3, e.g. `R`, `S`, `Z`, `X`).
+    pub state: char,
+    /// Process start time after system boot in clock ticks (field 22).
+    pub start_time_ticks: u64,
+}
+
+impl ProcStatInfo {
+    /// Returns `true` when the kernel does not report the task as zombie/dead (`Z`, `X`, `x`).
+    #[must_use]
+    pub const fn is_alive_non_zombie(&self) -> bool {
+        !matches!(self.state, 'Z' | 'X' | 'x')
+    }
+}
+
+/// Result of checking a stored [`ProcessIdentity`] against live kernel metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessVerification {
+    /// Target exists, UID matches, and `start_time_ticks` matches.
+    Alive,
+    /// Target matches `start_time_ticks` but is already in zombie/dead state.
+    Zombie,
+    /// Target process no longer exists (`ESRCH` / missing `/proc/<pid>`).
+    Exited,
+    /// PID currently belongs to a different process instance (`start_time_ticks` mismatch).
+    PidReused {
+        /// Observed `/proc/<pid>/stat` field 22 start time of the unrelated process.
+        observed_start_time_ticks: u64,
+    },
+    /// Inspection failed due to permissions, OS limits, or malformed procfs data (fail closed).
+    Unverifiable,
+}
+
+/// Classification of stale or corrupt session metadata discovered during reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleReason {
+    /// The recorded `dpissoff` owner process exited or became zombie.
+    OwnerExited,
+    /// The recorded `dpissoff` PID was reassigned to an unrelated process.
+    OwnerPidReused,
+    /// The metadata file failed strict schema/UTF-8/ID verification.
+    CorruptMetadata,
+}
+
+/// Parses Linux `/proc/<pid>/stat` without performing any I/O (`REQ-V2-I03`).
+///
+/// Locates the first `'('` and last `')'` to tolerate arbitrary `comm` names containing
+/// whitespace, newlines, or nested parentheses, then extracts field 1 (`pid`), field 3
+/// (`state`), and field 22 (`start_time_ticks`).
+#[must_use]
+pub fn parse_proc_stat(stat: &str) -> Option<ProcStatInfo> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+
+    let pid = stat.get(..open)?.trim().parse::<u32>().ok()?;
+    if pid == 0 {
+        return None;
+    }
+
+    let after_comm = stat.get(close.checked_add(1)?..)?;
+    let mut fields = after_comm.split_ascii_whitespace();
+    let state_token = fields.next()?;
+    let state_bytes = state_token.as_bytes();
+    if state_bytes.len() != 1 || !state_bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let state = char::from(state_bytes[0]);
+
+    // Field 3 was index 0 (`state`), so field 22 (`starttime`) is 18 fields later (`nth(18)`).
+    let start_token = fields.nth(18)?;
+    let start_time_ticks = start_token.parse::<u64>().ok()?;
+    if start_time_ticks == 0 {
+        return None;
+    }
+
+    Some(ProcStatInfo {
+        pid,
+        state,
+        start_time_ticks,
+    })
+}
+
+/// Strict boundary limits and parsing helpers follow.
 /// Validated, immutable session metadata persisted to
 /// `$XDG_RUNTIME_DIR/dpissoff/sessions/<session-id>.json`.
 ///
@@ -252,6 +378,24 @@ impl SessionMetadata {
     #[must_use]
     pub const fn dpissoff_start_time_ticks(&self) -> u64 {
         self.dpissoff_start_time_ticks
+    }
+
+    /// Returns the validated [`ProcessIdentity`] of the owning `dpissoff` process.
+    #[must_use]
+    pub const fn dpissoff_identity(&self) -> ProcessIdentity {
+        ProcessIdentity {
+            pid: self.dpissoff_pid,
+            start_time_ticks: self.dpissoff_start_time_ticks,
+        }
+    }
+
+    /// Returns the validated [`ProcessIdentity`] of the launched target application.
+    #[must_use]
+    pub const fn app_identity(&self) -> ProcessIdentity {
+        ProcessIdentity {
+            pid: self.app_pid,
+            start_time_ticks: self.app_start_time_ticks,
+        }
     }
 
     /// Canonical systemd transient scope unit (`dpissoff-<profile>-<session-id>.scope`).
@@ -536,5 +680,69 @@ mod tests {
             assert!(std::str::from_utf8(msg.as_bytes()).is_ok());
             assert!(!msg.chars().any(char::is_control));
         }
+    }
+
+    #[test]
+    fn proc_stat_parser_handles_tricky_comm_and_rejects_malformed_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Real-shaped stat line with spaces, parens, and newline inside comm.
+        // Fields after ')': 3=S, 4..21 = 18 integers, 22 = 987654321.
+        let tricky = "4242 (Web Content) (foo\nbar)) S 100 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 4 0 987654321 12345 67 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n";
+        let info = parse_proc_stat(tricky).ok_or("expected valid tricky stat parse")?;
+        assert_eq!(info.pid, 4242);
+        assert_eq!(info.state, 'S');
+        assert_eq!(info.start_time_ticks, 987_654_321);
+        assert!(info.is_alive_non_zombie());
+
+        for dead_state in ['Z', 'X', 'x'] {
+            let line = format!(
+                "99 (zombie) {dead_state} 1 99 99 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 0 0\n"
+            );
+            let parsed = parse_proc_stat(&line).ok_or("expected valid dead stat parse")?;
+            assert!(!parsed.is_alive_non_zombie());
+            assert_eq!(parsed.start_time_ticks, 777);
+        }
+
+        for invalid in [
+            "",
+            "0 (zero-pid) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 123 0",
+            "12 (zero-start) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0",
+            "12 missing_parens S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+            "12 )(inverted) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+            "12 (bad-state) SS 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+            "12 (too-short) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18",
+        ] {
+            assert!(
+                parse_proc_stat(invalid).is_none(),
+                "expected None for {invalid:?}"
+            );
+        }
+
+        assert!(ProcessIdentity::try_new(0, 1).is_err());
+        assert!(ProcessIdentity::try_new(1, 0).is_err());
+        let id = ProcessIdentity::try_new(100, 200)?;
+        assert_eq!(id.pid(), 100);
+        assert_eq!(id.start_time_ticks(), 200);
+
+        let meta = SessionMetadata::try_new(RawSessionMetadata {
+            version: CONFIG_SCHEMA_VERSION,
+            session_id: SessionId::parse("deadbeef")?,
+            profile_name: "chromium".to_owned(),
+            dpissoff_pid: 100,
+            dpissoff_start_time_ticks: 200,
+            scope_unit: "dpissoff-chromium-deadbeef.scope".to_owned(),
+            app_pid: 101,
+            app_start_time_ticks: 300,
+            listen_v4: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40000)),
+            listen_v6: None,
+            started_at_unix: 1_700_000_000,
+        })?;
+        assert_eq!(
+            meta.dpissoff_identity(),
+            ProcessIdentity::try_new(100, 200)?
+        );
+        assert_eq!(meta.app_identity(), ProcessIdentity::try_new(101, 300)?);
+
+        Ok(())
     }
 }
