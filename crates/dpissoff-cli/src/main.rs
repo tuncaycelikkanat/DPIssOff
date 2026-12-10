@@ -1,15 +1,12 @@
 #![forbid(unsafe_code)]
-//! CLI entry point for `dpissoff` (Milestone 1 foundation).
-
-mod cli;
+//! CLI entry point for `dpissoff`.
 
 use std::io::Write;
 use std::process::ExitCode;
 
+use dpissoff_cli::cli::{execute_command, parse_args};
 use dpissoff_cli::runtime::current_non_root_euid;
 use dpissoff_core::{CoreResult, ExitCode as CoreExitCode};
-
-use crate::cli::{Command, help_text, parse_args, version_text};
 
 fn check_non_root() -> CoreResult<()> {
     let _uid = current_non_root_euid()?;
@@ -24,19 +21,19 @@ fn run() -> CoreExitCode {
     }
 
     match parse_args(std::env::args_os().skip(1)) {
-        Ok(Command::Help) => {
-            let mut out = std::io::stdout().lock();
-            if writeln!(out, "{}", help_text()).is_err() {
-                return CoreExitCode::RuntimeError;
+        Ok(cmd) => {
+            let outcome = execute_command(cmd);
+            if !outcome.stderr.is_empty() {
+                let mut err_out = std::io::stderr().lock();
+                let _ = err_out.write_all(outcome.stderr.as_bytes());
             }
-            CoreExitCode::Success
-        }
-        Ok(Command::Version) => {
-            let mut out = std::io::stdout().lock();
-            if writeln!(out, "{}", version_text()).is_err() {
-                return CoreExitCode::RuntimeError;
+            if !outcome.stdout.is_empty() {
+                let mut out = std::io::stdout().lock();
+                if out.write_all(outcome.stdout.as_bytes()).is_err() {
+                    return CoreExitCode::RuntimeError;
+                }
             }
-            CoreExitCode::Success
+            outcome.exit_code
         }
         Err(err) => {
             let mut err_out = std::io::stderr().lock();
