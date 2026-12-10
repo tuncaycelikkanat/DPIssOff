@@ -34,7 +34,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum number of OS-entropy session ID generation retries upon rare collision.
 pub const MAX_SESSION_ID_RESERVATION_ATTEMPTS: usize = 8;
-const LOCK_ACQUIRE_ATTEMPTS: usize = 40;
+const LOCK_ACQUIRE_ATTEMPTS: usize = 100;
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
 const MAX_LOCKFILE_BYTES: u64 = 64;
 
@@ -141,6 +141,14 @@ impl RuntimePaths {
     #[must_use]
     pub fn session_lock_file(&self, session_id: &SessionId) -> PathBuf {
         self.sessions_dir.join(format!(".lock-{session_id}"))
+    }
+
+    /// Returns `<base>/dpissoff/sessions/.lock-<session-id>.reclaim` used to serialize
+    /// stale lockfile reclamation.
+    #[must_use]
+    pub fn session_reclaim_lock_file(&self, session_id: &SessionId) -> PathBuf {
+        self.sessions_dir
+            .join(format!(".lock-{session_id}.reclaim"))
     }
 }
 
@@ -261,7 +269,8 @@ impl RuntimeStore {
             }
         }
 
-        let tmp_path = self.write_private_temp_file(metadata.session_id(), json.as_bytes())?;
+        let (tmp_path, _, _) =
+            self.write_private_temp_file(metadata.session_id(), json.as_bytes())?;
         let link_res = fs::hard_link(&tmp_path, &target);
         let _ = fs::remove_file(&tmp_path);
 
@@ -296,7 +305,8 @@ impl RuntimeStore {
         }
 
         let json = metadata.to_json_pretty()?;
-        let tmp_path = self.write_private_temp_file(metadata.session_id(), json.as_bytes())?;
+        let (tmp_path, _, _) =
+            self.write_private_temp_file(metadata.session_id(), json.as_bytes())?;
         let target = self.paths.session_file(metadata.session_id());
 
         if fs::rename(&tmp_path, &target).is_err() {
@@ -585,17 +595,25 @@ impl RuntimeStore {
 
     /// Acquires an exclusive per-session lockfile (`<sessions>/.lock-<session-id>`) via
     /// atomic `hard_link` of a verified `0600` temp file containing `<pid>:<start_ticks>`.
-    /// Reclaims stale locks only when the owning `(pid, start_time_ticks)` is verified
-    /// `Exited`, `Zombie`, or `PidReused`.
+    /// Reclaims stale locks only under `.lock-<session-id>.reclaim` serialization when the
+    /// owning `(pid, start_time_ticks)` is verified `Exited`, `Zombie`, or `PidReused`, and
+    /// verifies the lockfile inode before releasing on `Drop`.
     pub fn acquire_session_lock(&self, session_id: &SessionId) -> CoreResult<SessionFileLock> {
         self.ensure_layout()?;
         let self_id = current_process_identity()?;
         let lock_payload = format!("{}:{}\n", self_id.pid(), self_id.start_time_ticks());
         let lock_path = self.paths.session_lock_file(session_id);
+        let reclaim_path = self.paths.session_reclaim_lock_file(session_id);
         let inspector = LinuxProcessInspector::with_expected_uid(self.expected_uid)?;
+        let temp_prefix = format!(".tmp-{session_id}");
 
         for _attempt in 0..LOCK_ACQUIRE_ATTEMPTS {
-            let tmp_path = self.write_private_temp_file(session_id, lock_payload.as_bytes())?;
+            let (tmp_path, dev, ino) = write_private_temp_at(
+                self.paths.sessions_dir(),
+                &temp_prefix,
+                self.expected_uid,
+                lock_payload.as_bytes(),
+            )?;
             let link_res = fs::hard_link(&tmp_path, &lock_path);
             let _ = fs::remove_file(&tmp_path);
 
@@ -604,10 +622,20 @@ impl RuntimeStore {
                     return Ok(SessionFileLock {
                         path: lock_path,
                         expected_uid: self.expected_uid,
+                        dev,
+                        ino,
                     });
                 }
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                    try_reclaim_stale_lock(&lock_path, self.expected_uid, &inspector)?;
+                    try_reclaim_stale_lock_at(
+                        self.paths.sessions_dir(),
+                        &temp_prefix,
+                        &lock_path,
+                        &reclaim_path,
+                        lock_payload.as_bytes(),
+                        self.expected_uid,
+                        &inspector,
+                    )?;
                     thread::sleep(LOCK_RETRY_DELAY);
                 }
                 Err(_) => {
@@ -623,73 +651,93 @@ impl RuntimeStore {
         ))
     }
 
-    fn write_private_temp_file(&self, session_id: &SessionId, bytes: &[u8]) -> CoreResult<PathBuf> {
-        let tmp_path = self.unique_temp_path(session_id);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(REQUIRED_FILE_MODE)
-            .open(&tmp_path)
-            .map_err(|_| {
-                CoreError::FilesystemSecurity(
-                    "failed to create private temporary session file".to_owned(),
-                )
-            })?;
-
-        let write_res = (|| -> CoreResult<()> {
-            // Normalize mode only on our newly-created exclusive FD so a restrictive
-            // process umask (e.g. 0177) cannot strip owner bits before verification.
-            file.set_permissions(Permissions::from_mode(REQUIRED_FILE_MODE))
-                .map_err(|_| {
-                    CoreError::FilesystemSecurity(
-                        "failed to apply 0600 mode to temporary session file".to_owned(),
-                    )
-                })?;
-            let fd_meta = file.metadata().map_err(|_| {
-                CoreError::FilesystemSecurity(
-                    "failed to stat open temporary session descriptor".to_owned(),
-                )
-            })?;
-            verify_regular_private_file(&fd_meta, self.expected_uid)?;
-
-            file.write_all(bytes).map_err(|_| {
-                CoreError::FilesystemSecurity("failed to write session metadata bytes".to_owned())
-            })?;
-            file.sync_all().map_err(|_| {
-                CoreError::FilesystemSecurity("failed to sync session metadata to disk".to_owned())
-            })?;
-            Ok(())
-        })();
-
-        drop(file);
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-
-        Ok(tmp_path)
-    }
-
-    fn unique_temp_path(&self, session_id: &SessionId) -> PathBuf {
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        self.paths
-            .sessions_dir
-            .join(format!(".tmp-{session_id}-{pid}-{seq}.json"))
+    fn write_private_temp_file(
+        &self,
+        session_id: &SessionId,
+        bytes: &[u8],
+    ) -> CoreResult<(PathBuf, u64, u64)> {
+        write_private_temp_at(
+            self.paths.sessions_dir(),
+            &format!(".tmp-{session_id}"),
+            self.expected_uid,
+            bytes,
+        )
     }
 }
 
-/// Exclusive per-session lockfile guard releasing `<sessions>/.lock-<session-id>` on `Drop`.
+fn write_private_temp_at(
+    dir: &Path,
+    prefix: &str,
+    expected_uid: u32,
+    bytes: &[u8],
+) -> CoreResult<(PathBuf, u64, u64)> {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = dir.join(format!("{prefix}-{pid}-{seq}.json"));
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(REQUIRED_FILE_MODE)
+        .open(&tmp_path)
+        .map_err(|_| {
+            CoreError::FilesystemSecurity(
+                "failed to create private temporary session file".to_owned(),
+            )
+        })?;
+
+    let write_res = (|| -> CoreResult<(u64, u64)> {
+        // Normalize mode only on our newly-created exclusive FD so a restrictive
+        // process umask (e.g. 0177) cannot strip owner bits before verification.
+        file.set_permissions(Permissions::from_mode(REQUIRED_FILE_MODE))
+            .map_err(|_| {
+                CoreError::FilesystemSecurity(
+                    "failed to apply 0600 mode to temporary session file".to_owned(),
+                )
+            })?;
+        let fd_meta = file.metadata().map_err(|_| {
+            CoreError::FilesystemSecurity(
+                "failed to stat open temporary session descriptor".to_owned(),
+            )
+        })?;
+        verify_regular_private_file(&fd_meta, expected_uid)?;
+
+        file.write_all(bytes).map_err(|_| {
+            CoreError::FilesystemSecurity("failed to write session metadata bytes".to_owned())
+        })?;
+        file.sync_all().map_err(|_| {
+            CoreError::FilesystemSecurity("failed to sync session metadata to disk".to_owned())
+        })?;
+        Ok((fd_meta.dev(), fd_meta.ino()))
+    })();
+
+    drop(file);
+    match write_res {
+        Ok((dev, ino)) => Ok((tmp_path, dev, ino)),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
+/// Exclusive per-session lockfile guard releasing `<sessions>/.lock-<session-id>` on `Drop`
+/// **only** if its `(dev, ino)` matches the file created by this guard.
 #[derive(Debug)]
 pub struct SessionFileLock {
     path: PathBuf,
     expected_uid: u32,
+    dev: u64,
+    ino: u64,
 }
 
 impl Drop for SessionFileLock {
     fn drop(&mut self) {
         if let Ok(meta) = fs::symlink_metadata(&self.path) {
-            if verify_regular_private_file(&meta, self.expected_uid).is_ok() {
+            if verify_regular_private_file(&meta, self.expected_uid).is_ok()
+                && meta.dev() == self.dev
+                && meta.ino() == self.ino
+            {
                 let _ = fs::remove_file(&self.path);
             }
         }
@@ -764,14 +812,22 @@ impl SessionStorage for RuntimeStore {
     }
 }
 
-fn try_reclaim_stale_lock(
+fn is_stale_lock_owner(owner: ProcessIdentity, inspector: &LinuxProcessInspector) -> bool {
+    matches!(
+        inspector.verify(owner),
+        ProcessVerification::Exited
+            | ProcessVerification::Zombie
+            | ProcessVerification::PidReused { .. }
+    )
+}
+
+fn read_verified_lock_owner(
     lock_path: &Path,
     expected_uid: u32,
-    inspector: &LinuxProcessInspector,
-) -> CoreResult<()> {
+) -> CoreResult<Option<(u64, u64, ProcessIdentity)>> {
     let lstat_meta = match fs::symlink_metadata(lock_path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => {
             return Err(CoreError::FilesystemSecurity(
                 "failed to inspect existing session lockfile".to_owned(),
@@ -787,7 +843,7 @@ fn try_reclaim_stale_lock(
 
     let file = match fs::File::open(lock_path) {
         Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => {
             return Err(CoreError::FilesystemSecurity(
                 "failed to open existing session lockfile".to_owned(),
@@ -799,7 +855,7 @@ fn try_reclaim_stale_lock(
     })?;
     verify_regular_private_file(&opened_meta, expected_uid)?;
     if lstat_meta.dev() != opened_meta.dev() || lstat_meta.ino() != opened_meta.ino() {
-        return Ok(());
+        return Ok(None);
     }
 
     let mut raw = String::new();
@@ -813,20 +869,82 @@ fn try_reclaim_stale_lock(
         ));
     }
 
-    if let Some(lock_owner) = parse_lock_owner(&raw) {
-        match inspector.verify(lock_owner) {
-            ProcessVerification::Exited
-            | ProcessVerification::Zombie
-            | ProcessVerification::PidReused { .. } => match fs::remove_file(lock_path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(_) => {
-                    return Err(CoreError::FilesystemSecurity(
-                        "failed to remove stale session lockfile".to_owned(),
-                    ));
+    Ok(parse_lock_owner(&raw).map(|owner| (opened_meta.dev(), opened_meta.ino(), owner)))
+}
+
+fn try_reclaim_stale_lock_at(
+    dir: &Path,
+    temp_prefix: &str,
+    lock_path: &Path,
+    reclaim_path: &Path,
+    reclaim_payload: &[u8],
+    expected_uid: u32,
+    inspector: &LinuxProcessInspector,
+) -> CoreResult<()> {
+    let Some((stale_dev, stale_ino, lock_owner)) =
+        read_verified_lock_owner(lock_path, expected_uid)?
+    else {
+        return Ok(());
+    };
+    if !is_stale_lock_owner(lock_owner, inspector) {
+        return Ok(());
+    }
+
+    let (tmp_reclaim, rec_dev, rec_ino) =
+        write_private_temp_at(dir, temp_prefix, expected_uid, reclaim_payload)?;
+    let link_res = fs::hard_link(&tmp_reclaim, reclaim_path);
+    let _ = fs::remove_file(&tmp_reclaim);
+
+    let _reclaim_guard = match link_res {
+        Ok(()) => SessionFileLock {
+            path: reclaim_path.to_path_buf(),
+            expected_uid,
+            dev: rec_dev,
+            ino: rec_ino,
+        },
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            if let Some((old_dev, old_ino, old_owner)) =
+                read_verified_lock_owner(reclaim_path, expected_uid)?
+            {
+                if is_stale_lock_owner(old_owner, inspector) {
+                    if let Ok(recheck) = fs::symlink_metadata(reclaim_path) {
+                        if verify_regular_private_file(&recheck, expected_uid).is_ok()
+                            && recheck.dev() == old_dev
+                            && recheck.ino() == old_ino
+                        {
+                            let _ = fs::remove_file(reclaim_path);
+                        }
+                    }
                 }
-            },
-            ProcessVerification::Alive | ProcessVerification::Unverifiable => {}
+            }
+            return Ok(());
+        }
+        Err(_) => {
+            return Err(CoreError::FilesystemSecurity(
+                "failed to create stale-lock reclaim guard".to_owned(),
+            ));
+        }
+    };
+
+    let recheck = match fs::symlink_metadata(lock_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => {
+            return Err(CoreError::FilesystemSecurity(
+                "failed to re-inspect stale session lockfile".to_owned(),
+            ));
+        }
+    };
+    verify_regular_private_file(&recheck, expected_uid)?;
+    if recheck.dev() == stale_dev && recheck.ino() == stale_ino {
+        match fs::remove_file(lock_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(CoreError::FilesystemSecurity(
+                    "failed to remove stale session lockfile".to_owned(),
+                ));
+            }
         }
     }
 
@@ -1241,6 +1359,10 @@ mod tests {
             paths.session_lock_file(&id),
             PathBuf::from("/run/user/1000/dpissoff/sessions/.lock-cafebabe")
         );
+        assert_eq!(
+            paths.session_reclaim_lock_file(&id),
+            PathBuf::from("/run/user/1000/dpissoff/sessions/.lock-cafebabe.reclaim")
+        );
 
         let parsed = parse_lock_owner("4321:987654\n").ok_or("expected valid lock owner")?;
         assert_eq!(parsed.pid(), 4321);
@@ -1252,6 +1374,141 @@ mod tests {
                 "expected None for {invalid:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn session_file_lock_drop_verifies_inode_and_stale_reclaim_is_serialized()
+    -> Result<(), Box<dyn Error>> {
+        let dir = temp_test_dir("lock-inode-reclaim")?;
+        let uid = current_non_root_euid()?;
+        let inspector = LinuxProcessInspector::with_expected_uid(uid)?;
+        let self_id = current_process_identity()?;
+        let self_payload = format!("{}:{}\n", self_id.pid(), self_id.start_time_ticks());
+
+        let lock_path = dir.join(".lock-deadbeef");
+        let reclaim_path = dir.join(".lock-deadbeef.reclaim");
+
+        // 1. Inode mismatch on Drop: replaced lockfile must NOT be unlinked by stale guard.
+        let (tmp1, dev1, ino1) =
+            write_private_temp_at(&dir, ".tmp-deadbeef", uid, self_payload.as_bytes())?;
+        fs::hard_link(&tmp1, &lock_path)?;
+        let _ = fs::remove_file(&tmp1);
+        let stale_guard = SessionFileLock {
+            path: lock_path.clone(),
+            expected_uid: uid,
+            dev: dev1,
+            ino: ino1,
+        };
+
+        // Replace `lock_path` with a different inode owned by a live holder.
+        let (tmp2, dev2, ino2) =
+            write_private_temp_at(&dir, ".tmp-deadbeef", uid, self_payload.as_bytes())?;
+        assert_ne!((dev1, ino1), (dev2, ino2));
+        fs::rename(&tmp2, &lock_path)?;
+        drop(stale_guard);
+        assert!(lock_path.exists());
+
+        // Dropping the matching-inode guard removes it cleanly.
+        drop(SessionFileLock {
+            path: lock_path.clone(),
+            expected_uid: uid,
+            dev: dev2,
+            ino: ino2,
+        });
+        assert!(!lock_path.exists());
+
+        // 2. Live lock owner must NOT be reclaimed.
+        let (live_tmp, live_dev, live_ino) =
+            write_private_temp_at(&dir, ".tmp-deadbeef", uid, self_payload.as_bytes())?;
+        fs::hard_link(&live_tmp, &lock_path)?;
+        let _ = fs::remove_file(&live_tmp);
+        try_reclaim_stale_lock_at(
+            &dir,
+            ".tmp-deadbeef",
+            &lock_path,
+            &reclaim_path,
+            self_payload.as_bytes(),
+            uid,
+            &inspector,
+        )?;
+        assert!(lock_path.exists());
+        drop(SessionFileLock {
+            path: lock_path.clone(),
+            expected_uid: uid,
+            dev: live_dev,
+            ino: live_ino,
+        });
+
+        // 3. Spawn a short-lived child, capture its dead identity, then verify active
+        //    `.reclaim` guard blocks reclaim and released `.reclaim` lets reclaim succeed.
+        let mut exited_child = crate::sys::pidfd::ControlledChildGuard::spawn_absolute(
+            Path::new("/usr/bin/true"),
+            &[],
+        )?;
+        let dead_id = exited_child.identity();
+        let _ = exited_child.terminate_gracefully(Duration::from_millis(200))?;
+        let dead_payload = format!("{}:{}\n", dead_id.pid(), dead_id.start_time_ticks());
+
+        let (dead_tmp, _, _) =
+            write_private_temp_at(&dir, ".tmp-deadbeef", uid, dead_payload.as_bytes())?;
+        fs::hard_link(&dead_tmp, &lock_path)?;
+        let _ = fs::remove_file(&dead_tmp);
+
+        // Hold `.reclaim` by live current process -> reclaim call skips deletion cleanly.
+        let (rec_tmp, rec_dev, rec_ino) =
+            write_private_temp_at(&dir, ".tmp-deadbeef", uid, self_payload.as_bytes())?;
+        fs::hard_link(&rec_tmp, &reclaim_path)?;
+        let _ = fs::remove_file(&rec_tmp);
+        let live_reclaim = SessionFileLock {
+            path: reclaim_path.clone(),
+            expected_uid: uid,
+            dev: rec_dev,
+            ino: rec_ino,
+        };
+        try_reclaim_stale_lock_at(
+            &dir,
+            ".tmp-deadbeef",
+            &lock_path,
+            &reclaim_path,
+            self_payload.as_bytes(),
+            uid,
+            &inspector,
+        )?;
+        assert!(lock_path.exists());
+        drop(live_reclaim);
+
+        // Now reclaim succeeds cleanly and unlinks `.reclaim` afterwards.
+        try_reclaim_stale_lock_at(
+            &dir,
+            ".tmp-deadbeef",
+            &lock_path,
+            &reclaim_path,
+            self_payload.as_bytes(),
+            uid,
+            &inspector,
+        )?;
+        assert!(!lock_path.exists());
+        assert!(!reclaim_path.exists());
+
+        // 4. Symlink lockfile fails closed.
+        let dummy = dir.join("dummy");
+        fs::write(&dummy, b"1")?;
+        std::os::unix::fs::symlink(&dummy, &lock_path)?;
+        assert!(matches!(
+            try_reclaim_stale_lock_at(
+                &dir,
+                ".tmp-deadbeef",
+                &lock_path,
+                &reclaim_path,
+                self_payload.as_bytes(),
+                uid,
+                &inspector,
+            ),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }
