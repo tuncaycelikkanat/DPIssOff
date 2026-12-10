@@ -292,6 +292,72 @@ where
         Ok(TerminateOutcome::Unverifiable)
     }
 
+    /// Terminates a persisted session AND its tracked distinct `app_identity()` (if different from
+    /// `dpissoff_identity()`), preserving metadata fail-closed if the application process cannot
+    /// be verified or refuses termination.
+    pub fn terminate_session_with_app(
+        &self,
+        session_id: &SessionId,
+        grace_timeout: Duration,
+        escalate_sigkill: bool,
+    ) -> CoreResult<TerminateOutcome> {
+        if let Ok(Some(meta)) = self.storage.read_session_if_exists(session_id) {
+            let owner_id = meta.dpissoff_identity();
+            let app_id = meta.app_identity();
+            if app_id != owner_id {
+                match self.inspector.open_verified(app_id) {
+                    ProcessOpenOutcome::Alive(app_handle) => {
+                        if !self.terminate_verified_handle(
+                            app_id,
+                            &app_handle,
+                            grace_timeout,
+                            escalate_sigkill,
+                        ) {
+                            return Ok(TerminateOutcome::Unverifiable);
+                        }
+                    }
+                    ProcessOpenOutcome::Unverifiable => {
+                        return Ok(TerminateOutcome::Unverifiable);
+                    }
+                    ProcessOpenOutcome::Exited
+                    | ProcessOpenOutcome::Zombie
+                    | ProcessOpenOutcome::PidReused { .. } => {}
+                }
+            }
+        }
+        self.terminate_session(session_id, grace_timeout, escalate_sigkill)
+    }
+
+    fn terminate_verified_handle(
+        &self,
+        target: ProcessIdentity,
+        handle: &I::Handle,
+        grace_timeout: Duration,
+        escalate_sigkill: bool,
+    ) -> bool {
+        match handle.send_signal(ProcessSignal::Term) {
+            Ok(()) => {}
+            Err(SignalError::ProcessExited) => return true,
+            Err(SignalError::PermissionDenied | SignalError::Unsupported | SignalError::Failed) => {
+                return false;
+            }
+        }
+        if self.wait_until_not_alive(target, grace_timeout) {
+            return true;
+        }
+        if !escalate_sigkill {
+            return false;
+        }
+        match handle.send_signal(ProcessSignal::Kill) {
+            Ok(()) | Err(SignalError::ProcessExited) => {}
+            Err(SignalError::PermissionDenied | SignalError::Unsupported | SignalError::Failed) => {
+                return false;
+            }
+        }
+        let kill_wait = grace_timeout.clamp(KILL_CONFIRM_MIN_WAIT, KILL_CONFIRM_MAX_WAIT);
+        self.wait_until_not_alive(target, kill_wait)
+    }
+
     fn wait_until_not_alive(
         &self,
         owner_id: dpissoff_core::session::ProcessIdentity,
@@ -464,8 +530,8 @@ impl<S: SessionStorage> ControlledProcessSession<S> {
                 session: Some(ManagedSession::new(storage, metadata)),
             }),
             Err(err) => {
-                let _ = child.terminate_gracefully(DEFAULT_ROLLBACK_GRACE);
-                Err(err)
+                let rollback_res = child.terminate_gracefully(DEFAULT_ROLLBACK_GRACE);
+                Err(rollback_or_combine(err, rollback_res))
             }
         }
     }
@@ -588,6 +654,15 @@ impl<S: SessionStorage> Drop for ControlledProcessSession<S> {
                 let _retained = session.retain_metadata();
             }
         }
+    }
+}
+
+fn rollback_or_combine(startup_err: CoreError, rollback_res: CoreResult<ExitStatus>) -> CoreError {
+    match rollback_res {
+        Ok(_) => startup_err,
+        Err(rollback_err) => CoreError::RuntimeDirectory(format!(
+            "session startup failed ({startup_err}) and child rollback failed ({rollback_err})"
+        )),
     }
 }
 
@@ -1167,6 +1242,88 @@ mod tests {
             storage
                 .read_session_if_exists(unkillable.session_id())?
                 .is_some()
+        );
+
+        // `rollback_or_combine` preserves original startup error when rollback succeeds and
+        // surfaces rollback failures honestly (M5-L03).
+        let ok_status = std::process::Command::new("/usr/bin/true").status()?;
+        let preserved = rollback_or_combine(
+            CoreError::InvalidMetadata("persist failed".to_owned()),
+            Ok(ok_status),
+        );
+        assert_eq!(
+            preserved,
+            CoreError::InvalidMetadata("persist failed".to_owned())
+        );
+
+        let combined = rollback_or_combine(
+            CoreError::InvalidMetadata("persist failed".to_owned()),
+            Err(CoreError::RuntimeDirectory("reap timeout".to_owned())),
+        );
+        let combined_msg = combined.to_string();
+        assert!(combined_msg.contains("persist failed"));
+        assert!(combined_msg.contains("child rollback failed"));
+        assert!(combined_msg.contains("reap timeout"));
+
+        // `terminate_session_with_app` terminates distinct `app_identity` and preserves metadata
+        // fail-closed if the app refuses termination.
+        let distinct_fail = sample_meta("ffffffff", 555, 5555, 556, 5556)?;
+        storage.insert_valid(distinct_fail.clone())?;
+        let mock_proc3 = Arc::new(MockInspector::new());
+        mock_proc3.set_state(
+            distinct_fail.dpissoff_identity(),
+            MockProcState {
+                verification: ProcessVerification::Alive,
+                exit_on_term: true,
+                exit_on_kill: true,
+            },
+        )?;
+        mock_proc3.set_state(
+            distinct_fail.app_identity(),
+            MockProcState {
+                verification: ProcessVerification::Alive,
+                exit_on_term: false,
+                exit_on_kill: false,
+            },
+        )?;
+        let mgr3 = SessionManager::new(
+            Arc::clone(&storage),
+            ArcMockInspector(Arc::clone(&mock_proc3)),
+        );
+        assert_eq!(
+            mgr3.terminate_session_with_app(
+                distinct_fail.session_id(),
+                Duration::from_millis(10),
+                true
+            )?,
+            TerminateOutcome::Unverifiable
+        );
+        assert!(
+            storage
+                .read_session_if_exists(distinct_fail.session_id())?
+                .is_some()
+        );
+
+        mock_proc3.set_state(
+            distinct_fail.app_identity(),
+            MockProcState {
+                verification: ProcessVerification::Alive,
+                exit_on_term: true,
+                exit_on_kill: true,
+            },
+        )?;
+        assert_eq!(
+            mgr3.terminate_session_with_app(
+                distinct_fail.session_id(),
+                Duration::from_millis(10),
+                true
+            )?,
+            TerminateOutcome::TerminatedGracefully
+        );
+        assert!(
+            storage
+                .read_session_if_exists(distinct_fail.session_id())?
+                .is_none()
         );
 
         Ok(())
