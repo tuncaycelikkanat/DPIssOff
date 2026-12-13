@@ -6,12 +6,12 @@
 pkgname=dpissoff
 pkgver=0.1.0.dev
 pkgrel=1
-pkgdesc='Rootless local process and loopback TCP relay CLI (development pre-release; DPI strategies pending)'
+pkgdesc='Rootless, daemonless application-selective DPI circumvention CLI for Linux (pre-release)'
 arch=('x86_64')
 license=('MIT OR Apache-2.0')
 depends=('glibc' 'gcc-libs')
 makedepends=('cargo')
-optdepends=('systemd: user scope isolation for planned M5 launcher (not yet integrated)')
+optdepends=('systemd: user scope isolation for application launcher scopes')
 # Source tarball and SHA-256 checksums will be populated when an official tagged release
 # (`v0.1.0`) is approved. Local development builds default to the workspace parent of `$startdir`.
 source=()
@@ -38,4 +38,5 @@ package() {
     install -Dm644 "$_srcroot/LICENSE-MIT" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
     install -Dm644 "$_srcroot/LICENSE-APACHE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
     install -Dm644 "$_srcroot/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 "$_srcroot/packaging/profiles/discord.toml" "$pkgdir/usr/share/doc/$pkgname/examples/discord.toml"
 }
