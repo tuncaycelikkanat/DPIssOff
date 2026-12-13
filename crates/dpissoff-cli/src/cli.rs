@@ -1,6 +1,7 @@
 //! Safe, non-reflecting CLI argument parser and local command dispatcher
 //! (`REQ-V2-F01`, `REQ-V2-F10`, `REQ-V2-F11`, `REQ-V2-S05`, `REQ-V2-S07`, `T-V2-4.3`).
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
@@ -1124,6 +1125,77 @@ fn execute_run(
     }
 }
 
+const DETACHED_ENV_KEYS: [&str; 6] = [
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
+fn collect_detached_env_pairs() -> Vec<(&'static str, String)> {
+    let mut pairs = Vec::with_capacity(DETACHED_ENV_KEYS.len());
+    for key in DETACHED_ENV_KEYS {
+        if let Ok(val) = std::env::var(key) {
+            if !val.is_empty() && !val.bytes().any(|b| b == 0 || b.is_ascii_control()) {
+                pairs.push((key, val));
+            }
+        }
+    }
+    pairs
+}
+
+fn build_detached_supervisor_args(
+    exe: &Path,
+    profile_name: &str,
+    probe_sid: &SessionId,
+    launch_mode: &LaunchMode,
+    forwarded_env: &[(&str, &str)],
+) -> CoreResult<(PathBuf, Vec<String>, bool)> {
+    match launch_mode {
+        LaunchMode::Direct => Ok((
+            exe.to_path_buf(),
+            vec!["run".to_owned(), profile_name.to_owned()],
+            false,
+        )),
+        LaunchMode::SystemdUserScope { systemd_run_path } => {
+            if !systemd_run_path.is_absolute() {
+                return Err(CoreError::InvalidArgument(
+                    "systemd-run path must be absolute".to_owned(),
+                ));
+            }
+            let exe_str = exe.to_str().ok_or_else(|| {
+                CoreError::InvalidArgument(
+                    "dpissoff executable path is not valid UTF-8 for detached unit launch"
+                        .to_owned(),
+                )
+            })?;
+            let mut args = Vec::with_capacity(9 + forwarded_env.len());
+            args.push("--user".to_owned());
+            args.push("--collect".to_owned());
+            args.push("--quiet".to_owned());
+            args.push("--slice=app.slice".to_owned());
+            args.push(format!(
+                "--unit=dpissoff-sup-{profile_name}-{probe_sid}.service"
+            ));
+            for &(key, val) in forwarded_env {
+                if DETACHED_ENV_KEYS.contains(&key)
+                    && !val.is_empty()
+                    && !val.bytes().any(|b| b == 0 || b.is_ascii_control())
+                {
+                    args.push(format!("--setenv={key}={val}"));
+                }
+            }
+            args.push("--".to_owned());
+            args.push(exe_str.to_owned());
+            args.push("run".to_owned());
+            args.push(profile_name.to_owned());
+            Ok((systemd_run_path.clone(), args, true))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_run_detached_with_exe<S: SessionStorage>(
     exe: &Path,
@@ -1143,12 +1215,31 @@ fn execute_run_detached_with_exe<S: SessionStorage>(
         Err(err) => return err_exec_with_stderr(stderr, &err),
     };
     let probe_addr = SocketAddr::V4(SocketAddrV4::new(config.bind_v4(), 1));
-    if let Err(err) = build_launch_spec(validated, probe_sid, probe_addr, launch_mode) {
+    if let Err(err) = build_launch_spec(validated, probe_sid.clone(), probe_addr, launch_mode) {
         return err_exec_with_stderr(stderr, &err);
     }
 
-    let mut cmd = ProcessCommand::new(exe);
-    cmd.args(["run", validated.name().as_str()])
+    let env_owned = collect_detached_env_pairs();
+    let env_refs: Vec<(&str, &str)> = env_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let (program, args, uses_systemd_unit) = match build_detached_supervisor_args(
+        exe,
+        validated.name().as_str(),
+        &probe_sid,
+        launch_mode,
+        &env_refs,
+    ) {
+        Ok(spec) => spec,
+        Err(err) => return err_exec_with_stderr(stderr, &err),
+    };
+
+    let existing_sids: BTreeSet<SessionId> = runtime_store
+        .list_session_ids()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    let mut cmd = ProcessCommand::new(&program);
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1179,14 +1270,19 @@ fn execute_run_detached_with_exe<S: SessionStorage>(
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut detected_session: Option<SessionMetadata> = None;
     let mut child_finished_ok = false;
+    let mut spawn_reaped = false;
 
     while Instant::now() < deadline {
         if let Ok(ids) = runtime_store.list_session_ids() {
             for sid in ids {
                 if let Ok(Some(meta)) = runtime_store.read_session_if_exists(&sid) {
-                    if meta.profile_name() == validated.name().as_str()
-                        && meta.dpissoff_pid() == supervisor_pid
-                    {
+                    let matched = meta.profile_name() == validated.name().as_str()
+                        && if uses_systemd_unit {
+                            !existing_sids.contains(&sid)
+                        } else {
+                            meta.dpissoff_pid() == supervisor_pid
+                        };
+                    if matched {
                         detected_session = Some(meta);
                         break;
                     }
@@ -1196,24 +1292,35 @@ fn execute_run_detached_with_exe<S: SessionStorage>(
         if detected_session.is_some() {
             break;
         }
+        if spawn_reaped {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
-                if status.success() {
+                spawn_reaped = true;
+                if !status.success() {
+                    let _ = writeln!(stderr, "error: detached session exited prematurely");
+                    return CommandExecution {
+                        exit_code: ExitCode::RuntimeError,
+                        stdout: String::new(),
+                        stderr,
+                    };
+                }
+                if !uses_systemd_unit {
                     child_finished_ok = true;
                     break;
                 }
-                let _ = writeln!(stderr, "error: detached session exited prematurely");
-                return CommandExecution {
-                    exit_code: ExitCode::RuntimeError,
-                    stdout: String::new(),
-                    stderr,
-                };
+                thread::sleep(Duration::from_millis(20));
             }
             Ok(None) => thread::sleep(Duration::from_millis(20)),
             Err(_) => break,
         }
     }
 
+    let effective_supervisor_pid = detected_session
+        .as_ref()
+        .map_or(supervisor_pid, SessionMetadata::dpissoff_pid);
     let sid_str = detected_session
         .as_ref()
         .map_or_else(|| "pending".to_owned(), |m| m.session_id().to_string());
@@ -1235,7 +1342,7 @@ fn execute_run_detached_with_exe<S: SessionStorage>(
             "  \"profile\": {},",
             json_quoted_string(validated.name().as_str())
         );
-        let _ = writeln!(out, "  \"supervisor_pid\": {supervisor_pid},");
+        let _ = writeln!(out, "  \"supervisor_pid\": {effective_supervisor_pid},");
         let _ = writeln!(out, "  \"listen_v4\": {},", json_quoted_string(&listen_str));
         let _ = writeln!(out, "  \"status\": {},", json_quoted_string(status_label));
         let _ = writeln!(out, "  \"detached\": true");
@@ -1249,7 +1356,7 @@ fn execute_run_detached_with_exe<S: SessionStorage>(
         CommandExecution {
             exit_code: ExitCode::Success,
             stdout: format!(
-                "session {sid_str} profile={} supervisor_pid={supervisor_pid} listen={listen_str} status={status_label}\n",
+                "session {sid_str} profile={} supervisor_pid={effective_supervisor_pid} listen={listen_str} status={status_label}\n",
                 validated.name().as_str()
             ),
             stderr,
@@ -2503,6 +2610,199 @@ ports = [443]
         );
         assert_eq!(res_populated.exit_code, ExitCode::RuntimeError);
         assert!(res_populated.stderr.contains("unverifiable"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn detached_supervisor_args_use_systemd_user_unit_and_filter_env() -> Result<(), Box<dyn Error>>
+    {
+        use std::collections::BTreeMap;
+        use std::path::Path;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use dpissoff_core::CoreResult;
+        use dpissoff_core::config::{CONFIG_SCHEMA_VERSION, ValidatedConfig};
+        use dpissoff_core::session::{ProcessIdentity, RawSessionMetadata, SessionMetadata};
+
+        use super::{build_detached_supervisor_args, execute_run_detached_with_exe};
+        use crate::launcher::LaunchMode;
+        use crate::runtime::SessionStorage;
+
+        let sid = SessionId::parse("1234abcd")?;
+        let exe = Path::new("/usr/bin/dpissoff");
+
+        let (prog_direct, args_direct, is_unit_direct) = build_detached_supervisor_args(
+            exe,
+            "discord",
+            &sid,
+            &LaunchMode::Direct,
+            &[("DISPLAY", ":1")],
+        )?;
+        assert_eq!(prog_direct, exe);
+        assert_eq!(args_direct, vec!["run", "discord"]);
+        assert!(!is_unit_direct);
+
+        let sys_mode = LaunchMode::SystemdUserScope {
+            systemd_run_path: PathBuf::from("/usr/bin/systemd-run"),
+        };
+        let (prog_sys, args_sys, is_unit_sys) = build_detached_supervisor_args(
+            exe,
+            "discord",
+            &sid,
+            &sys_mode,
+            &[
+                ("DISPLAY", ":1"),
+                ("WAYLAND_DISPLAY", "wayland-1"),
+                ("ALL_PROXY", "socks5://127.0.0.1:9999"),
+                ("HTTPS_PROXY", "http://127.0.0.1:8888"),
+                ("XDG_RUNTIME_DIR", "/bad\nvalue"),
+                ("DBUS_SESSION_BUS_ADDRESS", ""),
+            ],
+        )?;
+        assert_eq!(prog_sys, PathBuf::from("/usr/bin/systemd-run"));
+        assert!(is_unit_sys);
+        assert!(args_sys.contains(&"--user".to_owned()));
+        assert!(args_sys.contains(&"--collect".to_owned()));
+        assert!(args_sys.contains(&"--quiet".to_owned()));
+        assert!(args_sys.contains(&"--slice=app.slice".to_owned()));
+        assert!(args_sys.contains(&"--unit=dpissoff-sup-discord-1234abcd.service".to_owned()));
+        assert!(args_sys.contains(&"--setenv=DISPLAY=:1".to_owned()));
+        assert!(args_sys.contains(&"--setenv=WAYLAND_DISPLAY=wayland-1".to_owned()));
+        assert!(!args_sys.iter().any(|a| a.contains("ALL_PROXY")));
+        assert!(!args_sys.iter().any(|a| a.contains("HTTPS_PROXY")));
+        assert!(!args_sys.iter().any(|a| a.contains("/bad")));
+        assert!(
+            !args_sys
+                .iter()
+                .any(|a| a.contains("DBUS_SESSION_BUS_ADDRESS="))
+        );
+        let dash_pos = args_sys
+            .iter()
+            .position(|a| a == "--")
+            .ok_or("missing '--' separator")?;
+        assert_eq!(
+            &args_sys[dash_pos + 1..],
+            &["/usr/bin/dpissoff", "run", "discord"]
+        );
+
+        let bad_sys = LaunchMode::SystemdUserScope {
+            systemd_run_path: PathBuf::from("systemd-run"),
+        };
+        assert!(build_detached_supervisor_args(exe, "discord", &sid, &bad_sys, &[]).is_err());
+
+        // Exercise execute_run_detached_with_exe with uses_systemd_unit=true and existing vs new session.
+        #[derive(Default)]
+        struct DetachMockStorage {
+            slots: Mutex<BTreeMap<SessionId, SessionMetadata>>,
+        }
+        impl SessionStorage for DetachMockStorage {
+            fn list_session_ids(&self) -> CoreResult<Vec<SessionId>> {
+                Ok(self
+                    .slots
+                    .lock()
+                    .map_err(|_| CoreError::RuntimeDirectory("poisoned".to_owned()))?
+                    .keys()
+                    .cloned()
+                    .collect())
+            }
+            fn read_session_if_exists(
+                &self,
+                session_id: &SessionId,
+            ) -> CoreResult<Option<SessionMetadata>> {
+                Ok(self
+                    .slots
+                    .lock()
+                    .map_err(|_| CoreError::RuntimeDirectory("poisoned".to_owned()))?
+                    .get(session_id)
+                    .cloned())
+            }
+            fn update_session(&self, _metadata: &SessionMetadata) -> CoreResult<PathBuf> {
+                Ok(PathBuf::from("mock"))
+            }
+            fn remove_session_if_exists(&self, _session_id: &SessionId) -> CoreResult<bool> {
+                Ok(false)
+            }
+            fn remove_session_if_identity_matches(
+                &self,
+                _session_id: &SessionId,
+                _expected_owner: ProcessIdentity,
+            ) -> CoreResult<bool> {
+                Ok(false)
+            }
+            fn remove_verified_corrupt_session(&self, _session_id: &SessionId) -> CoreResult<bool> {
+                Ok(false)
+            }
+            fn prune_orphaned_temp_files(&self, _min_age: Duration) -> CoreResult<usize> {
+                Ok(0)
+            }
+        }
+
+        let store = Arc::new(DetachMockStorage::default());
+        let old_sid = SessionId::parse("1111aaaa")?;
+        let new_sid = SessionId::parse("2222bbbb")?;
+        let old_owner = ProcessIdentity::try_new(4001, 40001)?;
+        let new_owner = ProcessIdentity::try_new(4002, 40002)?;
+        let make_meta = |s: SessionId, ow: ProcessIdentity, port: u16| {
+            SessionMetadata::try_new(RawSessionMetadata {
+                version: CONFIG_SCHEMA_VERSION,
+                scope_unit: format!("dpissoff-det-unit-{s}.scope"),
+                session_id: s,
+                profile_name: "det-unit".to_owned(),
+                dpissoff_pid: ow.pid(),
+                dpissoff_start_time_ticks: ow.start_time_ticks(),
+                app_pid: ow.pid(),
+                app_start_time_ticks: ow.start_time_ticks(),
+                listen_v4: Some(std::net::SocketAddrV4::new(
+                    std::net::Ipv4Addr::LOCALHOST,
+                    port,
+                )),
+                listen_v6: None,
+                started_at_unix: 1_700_000_000,
+            })
+        };
+        if let Ok(mut g) = store.slots.lock() {
+            g.insert(old_sid.clone(), make_meta(old_sid, old_owner, 41001)?);
+        }
+        let store_bg = Arc::clone(&store);
+        let new_meta = make_meta(new_sid.clone(), new_owner, 41002)?;
+        let bg = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            if let Ok(mut g) = store_bg.slots.lock() {
+                g.insert(new_sid, new_meta);
+            }
+        });
+
+        let prof = dpissoff_core::profile::parse_profile_toml(
+            r#"
+version = 1
+name = "det-unit"
+exec = "/usr/bin/true"
+kind = "generic"
+domains = ["example.com"]
+strategies = ["split:2"]
+ports = [443]
+"#,
+        )?;
+        let res = execute_run_detached_with_exe(
+            Path::new("/usr/bin/dpissoff"),
+            &prof,
+            &ValidatedConfig::default(),
+            Arc::clone(&store),
+            &LaunchMode::SystemdUserScope {
+                systemd_run_path: PathBuf::from("/usr/bin/true"),
+            },
+            crate::runtime::current_non_root_euid()?,
+            false,
+            String::new(),
+        );
+        let _ = bg.join();
+        assert_eq!(res.exit_code, ExitCode::Success);
+        assert!(res.stdout.contains("session 2222bbbb"));
+        assert!(res.stdout.contains("supervisor_pid=4002"));
+        assert!(res.stdout.contains("listen=127.0.0.1:41002"));
+        assert!(res.stdout.contains("status=detached"));
 
         Ok(())
     }
