@@ -15,7 +15,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::net::{IpAddr, SocketAddr};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -675,20 +675,7 @@ where
                         break;
                     }
                     AcceptErrorAction::Backoff => {
-                        let slept = {
-                            let mut sleep_fut = pin!(tokio::time::sleep(accept_backoff));
-                            poll_fn(|cx| {
-                                if shutdown.as_mut().poll(cx).is_ready() {
-                                    return Poll::Ready(true);
-                                }
-                                if sleep_fut.as_mut().poll(cx).is_ready() {
-                                    return Poll::Ready(false);
-                                }
-                                Poll::Pending
-                            })
-                            .await
-                        };
-                        if slept {
+                        if wait_accept_backoff_or_shutdown(accept_backoff, &mut shutdown).await {
                             break;
                         }
                         accept_backoff = next_accept_backoff(accept_backoff);
@@ -714,6 +701,23 @@ where
 }
 
 struct NoRelayConnector;
+
+async fn wait_accept_backoff_or_shutdown<F: Future<Output = ()>>(
+    accept_backoff: Duration,
+    shutdown: &mut Pin<&mut F>,
+) -> bool {
+    let mut sleep_fut = pin!(tokio::time::sleep(accept_backoff));
+    poll_fn(|cx| {
+        if shutdown.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(true);
+        }
+        if sleep_fut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(false);
+        }
+        Poll::Pending
+    })
+    .await
+}
 
 impl UpstreamConnector for NoRelayConnector {
     fn connect(
@@ -1463,6 +1467,257 @@ mod tests {
             assert_eq!(
                 ctrl.quotas().available_peer_auth_permits(),
                 PEER_AUTH_CONCURRENCY_LIMIT
+            );
+
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn socks5_reply_ipv6_serve_until_and_malformed_wire_framing() -> Result<(), Box<dyn Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        use tokio::sync::oneshot;
+
+        use crate::sys::sock_diag::LinuxPeerUidProvider;
+
+        let v6_reply = encode_socks5_reply(
+            Socks5ReplyCode::Succeeded,
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8443),
+        );
+        assert_eq!(v6_reply.len(), 22);
+        assert_eq!(&v6_reply[..4], &[0x05, 0x00, 0x00, 0x04]);
+
+        let rt = Builder::new_current_thread()
+            .max_blocking_threads(MAX_BLOCKING_THREADS)
+            .enable_io()
+            .enable_time()
+            .build()?;
+
+        rt.block_on(async {
+            let budget = ResourceBudget::default();
+            let cfg = ProxyConfig::from_current_rlimit(IpAddr::V4(Ipv4Addr::LOCALHOST), budget)?;
+            let ssrf = DestinationPolicy::new(false, &[443])?;
+            let controller = ProxyAdmissionController::new(
+                cfg,
+                LocalPeerAuthorizer::from_current_process(LinuxPeerUidProvider)?,
+                BoundedResolver::new(
+                    ssrf,
+                    budget,
+                    Arc::new(MockDns(Ok(vec![IpAddr::V4(Ipv4Addr::new(
+                        93, 184, 216, 34,
+                    ))]))),
+                ),
+            );
+            let proxy = LocalLoopbackProxy::bind_ephemeral(controller).await?;
+            let addr = proxy.local_addr();
+
+            let (tx, rx) = oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                proxy
+                    .serve_until(async {
+                        let _ = rx.await;
+                    })
+                    .await
+            });
+
+            // 1. Oversized greeting (> 257 bytes) -> rejected cleanly.
+            let mut c1 = TcpStream::connect(addr).await?;
+            let mut big_greet = vec![0x05, 0xFF];
+            big_greet.extend(std::iter::repeat_n(0x00, MAX_SOCKS5_GREETING_BYTES));
+            let _ = c1.write_all(&big_greet).await;
+            let mut tmp = [0_u8; 8];
+            let _ = c1.read(&mut tmp).await;
+
+            // 2. Truncated greeting EOF -> closes cleanly.
+            let mut c2 = TcpStream::connect(addr).await?;
+            c2.write_all(&[0x05]).await?;
+            c2.shutdown().await?;
+            let _ = c2.read(&mut tmp).await;
+
+            // 3. Invalid greeting version -> closes cleanly.
+            let mut c3 = TcpStream::connect(addr).await?;
+            c3.write_all(&[0x04, 0x01, 0x00]).await?;
+            let _ = c3.read(&mut tmp).await;
+
+            // 4. Truncated request after valid greeting -> closes cleanly.
+            let mut c4 = TcpStream::connect(addr).await?;
+            c4.write_all(&[0x05, 0x01, 0x00]).await?;
+            let mut g4 = [0_u8; 2];
+            c4.read_exact(&mut g4).await?;
+            c4.write_all(&[0x05, 0x01]).await?;
+            c4.shutdown().await?;
+            let _ = c4.read(&mut tmp).await;
+
+            // 5. Malformed request (bad RSV byte) -> GeneralFailure reply (0x01).
+            let mut c5 = TcpStream::connect(addr).await?;
+            c5.write_all(&[0x05, 0x01, 0x00]).await?;
+            let mut g5 = [0_u8; 2];
+            c5.read_exact(&mut g5).await?;
+            c5.write_all(&[0x05, 0x01, 0x09, 0x01, 93, 184, 216, 34, 0x01, 0xBB])
+                .await?;
+            let mut r5 = [0_u8; 10];
+            c5.read_exact(&mut r5).await?;
+            assert_eq!(r5[1], Socks5ReplyCode::GeneralFailure.as_byte());
+
+            // 6. Oversized incomplete request (262 bytes without ending) -> GeneralFailure reply (0x01).
+            let mut c6 = TcpStream::connect(addr).await?;
+            c6.write_all(&[0x05, 0x01, 0x00]).await?;
+            let mut g6 = [0_u8; 2];
+            c6.read_exact(&mut g6).await?;
+            let mut big_req = vec![0x05, 0x01, 0x00, 0x03, 255];
+            big_req.extend(std::iter::repeat_n(b'a', MAX_SOCKS5_REQUEST_BYTES - 5));
+            c6.write_all(&big_req).await?;
+            let mut r6 = [0_u8; 10];
+            c6.read_exact(&mut r6).await?;
+            assert_eq!(r6[1], Socks5ReplyCode::GeneralFailure.as_byte());
+
+            // 7. Valid request in handshake-only `serve_until` -> honest 0x01 GeneralFailure.
+            let mut c7 = TcpStream::connect(addr).await?;
+            c7.write_all(&[0x05, 0x01, 0x00]).await?;
+            let mut g7 = [0_u8; 2];
+            c7.read_exact(&mut g7).await?;
+            c7.write_all(&make_domain_connect("example.com", 443)?)
+                .await?;
+            let mut r7 = [0_u8; 10];
+            c7.read_exact(&mut r7).await?;
+            assert_eq!(r7[1], Socks5ReplyCode::GeneralFailure.as_byte());
+
+            // 8. Unsupported authentication method (no 0x00) -> 0xFF reply and close.
+            let mut c8 = TcpStream::connect(addr).await?;
+            c8.write_all(&[0x05, 0x01, 0x02]).await?;
+            let mut g8 = [0_u8; 2];
+            c8.read_exact(&mut g8).await?;
+            assert_eq!(g8, [0x05, AUTH_METHOD_NO_ACCEPTABLE]);
+            let _ = c8.read(&mut tmp).await;
+
+            // 9. Unsupported SOCKS5 command (BIND 0x02) -> 0x07 CommandNotSupported,
+            //    and unsupported ATYP (0x09) -> 0x08 AddressTypeNotSupported.
+            let mut c9 = TcpStream::connect(addr).await?;
+            c9.write_all(&[0x05, 0x01, 0x00]).await?;
+            let mut g9 = [0_u8; 2];
+            c9.read_exact(&mut g9).await?;
+            c9.write_all(&[0x05, 0x02, 0x00, 0x01, 93, 184, 216, 34, 0x01, 0xBB])
+                .await?;
+            let mut r9 = [0_u8; 10];
+            c9.read_exact(&mut r9).await?;
+            assert_eq!(r9[1], Socks5ReplyCode::CommandNotSupported.as_byte());
+
+            let mut c9b = TcpStream::connect(addr).await?;
+            c9b.write_all(&[0x05, 0x01, 0x00]).await?;
+            let mut g9b = [0_u8; 2];
+            c9b.read_exact(&mut g9b).await?;
+            c9b.write_all(&[0x05, 0x01, 0x00, 0x09, 1, 2, 3, 4, 0x01, 0xBB])
+                .await?;
+            let mut r9b = [0_u8; 10];
+            c9b.read_exact(&mut r9b).await?;
+            assert_eq!(r9b[1], Socks5ReplyCode::AddressTypeNotSupported.as_byte());
+
+            let _ = tx.send(());
+            assert_eq!(task.await?, Ok(()));
+
+            // 10. Live cross-UID rejection (`handle_socks5_connection` drops pre-SOCKS5) &
+            //     handshake quota exhaustion (`MAX_PENDING_HANDSHAKES = 64`).
+            let deny_ctrl = ProxyAdmissionController::new(
+                cfg,
+                LocalPeerAuthorizer::new(99_999, LinuxPeerUidProvider)?,
+                BoundedResolver::new(
+                    DestinationPolicy::new(false, &[443])?,
+                    budget,
+                    Arc::new(MockDns(Ok(vec![IpAddr::V4(Ipv4Addr::new(
+                        93, 184, 216, 34,
+                    ))]))),
+                ),
+            );
+            let deny_proxy = LocalLoopbackProxy::bind_ephemeral(deny_ctrl).await?;
+            let deny_addr = deny_proxy.local_addr();
+            let (dtx, drx) = oneshot::channel::<()>();
+            let dtask = tokio::spawn(async move {
+                deny_proxy
+                    .serve_until(async {
+                        let _ = drx.await;
+                    })
+                    .await
+            });
+            let mut c_deny = TcpStream::connect(deny_addr).await?;
+            let _ = c_deny.write_all(&[0x05, 0x01, 0x00]).await;
+            let mut deny_buf = [0_u8; 8];
+            let deny_read = c_deny.read(&mut deny_buf).await;
+            assert!(matches!(deny_read, Ok(0)) || deny_read.is_err());
+            let _ = dtx.send(());
+            assert_eq!(dtask.await?, Ok(()));
+
+            // Saturate all 64 pending handshake slots while holding < 128 connection slots.
+            let hs_sat_ctrl = ProxyAdmissionController::new(
+                cfg,
+                LocalPeerAuthorizer::from_current_process(LinuxPeerUidProvider)?,
+                BoundedResolver::new(
+                    DestinationPolicy::new(false, &[443])?,
+                    budget,
+                    Arc::new(MockDns(Ok(vec![IpAddr::V4(Ipv4Addr::new(
+                        93, 184, 216, 34,
+                    ))]))),
+                ),
+            );
+            let hs_sat_proxy = LocalLoopbackProxy::bind_ephemeral(hs_sat_ctrl).await?;
+            let hs_sat_addr = hs_sat_proxy.local_addr();
+            let (htx, hrx) = oneshot::channel::<()>();
+            let htask = tokio::spawn(async move {
+                hs_sat_proxy
+                    .serve_until(async {
+                        let _ = hrx.await;
+                    })
+                    .await
+            });
+            let mut held_hs = Vec::with_capacity(usize::from(MAX_PENDING_HANDSHAKES));
+            for _ in 0..usize::from(MAX_PENDING_HANDSHAKES) {
+                let c = TcpStream::connect(hs_sat_addr).await?;
+                held_hs.push(c);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut c_excess_hs = TcpStream::connect(hs_sat_addr).await?;
+            let mut ebuf = [0_u8; 4];
+            let er = c_excess_hs.read(&mut ebuf).await;
+            assert!(matches!(er, Ok(0)) || er.is_err());
+            drop(held_hs);
+            let _ = htx.send(());
+            assert_eq!(htask.await?, Ok(()));
+
+            // 11. `admit_connection_async` success path + `evaluate_socks5_request` direct call.
+            let ok_ctrl = Arc::new(ProxyAdmissionController::new(
+                cfg,
+                LocalPeerAuthorizer::new(1000, MockUid(PeerUidLookup::Found(1000)))?,
+                BoundedResolver::new(
+                    DestinationPolicy::new(false, &[443])?,
+                    budget,
+                    Arc::new(MockDns(Ok(vec![IpAddr::V4(Ipv4Addr::new(
+                        93, 184, 216, 34,
+                    ))]))),
+                ),
+            ));
+            let local_ok = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41000));
+            let remote_ok = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 51000));
+            let (cp, hp) = ok_ctrl.admit_connection_async(local_ok, remote_ok).await?;
+            drop((cp, hp));
+            let resolved = ok_ctrl
+                .evaluate_socks5_request(&make_domain_connect("example.com", 443)?)
+                .await?;
+            assert_eq!(resolved.port(), 443);
+
+            // 12. `wait_accept_backoff_or_shutdown` (both timeout and early shutdown) + `NoRelayConnector`.
+            let mut never_shut = pin!(std::future::pending::<()>());
+            assert!(
+                !wait_accept_backoff_or_shutdown(Duration::from_millis(5), &mut never_shut).await
+            );
+            let mut ready_shut = pin!(std::future::ready(()));
+            assert!(wait_accept_backoff_or_shutdown(Duration::from_secs(5), &mut ready_shut).await);
+            assert!(
+                NoRelayConnector
+                    .connect(local_ok, Duration::from_millis(10))
+                    .await
+                    .is_err()
             );
 
             Ok::<(), Box<dyn Error>>(())

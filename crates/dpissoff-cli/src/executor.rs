@@ -189,32 +189,58 @@ pub struct DirectTcpConnector;
 
 impl UpstreamConnector for DirectTcpConnector {
     fn connect(&self, target: SocketAddr, timeout: Duration) -> ConnectFuture<'_> {
-        Box::pin(async move {
-            let Ok(res) = tokio::time::timeout(timeout, TcpStream::connect(target)).await else {
-                return Err(UpstreamConnectError::TimedOut);
-            };
-            let stream = res.map_err(|err| UpstreamConnectError::from_io_error(&err))?;
-            configure_relay_socket(&stream).map_err(|_| UpstreamConnectError::Other)?;
-            let local_addr = stream
-                .local_addr()
-                .map_err(|err| UpstreamConnectError::from_io_error(&err))?;
-            Ok((stream, local_addr))
-        })
+        Box::pin(connect_with_timeout(TcpStream::connect(target), timeout))
     }
 }
+
+async fn connect_with_timeout<F>(
+    fut: F,
+    timeout: Duration,
+) -> Result<(TcpStream, SocketAddr), UpstreamConnectError>
+where
+    F: Future<Output = std::io::Result<TcpStream>>,
+{
+    let Ok(res) = tokio::time::timeout(timeout, fut).await else {
+        return Err(UpstreamConnectError::TimedOut);
+    };
+    let stream = res.map_err(|err| UpstreamConnectError::from_io_error(&err))?;
+    configure_relay_socket(&stream).map_err(|_| UpstreamConnectError::Other)?;
+    let local_addr = stream
+        .local_addr()
+        .map_err(|err| UpstreamConnectError::from_io_error(&err))?;
+    Ok((stream, local_addr))
+}
+
+trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 
 /// Forwards initial pipelined client bytes (unmodified) followed by bounded bidirectional TCP
 /// pass-through relay between `client` and `upstream` with true half-close and timeouts.
 pub async fn relay_bidirectional<C, U>(
     client: C,
-    mut upstream: U,
+    upstream: U,
     initial_client_bytes: &[u8],
     config: RelayConfig,
 ) -> RelayStats
 where
-    C: AsyncRead + AsyncWrite + Unpin,
-    U: AsyncRead + AsyncWrite + Unpin,
+    C: AsyncRead + AsyncWrite + Unpin + Send,
+    U: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    relay_bidirectional_dyn(
+        Box::new(client),
+        Box::new(upstream),
+        initial_client_bytes,
+        config,
+    )
+    .await
+}
+
+async fn relay_bidirectional_dyn(
+    client: Box<dyn AsyncStream + '_>,
+    mut upstream: Box<dyn AsyncStream + '_>,
+    initial_client_bytes: &[u8],
+    config: RelayConfig,
+) -> RelayStats {
     let buf_len = config
         .buffer_bytes
         .clamp(MIN_RELAY_BUFFER_BYTES, MAX_RELAY_BUFFER_BYTES);
@@ -331,8 +357,8 @@ where
 /// (`tlsrec` / `split`) with fail-open fallback, drops the peek buffer, and transitions to
 /// [`relay_bidirectional`].
 pub async fn relay_with_strategy<C, U>(
-    mut client: C,
-    mut upstream: U,
+    client: C,
+    upstream: U,
     initial_client_bytes: &[u8],
     policy: Option<&StrategyPolicy>,
     destination_port: u16,
@@ -340,11 +366,32 @@ pub async fn relay_with_strategy<C, U>(
     config: RelayConfig,
 ) -> RelayStats
 where
-    C: AsyncRead + AsyncWrite + Unpin,
-    U: AsyncRead + AsyncWrite + Unpin,
+    C: AsyncRead + AsyncWrite + Unpin + Send,
+    U: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    relay_with_strategy_dyn(
+        Box::new(client),
+        Box::new(upstream),
+        initial_client_bytes,
+        policy,
+        destination_port,
+        fallback_host,
+        config,
+    )
+    .await
+}
+
+async fn relay_with_strategy_dyn(
+    mut client: Box<dyn AsyncStream + '_>,
+    mut upstream: Box<dyn AsyncStream + '_>,
+    initial_client_bytes: &[u8],
+    policy: Option<&StrategyPolicy>,
+    destination_port: u16,
+    fallback_host: Option<&str>,
+    config: RelayConfig,
+) -> RelayStats {
     let Some(policy) = policy else {
-        return relay_bidirectional(client, upstream, initial_client_bytes, config).await;
+        return relay_bidirectional_dyn(client, upstream, initial_client_bytes, config).await;
     };
     if policy.strategies().is_empty()
         || destination_port == 0
@@ -354,7 +401,7 @@ where
             .is_err()
         || initial_client_bytes.len() > PEEK_BUFFER_BYTES
     {
-        return relay_bidirectional(client, upstream, initial_client_bytes, config).await;
+        return relay_bidirectional_dyn(client, upstream, initial_client_bytes, config).await;
     }
 
     let mut peek_buf = Vec::with_capacity(initial_client_bytes.len().min(PEEK_BUFFER_BYTES));
@@ -397,7 +444,7 @@ where
                 drop(peek_buf);
                 drop(c_tmp);
                 drop(u_tmp);
-                return relay_bidirectional(client, upstream, &[], config).await;
+                return relay_bidirectional_dyn(client, upstream, &[], config).await;
             }
             PeekRaceOutcome::Upstream(Ok(n)) => {
                 drop(peek_buf);
@@ -413,7 +460,8 @@ where
                 match res {
                     Ok(Ok(())) => {
                         let initial_u2c = u2c_bytes.load(Ordering::Acquire);
-                        let mut stats = relay_bidirectional(client, upstream, &[], config).await;
+                        let mut stats =
+                            relay_bidirectional_dyn(client, upstream, &[], config).await;
                         stats.upstream_to_client_bytes =
                             stats.upstream_to_client_bytes.saturating_add(initial_u2c);
                         return stats;
@@ -498,7 +546,7 @@ where
     match write_res {
         Ok(Ok(())) => {
             let initial_c2u = c2u_bytes.load(Ordering::Acquire);
-            let mut stats = relay_bidirectional(client, upstream, &[], config).await;
+            let mut stats = relay_bidirectional_dyn(client, upstream, &[], config).await;
             stats.client_to_upstream_bytes =
                 stats.client_to_upstream_bytes.saturating_add(initial_c2u);
             stats
@@ -717,13 +765,18 @@ mod tests {
         Ok(())
     }
 
-    struct PartialFailIo {
+    #[derive(Default)]
+    struct MockAsyncIo {
         read_chunks: Vec<Vec<u8>>,
         write_budget: usize,
+        zero_write: bool,
+        stall_write: bool,
+        fail_flush: bool,
         fail_shutdown: bool,
+        read_error_after_chunks: bool,
     }
 
-    impl AsyncRead for PartialFailIo {
+    impl AsyncRead for MockAsyncIo {
         fn poll_read(
             mut self: Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
@@ -739,16 +792,31 @@ mod tests {
                 }
                 return Poll::Ready(Ok(()));
             }
+            if self.read_error_after_chunks {
+                return Poll::Ready(Err(std::io::Error::new(
+                    ErrorKind::ConnectionReset,
+                    "simulated read error",
+                )));
+            }
+            if self.stall_write {
+                return Poll::Pending;
+            }
             Poll::Ready(Ok(()))
         }
     }
 
-    impl AsyncWrite for PartialFailIo {
+    impl AsyncWrite for MockAsyncIo {
         fn poll_write(
             mut self: Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
             buf: &[u8],
         ) -> Poll<std::io::Result<usize>> {
+            if self.stall_write {
+                return Poll::Pending;
+            }
+            if self.zero_write {
+                return Poll::Ready(Ok(0));
+            }
             if self.write_budget == 0 {
                 return Poll::Ready(Err(std::io::Error::new(
                     ErrorKind::BrokenPipe,
@@ -764,7 +832,17 @@ mod tests {
             self: Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
         ) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
+            if self.stall_write {
+                return Poll::Pending;
+            }
+            if self.fail_flush {
+                Poll::Ready(Err(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "simulated flush error",
+                )))
+            } else {
+                Poll::Ready(Ok(()))
+            }
         }
 
         fn poll_shutdown(
@@ -797,10 +875,9 @@ mod tests {
 
             // 1. Initial pipelined bytes partially accepted (3 of 10), then BrokenPipe.
             let (_client_app, client_proxy) = duplex(1024);
-            let upstream_partial_init = PartialFailIo {
-                read_chunks: Vec::new(),
+            let upstream_partial_init = MockAsyncIo {
                 write_budget: 3,
-                fail_shutdown: false,
+                ..MockAsyncIo::default()
             };
             let init_stats =
                 relay_bidirectional(client_proxy, upstream_partial_init, b"0123456789", cfg).await;
@@ -810,10 +887,9 @@ mod tests {
 
             // 2. Copy loop partially accepts (5 of 12) bytes, then BrokenPipe.
             let (mut client_app_2, client_proxy_2) = duplex(1024);
-            let upstream_partial_copy = PartialFailIo {
-                read_chunks: Vec::new(),
+            let upstream_partial_copy = MockAsyncIo {
                 write_budget: 5,
-                fail_shutdown: false,
+                ..MockAsyncIo::default()
             };
             client_app_2.write_all(b"hello_world!").await?;
             let copy_stats =
@@ -823,10 +899,10 @@ mod tests {
 
             // 3. Upstream rejects shutdown on client EOF -> IoError (not CleanEof).
             let (mut client_app_3, client_proxy_3) = duplex(1024);
-            let upstream_shutdown_fail = PartialFailIo {
-                read_chunks: Vec::new(),
+            let upstream_shutdown_fail = MockAsyncIo {
                 write_budget: 16,
                 fail_shutdown: true,
+                ..MockAsyncIo::default()
             };
             client_app_3.write_all(b"abc").await?;
             client_app_3.shutdown().await?;
@@ -854,6 +930,490 @@ mod tests {
                 RelayTermination::HalfCloseTimeout
             );
             assert!(start.elapsed() < Duration::from_secs(1));
+
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+
+        Ok(())
+    }
+
+    fn build_test_client_hello(sni: &str) -> Vec<u8> {
+        let name = sni.as_bytes();
+        let list_len = (3 + name.len()) as u16;
+        let ext_len = 2 + list_len;
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0x0000_u16.to_be_bytes());
+        exts.extend_from_slice(&ext_len.to_be_bytes());
+        exts.extend_from_slice(&list_len.to_be_bytes());
+        exts.push(0x00);
+        exts.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        exts.extend_from_slice(name);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x55; 32]);
+        body.push(0x00);
+        body.extend_from_slice(&2_u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(0x01);
+        body.push(0x00);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let hs_len = body.len();
+        let mut rec_pay = vec![
+            0x01,
+            ((hs_len >> 16) & 0xFF) as u8,
+            ((hs_len >> 8) & 0xFF) as u8,
+            (hs_len & 0xFF) as u8,
+        ];
+        rec_pay.extend_from_slice(&body);
+
+        let mut ch = vec![0x16, 0x03, 0x01];
+        ch.extend_from_slice(&(rec_pay.len() as u16).to_be_bytes());
+        ch.extend_from_slice(&rec_pay);
+        ch
+    }
+
+    #[test]
+    fn relay_config_connect_errors_and_strategy_edge_paths() -> Result<(), Box<dyn Error>> {
+        use dpissoff_core::domain::DomainMatcher;
+        use dpissoff_core::profile::parse_profile_toml;
+
+        let budget = TimeoutBudget::default();
+        let from_budget = RelayConfig::from_timeout_budget(&budget);
+        assert_eq!(
+            from_budget.initial_peek_timeout,
+            Duration::from_millis(budget.initial_peek_ms())
+        );
+
+        assert_eq!(
+            UpstreamConnectError::from_io_error(&std::io::Error::new(ErrorKind::TimedOut, "t")),
+            UpstreamConnectError::TimedOut
+        );
+        assert_eq!(
+            UpstreamConnectError::from_io_error(&std::io::Error::from_raw_os_error(101)),
+            UpstreamConnectError::NetworkUnreachable
+        );
+        assert_eq!(
+            UpstreamConnectError::from_io_error(&std::io::Error::from_raw_os_error(113)),
+            UpstreamConnectError::HostUnreachable
+        );
+        assert_eq!(
+            UpstreamConnectError::from_io_error(&std::io::Error::other("x")),
+            UpstreamConnectError::Other
+        );
+
+        let rt = test_rt()?;
+        rt.block_on(async {
+            // DirectTcpConnector connect success + refused + connect_with_timeout TimedOut.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let accept_task = tokio::spawn(async move { listener.accept().await });
+            let (stream, local) = DirectTcpConnector
+                .connect(addr, Duration::from_secs(1))
+                .await?;
+            assert!(local.ip().is_loopback());
+            drop(stream);
+            let _ = accept_task.await?;
+
+            let refused_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let refused_addr = refused_listener.local_addr()?;
+            drop(refused_listener);
+            assert_eq!(
+                DirectTcpConnector
+                    .connect(refused_addr, Duration::from_secs(1))
+                    .await
+                    .err(),
+                Some(UpstreamConnectError::ConnectionRefused)
+            );
+            assert_eq!(
+                connect_with_timeout(std::future::pending(), Duration::from_millis(10))
+                    .await
+                    .err(),
+                Some(UpstreamConnectError::TimedOut)
+            );
+
+            // relay_bidirectional initial bytes IdleTimeout.
+            let (_c_app, c_proxy) = duplex(1024);
+            let idle_timeout_stats = relay_bidirectional(
+                c_proxy,
+                MockAsyncIo {
+                    stall_write: true,
+                    ..MockAsyncIo::default()
+                },
+                b"blocked",
+                RelayConfig {
+                    idle_timeout: Duration::from_millis(20),
+                    ..RelayConfig::default()
+                },
+            )
+            .await;
+            assert_eq!(
+                idle_timeout_stats.termination,
+                RelayTermination::IdleTimeout
+            );
+
+            let profile = parse_profile_toml(
+                r#"
+version = 1
+name = "exec-edge"
+exec = "/usr/bin/true"
+kind = "generic"
+domains = ["example.com"]
+strategies = ["tlsrec:sni", "split:2"]
+ports = [443]
+"#,
+            )?;
+            let policy = StrategyPolicy::from_profile(&profile);
+
+            // Direct pass-through when policy is None.
+            let (mut c_a, c_p) = duplex(1024);
+            let (u_p, mut u_a) = duplex(1024);
+            c_a.write_all(b"raw").await?;
+            c_a.shutdown().await?;
+            let t = tokio::spawn(relay_with_strategy(
+                c_p,
+                u_p,
+                b"pre",
+                None,
+                443,
+                None,
+                RelayConfig::default(),
+            ));
+            let mut got = Vec::new();
+            u_a.read_to_end(&mut got).await?;
+            u_a.shutdown().await?;
+            assert_eq!(got, b"preraw");
+            assert_eq!(t.await?.termination, RelayTermination::CleanEof);
+
+            // Empty peek_buf -> initial_peek_timeout expires, then client sends data cleanly.
+            let (mut c_a2, c_p2) = duplex(1024);
+            let (u_p2, mut u_a2) = duplex(1024);
+            let policy_t2 = policy.clone();
+            let t2 = tokio::spawn(async move {
+                relay_with_strategy(
+                    c_p2,
+                    u_p2,
+                    &[],
+                    Some(&policy_t2),
+                    443,
+                    Some("example.com"),
+                    RelayConfig {
+                        initial_peek_timeout: Duration::from_millis(20),
+                        ..RelayConfig::default()
+                    },
+                )
+                .await
+            });
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            c_a2.write_all(b"after-timeout").await?;
+            c_a2.shutdown().await?;
+            let mut got2 = Vec::new();
+            u_a2.read_to_end(&mut got2).await?;
+            u_a2.shutdown().await?;
+            assert_eq!(got2, b"after-timeout");
+            assert_eq!(t2.await?.termination, RelayTermination::CleanEof);
+
+            // Upstream banner write fails (client IoError) and stalls (client IdleTimeout).
+            let (u_p3_b, mut u_a3) = duplex(1024);
+            u_a3.write_all(b"BANNER").await?;
+            let fail_banner_io = MockAsyncIo {
+                read_chunks: vec![b"x".to_vec()],
+                write_budget: 2,
+                ..MockAsyncIo::default()
+            };
+            let banner_err_stats = relay_with_strategy(
+                fail_banner_io,
+                u_p3_b,
+                &[],
+                Some(&policy),
+                443,
+                Some("example.com"),
+                RelayConfig::default(),
+            )
+            .await;
+            assert_eq!(banner_err_stats.termination, RelayTermination::IoError);
+            assert_eq!(banner_err_stats.upstream_to_client_bytes, 2);
+
+            let (u_p4, mut u_a4) = duplex(1024);
+            u_a4.write_all(b"BANNER").await?;
+            let banner_to_stats = relay_with_strategy(
+                MockAsyncIo {
+                    stall_write: true,
+                    ..MockAsyncIo::default()
+                },
+                u_p4,
+                &[],
+                Some(&policy),
+                443,
+                Some("example.com"),
+                RelayConfig {
+                    idle_timeout: Duration::from_millis(20),
+                    ..RelayConfig::default()
+                },
+            )
+            .await;
+            assert_eq!(banner_to_stats.termination, RelayTermination::IdleTimeout);
+
+            // Trickled incomplete TLS ClientHello across two reads completes and splits.
+            let ch = build_test_client_hello("example.com");
+            let (mut c_a5, c_p5) = duplex(4096);
+            let (u_p5, mut u_a5) = duplex(4096);
+            let split_at = 10;
+            c_a5.write_all(&ch[..split_at]).await?;
+            let policy_t5 = policy.clone();
+            let t5 = tokio::spawn(async move {
+                relay_with_strategy(
+                    c_p5,
+                    u_p5,
+                    &[],
+                    Some(&policy_t5),
+                    443,
+                    Some("example.com"),
+                    RelayConfig {
+                        initial_peek_timeout: Duration::from_millis(500),
+                        ..RelayConfig::default()
+                    },
+                )
+                .await
+            });
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            c_a5.write_all(&ch[split_at..]).await?;
+            c_a5.shutdown().await?;
+            let mut got5 = Vec::new();
+            u_a5.read_to_end(&mut got5).await?;
+            u_a5.shutdown().await?;
+            assert_eq!(got5.len(), ch.len() + 5);
+            assert_eq!(t5.await?.termination, RelayTermination::CleanEof);
+
+            // Segmented write error (IoError) & timeout (IdleTimeout).
+            let (_c_a6, c_p6) = duplex(1024);
+            let seg_io_err = relay_with_strategy(
+                c_p6,
+                MockAsyncIo {
+                    write_budget: 2,
+                    ..MockAsyncIo::default()
+                },
+                &ch,
+                Some(&policy),
+                443,
+                None,
+                RelayConfig::default(),
+            )
+            .await;
+            assert_eq!(seg_io_err.termination, RelayTermination::IoError);
+            assert_eq!(seg_io_err.client_to_upstream_bytes, 2);
+
+            let (_c_a7, c_p7) = duplex(1024);
+            let seg_to_err = relay_with_strategy(
+                c_p7,
+                MockAsyncIo {
+                    stall_write: true,
+                    ..MockAsyncIo::default()
+                },
+                &ch,
+                Some(&policy),
+                443,
+                None,
+                RelayConfig {
+                    idle_timeout: Duration::from_millis(20),
+                    ..RelayConfig::default()
+                },
+            )
+            .await;
+            assert_eq!(seg_to_err.termination, RelayTermination::IdleTimeout);
+
+            // Empty strategy policy -> direct fallback.
+            let empty_policy = StrategyPolicy::new(DomainMatcher::default(), vec![443], Vec::new());
+            let (_c_a8, c_p8) = duplex(1024);
+            let (u_p8, mut u_a8) = duplex(1024);
+            let t8 = tokio::spawn(async move {
+                relay_with_strategy(
+                    c_p8,
+                    u_p8,
+                    b"hi",
+                    Some(&empty_policy),
+                    443,
+                    None,
+                    RelayConfig {
+                        half_close_timeout: Duration::from_millis(20),
+                        idle_timeout: Duration::from_millis(40),
+                        ..RelayConfig::default()
+                    },
+                )
+                .await
+            });
+            let mut buf8 = [0_u8; 2];
+            u_a8.read_exact(&mut buf8).await?;
+            assert_eq!(&buf8, b"hi");
+            drop(_c_a8);
+            u_a8.shutdown().await?;
+            let _ = t8.await?;
+
+            // copy_half partial chunk drain + read error.
+            let (mut c_read_err, c_read_proxy) = duplex(1024);
+            let up_read_err = MockAsyncIo {
+                read_chunks: vec![b"hello".to_vec()],
+                write_budget: 64,
+                read_error_after_chunks: true,
+                ..MockAsyncIo::default()
+            };
+            c_read_err.shutdown().await?;
+            let mut chunk_read_stream = MockAsyncIo {
+                read_chunks: vec![b"abcde".to_vec()],
+                ..MockAsyncIo::default()
+            };
+            let mut small = [0_u8; 2];
+            assert_eq!(chunk_read_stream.read(&mut small).await?, 2);
+            let read_err_stats =
+                relay_bidirectional(c_read_proxy, up_read_err, &[], RelayConfig::default()).await;
+            assert_eq!(read_err_stats.termination, RelayTermination::IoError);
+
+            // Flush failures in segmented and pass-through branches.
+            let (_c_flush, c_flush_proxy) = duplex(1024);
+            assert_eq!(
+                relay_with_strategy(
+                    c_flush_proxy,
+                    MockAsyncIo {
+                        write_budget: 1024,
+                        fail_flush: true,
+                        ..MockAsyncIo::default()
+                    },
+                    &ch,
+                    Some(&policy),
+                    443,
+                    None,
+                    RelayConfig::default()
+                )
+                .await
+                .termination,
+                RelayTermination::IoError
+            );
+
+            let (_c_flush_pt, c_flush_pt_proxy) = duplex(1024);
+            assert_eq!(
+                relay_with_strategy(
+                    c_flush_pt_proxy,
+                    MockAsyncIo {
+                        write_budget: 1024,
+                        fail_flush: true,
+                        ..MockAsyncIo::default()
+                    },
+                    b"not-tls-payload",
+                    Some(&policy),
+                    443,
+                    Some("other.org"),
+                    RelayConfig::default()
+                )
+                .await
+                .termination,
+                RelayTermination::IoError
+            );
+
+            // Truncated TLS ClientHello followed by immediate EOF fails open.
+            let (mut c_trunc, c_trunc_proxy) = duplex(1024);
+            let (u_trunc_proxy, mut u_trunc_app) = duplex(1024);
+            c_trunc
+                .write_all(&[0x16, 0x03, 0x01, 0x00, 0x20, 0x01])
+                .await?;
+            c_trunc.shutdown().await?;
+            let trunc_task = tokio::spawn({
+                let pol = policy.clone();
+                async move {
+                    relay_with_strategy(
+                        c_trunc_proxy,
+                        u_trunc_proxy,
+                        &[],
+                        Some(&pol),
+                        443,
+                        Some("example.com"),
+                        RelayConfig::default(),
+                    )
+                    .await
+                }
+            });
+            let mut trunc_out = Vec::new();
+            u_trunc_app.read_to_end(&mut trunc_out).await?;
+            u_trunc_app.shutdown().await?;
+            assert_eq!(trunc_out, vec![0x16, 0x03, 0x01, 0x00, 0x20, 0x01]);
+            assert_eq!(trunc_task.await?.termination, RelayTermination::CleanEof);
+
+            // WriteZero (`poll_write` returning Ok(0)) + flush + shutdown + Pending poll_read -> IoError / IdleTimeout.
+            let (_c_zw, c_zw_proxy) = duplex(1024);
+            assert_eq!(
+                relay_bidirectional(
+                    c_zw_proxy,
+                    MockAsyncIo {
+                        zero_write: true,
+                        ..MockAsyncIo::default()
+                    },
+                    b"abc",
+                    RelayConfig::default()
+                )
+                .await
+                .termination,
+                RelayTermination::IoError
+            );
+
+            // Stalled MockAsyncIo on both sides exercises poll_read(Pending) + IdleTimeout.
+            assert_eq!(
+                relay_bidirectional(
+                    MockAsyncIo {
+                        stall_write: true,
+                        ..MockAsyncIo::default()
+                    },
+                    MockAsyncIo {
+                        stall_write: true,
+                        ..MockAsyncIo::default()
+                    },
+                    &[],
+                    RelayConfig {
+                        idle_timeout: Duration::from_millis(15),
+                        ..RelayConfig::default()
+                    }
+                )
+                .await
+                .termination,
+                RelayTermination::IdleTimeout
+            );
+            let mut flush_io = MockAsyncIo {
+                stall_write: true,
+                ..MockAsyncIo::default()
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(5), flush_io.flush()).await;
+            flush_io.stall_write = false;
+            flush_io.shutdown().await?;
+
+            // Incomplete TLS ClientHello that stalls past `initial_peek_timeout` fails open.
+            let (mut c_tls_to, c_tls_to_proxy) = duplex(1024);
+            let (u_tls_to_proxy, mut u_tls_to_app) = duplex(1024);
+            c_tls_to
+                .write_all(&[0x16, 0x03, 0x01, 0x00, 0x40, 0x01])
+                .await?;
+            let pol_to = policy.clone();
+            let tls_to_task = tokio::spawn(async move {
+                relay_with_strategy(
+                    c_tls_to_proxy,
+                    u_tls_to_proxy,
+                    &[],
+                    Some(&pol_to),
+                    443,
+                    Some("example.com"),
+                    RelayConfig {
+                        initial_peek_timeout: Duration::from_millis(20),
+                        idle_timeout: Duration::from_millis(200),
+                        ..RelayConfig::default()
+                    },
+                )
+                .await
+            });
+            let mut partial_received = [0_u8; 6];
+            u_tls_to_app.read_exact(&mut partial_received).await?;
+            assert_eq!(&partial_received, &[0x16, 0x03, 0x01, 0x00, 0x40, 0x01]);
+            c_tls_to.shutdown().await?;
+            u_tls_to_app.shutdown().await?;
+            let _ = tls_to_task.await?;
 
             Ok::<(), Box<dyn Error>>(())
         })?;
