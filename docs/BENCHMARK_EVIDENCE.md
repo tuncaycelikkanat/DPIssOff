@@ -16,11 +16,10 @@
   - `Tokio current_thread` + `max_blocking_threads(16)` + `RelayConfig::default()`
 - **Örneklem Kaynağı:** Süreç metrikleri doğrudan çekirdek `/proc/<proxy_pid>/status` (`VmRSS`, `VmHWM`, `Threads`), `/proc/<proxy_pid>/fd` ve `/proc/<proxy_pid>/stat` (`utime + stime`, `CLK_TCK = 100`) alanlarından okundu.
 
-Tekrarlanabilir harness komutu (proje dışındaki geçici dizinden):
+Tekrarlanabilir harness kaynağı [tools/perf-bench/Cargo.toml](../tools/perf-bench/Cargo.toml) altındadır (`#![forbid(unsafe_code)]`, bağımsız kilitli crate):
 
 ```bash
-# Hedef çalışma: <scratch>/perf_bench (dpissoff-cli + dpissoff-core --release --offline)
-cargo run --manifest-path <scratch>/perf_bench/Cargo.toml --release --offline
+cargo run --manifest-path tools/perf-bench/Cargo.toml --release --offline --locked
 ```
 
 ---

@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "dpissoff-perf-bench"
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+dpissoff-cli = { path = "../../crates/dpissoff-cli" }
+dpissoff-core = { path = "../../crates/dpissoff-core" }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "time", "sync", "io-util"] }
