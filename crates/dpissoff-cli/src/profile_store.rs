@@ -175,6 +175,12 @@ impl ProfileStore {
         &self.profiles_dir
     }
 
+    /// Returns `<base>/dpissoff/config.toml`.
+    #[must_use]
+    pub fn config_path(&self) -> PathBuf {
+        self.config_root.join("config.toml")
+    }
+
     /// Returns `<base>/dpissoff/profiles/<name>.toml`.
     #[must_use]
     pub fn profile_path(&self, name: &ProfileName) -> PathBuf {

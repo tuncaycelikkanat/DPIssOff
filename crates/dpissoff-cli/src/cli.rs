@@ -4,11 +4,13 @@
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dpissoff_core::config::{CONFIG_SCHEMA_VERSION, LogLevel, MAX_CONFIG_BYTES, ValidatedConfig};
 use dpissoff_core::profile::{MAX_PROFILE_BYTES, ProfileName, ValidatedProfile};
@@ -18,17 +20,25 @@ use dpissoff_core::session::{
 use dpissoff_core::{APP_NAME, CoreError, CoreResult, ExitCode, SLOGAN, VERSION};
 
 use crate::doctor::run_doctor;
+use crate::executor::DirectTcpConnector;
+use crate::launcher::{
+    LaunchMode, build_launch_spec, check_single_instance, is_cgroup_v2_available,
+    is_scope_populated, is_valid_scope_unit, resolve_systemd_run_path, stop_systemd_scope,
+};
 use crate::log::{OperationalEvent, PrivacyLogger, json_quoted_string};
 use crate::profile_store::{
     NewProfileSpec, ProfileEntry, ProfileStore, format_strategy, read_verified_toml_file,
 };
-use crate::runtime::{RuntimeStore, SessionStorage, current_non_root_euid};
+use crate::resolver::SystemDnsBackend;
+use crate::runner::{RunRuntimeDeps, load_optional_config, run_profile_session};
+use crate::runtime::{RuntimeStore, SessionStorage, current_non_root_euid, generate_session_id};
 use crate::session::{
     ControlledProcessSession, SessionHealth, SessionManager, SessionSnapshot, TerminateOutcome,
 };
 use crate::sys::pidfd::{
     ChildExitOutcome, LinuxProcessInspector, ProcessInspector, current_process_identity,
 };
+use crate::sys::sock_diag::{LinuxPeerUidProvider, LocalPeerAuthorizer};
 
 /// Target selector accepted by `dpissoff stop <session-id|profile> [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,12 +97,14 @@ pub enum Command {
         /// Configuration file path supplied by caller.
         path: PathBuf,
     },
-    /// Launch and supervise a controlled local process bound to a validated profile (`run <profile> [--json]`).
+    /// Launch and supervise a profile session with local SOCKS5 proxy (`run <profile> [--detach] [--json]`).
     Run {
         /// Validated profile name.
         profile: ProfileName,
         /// Render machine-readable JSON summary on exit.
         json: bool,
+        /// Detach supervisor into the background after verifying startup.
+        detach: bool,
     },
     /// Stop active controlled session(s) matching a session ID or profile name (`stop <target> [--json]`).
     Stop {
@@ -178,6 +190,7 @@ where
 fn parse_run_args(rest: &[&str]) -> CoreResult<Command> {
     let mut profile_raw: Option<&str> = None;
     let mut json = false;
+    let mut detach = false;
     for &arg in rest {
         if arg == "--json" {
             if json {
@@ -187,7 +200,12 @@ fn parse_run_args(rest: &[&str]) -> CoreResult<Command> {
             }
             json = true;
         } else if arg == "--detach" {
-            return Err(CoreError::NotImplemented("run --detach"));
+            if detach {
+                return Err(CoreError::InvalidArgument(
+                    "duplicate '--detach' option".to_owned(),
+                ));
+            }
+            detach = true;
         } else if arg.starts_with('-') {
             return Err(CoreError::InvalidArgument(
                 "unrecognized option for 'run'".to_owned(),
@@ -196,18 +214,19 @@ fn parse_run_args(rest: &[&str]) -> CoreResult<Command> {
             profile_raw = Some(arg);
         } else {
             return Err(CoreError::InvalidArgument(
-                "usage: dpissoff run <profile> [--json]".to_owned(),
+                "usage: dpissoff run <profile> [--detach] [--json]".to_owned(),
             ));
         }
     }
     let Some(name) = profile_raw else {
         return Err(CoreError::InvalidArgument(
-            "usage: dpissoff run <profile> [--json]".to_owned(),
+            "usage: dpissoff run <profile> [--detach] [--json]".to_owned(),
         ));
     };
     Ok(Command::Run {
         profile: ProfileName::parse(name)?,
         json,
+        detach,
     })
 }
 
@@ -528,16 +547,25 @@ pub fn execute_command_with_cancel(cmd: Command, cancel: &AtomicBool) -> Command
         Command::ProfileRm { name } => execute_profile_rm(&name),
         Command::ProfileValidate { path } => execute_profile_validate(&path),
         Command::ConfigValidate { path } => execute_config_validate(&path),
-        Command::Run { profile, json } => execute_run(&profile, json, cancel),
+        Command::Run {
+            profile,
+            json,
+            detach,
+        } => execute_run(&profile, json, detach, cancel),
         Command::Stop { target, json } => execute_stop(&target, json),
     }
 }
 
 fn err_exec(err: &CoreError) -> CommandExecution {
+    err_exec_with_stderr(String::new(), err)
+}
+
+fn err_exec_with_stderr(mut stderr: String, err: &CoreError) -> CommandExecution {
+    let _ = writeln!(stderr, "error: {err}");
     CommandExecution {
         exit_code: err.exit_code(),
         stdout: String::new(),
-        stderr: format!("error: {err}\n"),
+        stderr,
     }
 }
 
@@ -896,38 +924,337 @@ fn reserve_ephemeral_loopback_v4() -> CoreResult<SocketAddrV4> {
     }
 }
 
-fn execute_run(profile: &ProfileName, json: bool, cancel: &AtomicBool) -> CommandExecution {
+fn resolve_systemd_launch_mode() -> CoreResult<LaunchMode> {
+    let systemd_run_path = resolve_systemd_run_path()?;
+    if !is_cgroup_v2_available() {
+        return Err(CoreError::RuntimeDirectory(
+            "cgroup v2 is required for systemd --user scope supervision".to_owned(),
+        ));
+    }
+    Ok(LaunchMode::SystemdUserScope { systemd_run_path })
+}
+
+fn execute_run(
+    profile: &ProfileName,
+    json: bool,
+    detach: bool,
+    cancel: &AtomicBool,
+) -> CommandExecution {
+    let uid = match current_non_root_euid() {
+        Ok(uid) => uid,
+        Err(err) => return err_exec(&err),
+    };
     let profile_store = match ProfileStore::from_env() {
         Ok(s) => s,
         Err(err) => return err_exec(&err),
     };
-    if let Err(err) = profile_store.show_profile(profile) {
-        return err_exec(&err);
-    }
-
+    let (validated, write_warn) = match profile_store.show_profile(profile) {
+        Ok(ok) => ok,
+        Err(err) => return err_exec(&err),
+    };
+    let (config, cfg_warn) = match load_optional_config(&profile_store.config_path(), uid) {
+        Ok(ok) => ok,
+        Err(err) => return err_exec(&err),
+    };
     let runtime_store = match RuntimeStore::from_env() {
         Ok(s) => Arc::new(s),
         Err(err) => return err_exec(&err),
     };
-    let owner_id = match current_process_identity() {
-        Ok(id) => id,
+    let launch_mode = match resolve_systemd_launch_mode() {
+        Ok(mode) => mode,
         Err(err) => return err_exec(&err),
     };
 
+    let logger = PrivacyLogger::new(config.log_level(), false);
+    let mut stderr = String::new();
+    if write_warn {
+        if let Some(warn) = logger.format_operational(
+            LogLevel::Warn,
+            "profile",
+            OperationalEvent::PermissionWarning { target: "profile" },
+        ) {
+            let _ = writeln!(stderr, "{warn}");
+        }
+    }
+    if cfg_warn {
+        if let Some(warn) = logger.format_operational(
+            LogLevel::Warn,
+            "config",
+            OperationalEvent::PermissionWarning { target: "config" },
+        ) {
+            let _ = writeln!(stderr, "{warn}");
+        }
+    }
+
+    if detach {
+        let exe = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(_) => {
+                return err_exec_with_stderr(
+                    stderr,
+                    &CoreError::RuntimeDirectory(
+                        "failed to resolve current dpissoff executable path for --detach"
+                            .to_owned(),
+                    ),
+                );
+            }
+        };
+        return execute_run_detached_with_exe(
+            &exe,
+            &validated,
+            &config,
+            runtime_store,
+            &launch_mode,
+            uid,
+            json,
+            stderr,
+        );
+    }
+
+    let owner_id = match current_process_identity() {
+        Ok(id) => id,
+        Err(err) => return err_exec_with_stderr(stderr, &err),
+    };
+    let session_id = match generate_session_id() {
+        Ok(sid) => sid,
+        Err(err) => return err_exec_with_stderr(stderr, &err),
+    };
+    let authorizer = match LocalPeerAuthorizer::from_current_process(LinuxPeerUidProvider) {
+        Ok(auth) => auth,
+        Err(err) => {
+            return err_exec_with_stderr(stderr, &CoreError::RuntimeDirectory(err.to_string()));
+        }
+    };
+
     let persist_store = Arc::clone(&runtime_store);
-    execute_run_with_stores(
-        &profile_store,
+    let sid_for_persist = session_id.clone();
+    let validated_for_persist = validated.clone();
+    let report = match run_profile_session(
         runtime_store,
-        |child_id, validated, reserved_v4| {
-            let (meta, _) = persist_store.reserve_session(|sid| {
-                build_controlled_session_metadata(sid, validated, owner_id, child_id, reserved_v4)
-            })?;
+        &validated,
+        &config,
+        session_id,
+        RunRuntimeDeps {
+            authorizer,
+            dns_backend: Arc::new(SystemDnsBackend),
+            connector: Arc::new(DirectTcpConnector),
+            launch_mode,
+            expected_uid: uid,
+        },
+        move |app_id, listen_v4| {
+            let meta = build_controlled_session_metadata(
+                sid_for_persist,
+                &validated_for_persist,
+                owner_id,
+                app_id,
+                listen_v4,
+            )?;
+            let _ = persist_store.create_session(&meta)?;
             Ok(meta)
         },
-        profile,
-        json,
         cancel,
-    )
+    ) {
+        Ok(rep) => rep,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {err}");
+            return CommandExecution {
+                exit_code: err.exit_code(),
+                stdout: String::new(),
+                stderr,
+            };
+        }
+    };
+
+    let succeeded = report.exit.is_success() && !report.cancelled && report.metadata_removed;
+    let exit_code = if succeeded {
+        ExitCode::Success
+    } else {
+        ExitCode::RuntimeError
+    };
+    let exit_label = match report.exit {
+        ChildExitOutcome::Exited(code) => format!("exited({code})"),
+        ChildExitOutcome::Signaled(sig) => format!("signaled({sig})"),
+        ChildExitOutcome::Unknown => "unknown".to_owned(),
+    };
+
+    if json {
+        let json_body = format_run_json(
+            report.session_id.as_str(),
+            &report.profile_name,
+            report.app_pid,
+            &exit_label,
+            report.cancelled,
+            report.metadata_removed,
+            succeeded,
+        );
+        return CommandExecution {
+            exit_code,
+            stdout: format!("{json_body}\n"),
+            stderr,
+        };
+    }
+
+    if succeeded {
+        let stdout = format!(
+            "session {} profile={} scope={} listen={} app_pid={} exit={} metadata_removed={}\n",
+            report.session_id,
+            report.profile_name,
+            report.scope_unit,
+            report.listen_v4,
+            report.app_pid,
+            exit_label,
+            report.metadata_removed
+        );
+        CommandExecution {
+            exit_code,
+            stdout,
+            stderr,
+        }
+    } else {
+        let _ = writeln!(
+            stderr,
+            "error: session {} ended unsuccessfully ({exit_label}, cancelled={})",
+            report.session_id, report.cancelled
+        );
+        CommandExecution {
+            exit_code,
+            stdout: String::new(),
+            stderr,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_run_detached_with_exe<S: SessionStorage>(
+    exe: &Path,
+    validated: &ValidatedProfile,
+    config: &ValidatedConfig,
+    runtime_store: Arc<S>,
+    launch_mode: &LaunchMode,
+    uid: u32,
+    json: bool,
+    mut stderr: String,
+) -> CommandExecution {
+    if let Err(err) = check_single_instance(validated, uid) {
+        return err_exec_with_stderr(stderr, &err);
+    }
+    let probe_sid = match generate_session_id() {
+        Ok(sid) => sid,
+        Err(err) => return err_exec_with_stderr(stderr, &err),
+    };
+    let probe_addr = SocketAddr::V4(SocketAddrV4::new(config.bind_v4(), 1));
+    if let Err(err) = build_launch_spec(validated, probe_sid, probe_addr, launch_mode) {
+        return err_exec_with_stderr(stderr, &err);
+    }
+
+    let mut cmd = ProcessCommand::new(exe);
+    cmd.args(["run", validated.name().as_str()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for var in [
+        "ALL_PROXY",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "all_proxy",
+        "https_proxy",
+        "http_proxy",
+    ] {
+        cmd.env_remove(var);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            return err_exec_with_stderr(
+                stderr,
+                &CoreError::RuntimeDirectory(
+                    "failed to spawn detached dpissoff session supervisor".to_owned(),
+                ),
+            );
+        }
+    };
+
+    let supervisor_pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut detected_session: Option<SessionMetadata> = None;
+    let mut child_finished_ok = false;
+
+    while Instant::now() < deadline {
+        if let Ok(ids) = runtime_store.list_session_ids() {
+            for sid in ids {
+                if let Ok(Some(meta)) = runtime_store.read_session_if_exists(&sid) {
+                    if meta.profile_name() == validated.name().as_str()
+                        && meta.dpissoff_pid() == supervisor_pid
+                    {
+                        detected_session = Some(meta);
+                        break;
+                    }
+                }
+            }
+        }
+        if detected_session.is_some() {
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    child_finished_ok = true;
+                    break;
+                }
+                let _ = writeln!(stderr, "error: detached session exited prematurely");
+                return CommandExecution {
+                    exit_code: ExitCode::RuntimeError,
+                    stdout: String::new(),
+                    stderr,
+                };
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+
+    let sid_str = detected_session
+        .as_ref()
+        .map_or_else(|| "pending".to_owned(), |m| m.session_id().to_string());
+    let listen_str = detected_session
+        .as_ref()
+        .and_then(|m| m.listen_v4())
+        .map_or_else(|| "-".to_owned(), |a| a.to_string());
+    let status_label = if child_finished_ok {
+        "completed"
+    } else {
+        "detached"
+    };
+
+    if json {
+        let mut out = String::from("{\n");
+        let _ = writeln!(out, "  \"session_id\": {},", json_quoted_string(&sid_str));
+        let _ = writeln!(
+            out,
+            "  \"profile\": {},",
+            json_quoted_string(validated.name().as_str())
+        );
+        let _ = writeln!(out, "  \"supervisor_pid\": {supervisor_pid},");
+        let _ = writeln!(out, "  \"listen_v4\": {},", json_quoted_string(&listen_str));
+        let _ = writeln!(out, "  \"status\": {},", json_quoted_string(status_label));
+        let _ = writeln!(out, "  \"detached\": true");
+        out.push_str("}\n");
+        CommandExecution {
+            exit_code: ExitCode::Success,
+            stdout: out,
+            stderr,
+        }
+    } else {
+        CommandExecution {
+            exit_code: ExitCode::Success,
+            stdout: format!(
+                "session {sid_str} profile={} supervisor_pid={supervisor_pid} listen={listen_str} status={status_label}\n",
+                validated.name().as_str()
+            ),
+            stderr,
+        }
+    }
 }
 
 /// Runs a controlled local executable bound to `profile` across [`ProfileStore`] and
@@ -1080,11 +1407,35 @@ fn execute_stop(target: &StopTarget, json: bool) -> CommandExecution {
         };
     }
 
+    let uid = match current_non_root_euid() {
+        Ok(u) => u,
+        Err(err) => return err_exec(&err),
+    };
     let inspector = match LinuxProcessInspector::from_current_process() {
         Ok(insp) => insp,
         Err(err) => return err_exec(&err),
     };
-    execute_stop_with_storage(Arc::new(store), inspector, target, json)
+    execute_stop_with_storage_and_scope(Arc::new(store), inspector, target, json, |meta| {
+        if is_valid_scope_unit(meta.scope_unit())
+            && is_scope_populated(uid, meta.scope_unit()).is_some()
+        {
+            let stopped = stop_systemd_scope(meta.scope_unit());
+            if stopped || is_scope_populated(uid, meta.scope_unit()) != Some(true) {
+                ScopeStopResult::StoppedCleanly
+            } else {
+                ScopeStopResult::FailedPopulated
+            }
+        } else {
+            ScopeStopResult::NotApplicable
+        }
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeStopResult {
+    NotApplicable,
+    StoppedCleanly,
+    FailedPopulated,
 }
 
 /// Stops persisted controlled session(s) matching `target` via [`SessionManager`] and
@@ -1099,13 +1450,30 @@ where
     S: SessionStorage,
     I: ProcessInspector,
 {
+    execute_stop_with_storage_and_scope(storage, inspector, target, json, |_| {
+        ScopeStopResult::NotApplicable
+    })
+}
+
+fn execute_stop_with_storage_and_scope<S, I, F>(
+    storage: Arc<S>,
+    inspector: I,
+    target: &StopTarget,
+    json: bool,
+    mut stop_scope: F,
+) -> CommandExecution
+where
+    S: SessionStorage,
+    I: ProcessInspector,
+    F: FnMut(&SessionMetadata) -> ScopeStopResult,
+{
     let manager = SessionManager::new(storage, inspector);
     let report = match manager.reconcile_sessions(false, Duration::ZERO) {
         Ok(r) => r,
         Err(err) => return err_exec(&err),
     };
 
-    let matching_ids: Vec<SessionId> = report
+    let matching_sessions: Vec<(SessionId, Option<SessionMetadata>)> = report
         .sessions
         .iter()
         .filter(|snap| match (target, &snap.metadata) {
@@ -1113,10 +1481,10 @@ where
             (StopTarget::Profile(prof), Some(meta)) => meta.profile_name() == prof.as_str(),
             (StopTarget::Profile(_), None) => false,
         })
-        .map(|snap| snap.session_id.clone())
+        .map(|snap| (snap.session_id.clone(), snap.metadata.clone()))
         .collect();
 
-    if matching_ids.is_empty() {
+    if matching_sessions.is_empty() {
         return CommandExecution {
             exit_code: ExitCode::RuntimeError,
             stdout: String::new(),
@@ -1124,12 +1492,30 @@ where
         };
     }
 
-    let mut outcomes = Vec::with_capacity(matching_ids.len());
-    for sid in matching_ids {
-        match manager.terminate_session_with_app(&sid, Duration::from_millis(500), true) {
-            Ok(outcome) => outcomes.push((sid, outcome)),
-            Err(err) => return err_exec(&err),
+    let mut outcomes = Vec::with_capacity(matching_sessions.len());
+    for (sid, meta_opt) in matching_sessions {
+        let scope_res = meta_opt
+            .as_ref()
+            .map_or(ScopeStopResult::NotApplicable, &mut stop_scope);
+        let mut outcome =
+            match manager.terminate_session_with_app(&sid, Duration::from_millis(500), true) {
+                Ok(outcome) => outcome,
+                Err(err) => return err_exec(&err),
+            };
+        if outcome == TerminateOutcome::NotFound {
+            if let Some(meta) = meta_opt.as_ref() {
+                outcome = manager.finalize_vanished_session_owner(
+                    meta.dpissoff_identity(),
+                    Duration::from_millis(500),
+                    true,
+                    scope_res == ScopeStopResult::StoppedCleanly,
+                );
+            }
         }
+        if scope_res == ScopeStopResult::FailedPopulated {
+            outcome = TerminateOutcome::Unverifiable;
+        }
+        outcomes.push((sid, outcome));
     }
 
     let all_succeeded = outcomes.iter().all(|(_, outcome)| {
@@ -1445,18 +1831,18 @@ fn format_profile_show_json(profile: &ValidatedProfile) -> String {
     out
 }
 
-/// Returns concise CLI help output documenting implemented vs pending commands.
+/// Returns concise CLI help output documenting supported commands and options.
 #[must_use]
 pub fn help_text() -> String {
     format!(
         "\
 {APP_NAME} {VERSION} - {SLOGAN}
-Application-selective DPI circumvention for Linux (rootless CLI foundation).
+Application-selective DPI circumvention for Linux (rootless CLI).
 
 Usage:
   {APP_NAME} --help | -h
   {APP_NAME} --version | -V
-  {APP_NAME} run <profile> [--json]
+  {APP_NAME} run <profile> [--detach] [--json]
   {APP_NAME} stop <session-id|profile> [--json]
   {APP_NAME} status [--json]
   {APP_NAME} doctor [--json] [--redact]
@@ -1472,7 +1858,7 @@ Options:
   -V, --version    Print version information and exit
 
 Status:
-  'run' and 'stop' supervise controlled local processes only; '--detach', network proxy routing, '--proxy-server' injection, systemd-run scoping, and DPI strategies remain pending."
+  'run' launches profiles inside a rootless systemd --user scope with local SOCKS5 DPI desync ('--detach' supported); 'stop' terminates active sessions and scopes."
     )
 }
 
@@ -1586,7 +1972,16 @@ mod tests {
             parse_args(["run", "demo", "--json"]),
             Ok(Command::Run {
                 profile: ProfileName::parse("demo")?,
-                json: true
+                json: true,
+                detach: false,
+            })
+        );
+        assert_eq!(
+            parse_args(["run", "demo", "--detach", "--json"]),
+            Ok(Command::Run {
+                profile: ProfileName::parse("demo")?,
+                json: true,
+                detach: true,
             })
         );
         assert_eq!(
@@ -1695,11 +2090,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unimplemented_subcommands_explicitly() {
-        let res = parse_args(["run", "demo", "--detach"]);
-        assert_eq!(res, Err(CoreError::NotImplemented("run --detach")));
-        if let Err(err) = res {
-            assert_eq!(err.exit_code(), ExitCode::RuntimeError);
+    fn rejects_duplicate_run_detach_and_unknown_options() {
+        let dup = parse_args(["run", "demo", "--detach", "--detach"]);
+        assert!(matches!(dup, Err(CoreError::InvalidArgument(_))));
+        if let Err(err) = dup {
+            assert_eq!(err.exit_code(), ExitCode::UsageError);
         }
     }
 
@@ -1715,9 +2110,9 @@ mod tests {
         assert!(help.contains("profile new"));
         assert!(help.contains("--arg <arg>"));
         assert!(help.contains("--lockfile <hint>"));
-        assert!(help.contains("run <profile>"));
+        assert!(help.contains("run <profile> [--detach] [--json]"));
         assert!(help.contains("stop <session-id|profile>"));
-        assert!(help.contains("remain pending"));
+        assert!(help.contains("local SOCKS5 DPI desync"));
         assert_eq!(version_text(), format!("dpissoff {expected_version}"));
         assert_eq!(format_status_json(&[]), "{\n  \"sessions\": []\n}");
         assert_eq!(format_profiles_json(&[]), "{\n  \"profiles\": []\n}");
@@ -1742,6 +2137,373 @@ mod tests {
         assert!(bad_sym.stderr.contains("regular non-symlink"));
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn detached_run_helper_validates_conflict_bad_exe_success_and_early_exit()
+    -> Result<(), Box<dyn Error>> {
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::{execute_run_detached_with_exe, resolve_systemd_launch_mode};
+        use crate::runtime::SessionStorage;
+        use dpissoff_core::CoreResult;
+        use dpissoff_core::config::ValidatedConfig;
+        use dpissoff_core::profile::parse_profile_toml;
+        use dpissoff_core::session::{ProcessIdentity, SessionMetadata};
+
+        struct EmptyStorage;
+        impl SessionStorage for EmptyStorage {
+            fn list_session_ids(&self) -> CoreResult<Vec<SessionId>> {
+                Ok(Vec::new())
+            }
+            fn read_session_if_exists(
+                &self,
+                _session_id: &SessionId,
+            ) -> CoreResult<Option<SessionMetadata>> {
+                Ok(None)
+            }
+            fn update_session(&self, _metadata: &SessionMetadata) -> CoreResult<PathBuf> {
+                Ok(PathBuf::new())
+            }
+            fn remove_session_if_exists(&self, _session_id: &SessionId) -> CoreResult<bool> {
+                Ok(false)
+            }
+            fn remove_session_if_identity_matches(
+                &self,
+                _session_id: &SessionId,
+                _expected_owner: ProcessIdentity,
+            ) -> CoreResult<bool> {
+                Ok(false)
+            }
+            fn remove_verified_corrupt_session(&self, _session_id: &SessionId) -> CoreResult<bool> {
+                Ok(false)
+            }
+            fn prune_orphaned_temp_files(&self, _min_age: Duration) -> CoreResult<usize> {
+                Ok(0)
+            }
+        }
+
+        let _ = resolve_systemd_launch_mode();
+
+        let uid = crate::runtime::current_non_root_euid()?;
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("dpissoff-detach-unit-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+
+        let store = Arc::new(EmptyStorage);
+        let cfg = ValidatedConfig::default();
+
+        // 1. Lockfile conflict triggers ExitCode::Conflict before spawning.
+        let lock_file = dir.join("busy.lock");
+        fs::write(&lock_file, b"busy")?;
+        let prof_conflict = parse_profile_toml(&format!(
+            r#"
+version = 1
+name = "det-conflict"
+exec = "/usr/bin/true"
+kind = "generic"
+domains = ["example.com"]
+strategies = ["split:2"]
+ports = [443]
+lockfile = "{}"
+"#,
+            lock_file.to_string_lossy()
+        ))?;
+        let res_conflict = execute_run_detached_with_exe(
+            Path::new("/usr/bin/true"),
+            &prof_conflict,
+            &cfg,
+            Arc::clone(&store),
+            &crate::launcher::LaunchMode::Direct,
+            uid,
+            false,
+            String::new(),
+        );
+        assert_eq!(res_conflict.exit_code, ExitCode::Conflict);
+
+        // 2. Non-existent supervisor executable returns EnvironmentUnavailable (3).
+        let prof_ok = parse_profile_toml(
+            r#"
+version = 1
+name = "det-ok"
+exec = "/usr/bin/true"
+kind = "generic"
+domains = ["example.com"]
+strategies = ["split:2"]
+ports = [443]
+"#,
+        )?;
+        let res_bad_exe = execute_run_detached_with_exe(
+            Path::new("/nonexistent/dpissoff"),
+            &prof_ok,
+            &cfg,
+            Arc::clone(&store),
+            &crate::launcher::LaunchMode::Direct,
+            uid,
+            false,
+            String::new(),
+        );
+        assert_eq!(res_bad_exe.exit_code, ExitCode::EnvironmentUnavailable);
+
+        // 3. Supervisor exiting 0 immediately reports completed cleanly (human & JSON).
+        let res_ok_json = execute_run_detached_with_exe(
+            Path::new("/usr/bin/true"),
+            &prof_ok,
+            &cfg,
+            Arc::clone(&store),
+            &crate::launcher::LaunchMode::Direct,
+            uid,
+            true,
+            String::new(),
+        );
+        assert_eq!(res_ok_json.exit_code, ExitCode::Success);
+        assert!(res_ok_json.stdout.contains("\"detached\": true"));
+        assert!(res_ok_json.stdout.contains("\"status\": \"completed\""));
+
+        let res_ok_human = execute_run_detached_with_exe(
+            Path::new("/usr/bin/true"),
+            &prof_ok,
+            &cfg,
+            Arc::clone(&store),
+            &crate::launcher::LaunchMode::Direct,
+            uid,
+            false,
+            String::new(),
+        );
+        assert_eq!(res_ok_human.exit_code, ExitCode::Success);
+        assert!(res_ok_human.stdout.contains("status=completed"));
+
+        // 4. Supervisor exiting non-zero prematurely reports RuntimeError (1), preserving warnings.
+        let res_premature = execute_run_detached_with_exe(
+            Path::new("/usr/bin/false"),
+            &prof_ok,
+            &cfg,
+            store,
+            &crate::launcher::LaunchMode::Direct,
+            uid,
+            false,
+            "warn: prior permission warning\n".to_owned(),
+        );
+        assert_eq!(res_premature.exit_code, ExitCode::RuntimeError);
+        assert!(res_premature.stderr.contains("prior permission warning"));
+        assert!(res_premature.stderr.contains("exited prematurely"));
+
+        // Verify err_exec_with_stderr preserves pre-existing warnings.
+        let preserved = execute_run_detached_with_exe(
+            Path::new("/nonexistent/dpissoff"),
+            &prof_ok,
+            &cfg,
+            Arc::new(EmptyStorage),
+            &crate::launcher::LaunchMode::Direct,
+            uid,
+            false,
+            "warn: cfg permission\n".to_owned(),
+        );
+        assert_eq!(preserved.exit_code, ExitCode::EnvironmentUnavailable);
+        assert!(preserved.stderr.contains("warn: cfg permission"));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn stop_helper_handles_concurrent_supervisor_cleanup_and_populated_scope()
+    -> Result<(), Box<dyn Error>> {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use dpissoff_core::CoreResult;
+        use dpissoff_core::config::CONFIG_SCHEMA_VERSION;
+        use dpissoff_core::session::{
+            ProcessIdentity, ProcessVerification, RawSessionMetadata, SessionMetadata,
+        };
+
+        use super::{ScopeStopResult, execute_stop_with_storage_and_scope};
+        use crate::runtime::SessionStorage;
+        use crate::sys::pidfd::{
+            ProcessInspector, ProcessOpenOutcome, ProcessSignal, SignalError, SignallableProcess,
+        };
+
+        #[derive(Default)]
+        struct TestStorage {
+            slots: Mutex<BTreeMap<SessionId, SessionMetadata>>,
+        }
+        impl SessionStorage for TestStorage {
+            fn list_session_ids(&self) -> CoreResult<Vec<SessionId>> {
+                Ok(self
+                    .slots
+                    .lock()
+                    .map_err(|_| CoreError::RuntimeDirectory("poisoned".to_owned()))?
+                    .keys()
+                    .cloned()
+                    .collect())
+            }
+            fn read_session_if_exists(
+                &self,
+                session_id: &SessionId,
+            ) -> CoreResult<Option<SessionMetadata>> {
+                Ok(self
+                    .slots
+                    .lock()
+                    .map_err(|_| CoreError::RuntimeDirectory("poisoned".to_owned()))?
+                    .get(session_id)
+                    .cloned())
+            }
+            fn update_session(&self, metadata: &SessionMetadata) -> CoreResult<PathBuf> {
+                self.slots
+                    .lock()
+                    .map_err(|_| CoreError::RuntimeDirectory("poisoned".to_owned()))?
+                    .insert(metadata.session_id().clone(), metadata.clone());
+                Ok(PathBuf::from("mock"))
+            }
+            fn remove_session_if_exists(&self, session_id: &SessionId) -> CoreResult<bool> {
+                Ok(self
+                    .slots
+                    .lock()
+                    .map_err(|_| CoreError::RuntimeDirectory("poisoned".to_owned()))?
+                    .remove(session_id)
+                    .is_some())
+            }
+            fn remove_session_if_identity_matches(
+                &self,
+                session_id: &SessionId,
+                expected_owner: ProcessIdentity,
+            ) -> CoreResult<bool> {
+                let mut g = self
+                    .slots
+                    .lock()
+                    .map_err(|_| CoreError::RuntimeDirectory("poisoned".to_owned()))?;
+                if matches!(g.get(session_id), Some(m) if m.dpissoff_identity() == expected_owner) {
+                    g.remove(session_id);
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            fn remove_verified_corrupt_session(&self, _session_id: &SessionId) -> CoreResult<bool> {
+                Ok(false)
+            }
+            fn prune_orphaned_temp_files(&self, _min_age: Duration) -> CoreResult<usize> {
+                Ok(0)
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct TestInspector {
+            states: Arc<Mutex<BTreeMap<u32, ProcessVerification>>>,
+        }
+        struct TestHandle;
+        impl SignallableProcess for TestHandle {
+            fn send_signal(&self, _signal: ProcessSignal) -> Result<(), SignalError> {
+                Ok(())
+            }
+        }
+        impl ProcessInspector for TestInspector {
+            type Handle = TestHandle;
+            fn open_verified(&self, identity: ProcessIdentity) -> ProcessOpenOutcome<Self::Handle> {
+                let state = self
+                    .states
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&identity.pid()).copied())
+                    .unwrap_or(ProcessVerification::Exited);
+                match state {
+                    ProcessVerification::Alive => ProcessOpenOutcome::Alive(TestHandle),
+                    ProcessVerification::Exited => ProcessOpenOutcome::Exited,
+                    ProcessVerification::Zombie => ProcessOpenOutcome::Zombie,
+                    ProcessVerification::PidReused {
+                        observed_start_time_ticks,
+                    } => ProcessOpenOutcome::PidReused {
+                        observed_start_time_ticks,
+                    },
+                    ProcessVerification::Unverifiable => ProcessOpenOutcome::Unverifiable,
+                }
+            }
+        }
+
+        let sid1 = SessionId::parse("aaaa1111")?;
+        let owner1 = ProcessIdentity::try_new(8101, 81001)?;
+        let app1 = ProcessIdentity::try_new(8102, 81002)?;
+        let meta1 = SessionMetadata::try_new(RawSessionMetadata {
+            version: CONFIG_SCHEMA_VERSION,
+            scope_unit: format!("dpissoff-discord-{sid1}.scope"),
+            session_id: sid1.clone(),
+            profile_name: "discord".to_owned(),
+            dpissoff_pid: owner1.pid(),
+            dpissoff_start_time_ticks: owner1.start_time_ticks(),
+            app_pid: app1.pid(),
+            app_start_time_ticks: app1.start_time_ticks(),
+            listen_v4: Some(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::LOCALHOST,
+                40001,
+            )),
+            listen_v6: None,
+            started_at_unix: 1_700_000_000,
+        })?;
+        let storage = Arc::new(TestStorage::default());
+        storage.update_session(&meta1)?;
+        let inspector = TestInspector::default();
+        if let Ok(mut g) = inspector.states.lock() {
+            g.insert(owner1.pid(), ProcessVerification::Alive);
+            g.insert(app1.pid(), ProcessVerification::Alive);
+        }
+
+        // Case 1: stop_scope stops the systemd scope AND supervisor removes metadata + exits concurrently.
+        let res_raced = execute_stop_with_storage_and_scope(
+            Arc::clone(&storage),
+            inspector.clone(),
+            &StopTarget::Session(sid1.clone()),
+            false,
+            |meta| {
+                let _ = storage.remove_session_if_identity_matches(
+                    meta.session_id(),
+                    meta.dpissoff_identity(),
+                );
+                if let Ok(mut g) = inspector.states.lock() {
+                    g.insert(meta.app_identity().pid(), ProcessVerification::Exited);
+                    g.insert(meta.dpissoff_identity().pid(), ProcessVerification::Exited);
+                }
+                ScopeStopResult::StoppedCleanly
+            },
+        );
+        assert_eq!(res_raced.exit_code, ExitCode::Success);
+        assert!(res_raced.stdout.contains("terminated_gracefully"));
+
+        // Case 2: scope remains populated after stop_systemd_scope -> fails closed (RuntimeError).
+        let sid2 = SessionId::parse("bbbb2222")?;
+        let owner2 = ProcessIdentity::try_new(8201, 82001)?;
+        let app2 = ProcessIdentity::try_new(8202, 82002)?;
+        let meta2 = SessionMetadata::try_new(RawSessionMetadata {
+            version: CONFIG_SCHEMA_VERSION,
+            scope_unit: format!("dpissoff-discord-{sid2}.scope"),
+            session_id: sid2.clone(),
+            profile_name: "discord".to_owned(),
+            dpissoff_pid: owner2.pid(),
+            dpissoff_start_time_ticks: owner2.start_time_ticks(),
+            app_pid: app2.pid(),
+            app_start_time_ticks: app2.start_time_ticks(),
+            listen_v4: Some(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::LOCALHOST,
+                40002,
+            )),
+            listen_v6: None,
+            started_at_unix: 1_700_000_000,
+        })?;
+        storage.update_session(&meta2)?;
+        let res_populated = execute_stop_with_storage_and_scope(
+            Arc::clone(&storage),
+            inspector,
+            &StopTarget::Session(sid2),
+            false,
+            |_| ScopeStopResult::FailedPopulated,
+        );
+        assert_eq!(res_populated.exit_code, ExitCode::RuntimeError);
+        assert!(res_populated.stderr.contains("unverifiable"));
+
         Ok(())
     }
 }

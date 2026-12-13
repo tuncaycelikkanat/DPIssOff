@@ -301,10 +301,13 @@ where
         grace_timeout: Duration,
         escalate_sigkill: bool,
     ) -> CoreResult<TerminateOutcome> {
+        let mut observed_distinct_owner: Option<ProcessIdentity> = None;
+        let mut app_terminated = false;
         if let Ok(Some(meta)) = self.storage.read_session_if_exists(session_id) {
             let owner_id = meta.dpissoff_identity();
             let app_id = meta.app_identity();
             if app_id != owner_id {
+                observed_distinct_owner = Some(owner_id);
                 match self.inspector.open_verified(app_id) {
                     ProcessOpenOutcome::Alive(app_handle) => {
                         if !self.terminate_verified_handle(
@@ -315,6 +318,7 @@ where
                         ) {
                             return Ok(TerminateOutcome::Unverifiable);
                         }
+                        app_terminated = true;
                     }
                     ProcessOpenOutcome::Unverifiable => {
                         return Ok(TerminateOutcome::Unverifiable);
@@ -325,7 +329,61 @@ where
                 }
             }
         }
-        self.terminate_session(session_id, grace_timeout, escalate_sigkill)
+        let outcome = self.terminate_session(session_id, grace_timeout, escalate_sigkill)?;
+        if outcome == TerminateOutcome::NotFound {
+            if let Some(owner_id) = observed_distinct_owner {
+                return Ok(self.finalize_vanished_session_owner(
+                    owner_id,
+                    grace_timeout,
+                    escalate_sigkill,
+                    app_terminated,
+                ));
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Confirms that a snapshotted session owner (`dpissoff run` supervisor) exited cleanly—or
+    /// terminates it via verified handle if still alive—when stopping its scope/app caused
+    /// the supervisor to remove `<session-id>.json` concurrently.
+    pub fn finalize_vanished_session_owner(
+        &self,
+        owner_id: ProcessIdentity,
+        grace_timeout: Duration,
+        escalate_sigkill: bool,
+        terminated_target: bool,
+    ) -> TerminateOutcome {
+        if self.wait_until_not_alive(owner_id, grace_timeout) {
+            return if terminated_target {
+                TerminateOutcome::TerminatedGracefully
+            } else {
+                TerminateOutcome::AlreadyStalePruned(StaleReason::OwnerExited)
+            };
+        }
+        match self.inspector.open_verified(owner_id) {
+            ProcessOpenOutcome::Alive(owner_handle) => {
+                if self.terminate_verified_handle(
+                    owner_id,
+                    &owner_handle,
+                    grace_timeout,
+                    escalate_sigkill,
+                ) {
+                    TerminateOutcome::TerminatedGracefully
+                } else {
+                    TerminateOutcome::Unverifiable
+                }
+            }
+            ProcessOpenOutcome::Exited
+            | ProcessOpenOutcome::Zombie
+            | ProcessOpenOutcome::PidReused { .. } => {
+                if terminated_target {
+                    TerminateOutcome::TerminatedGracefully
+                } else {
+                    TerminateOutcome::AlreadyStalePruned(StaleReason::OwnerExited)
+                }
+            }
+            ProcessOpenOutcome::Unverifiable => TerminateOutcome::Unverifiable,
+        }
     }
 
     fn terminate_verified_handle(
@@ -1286,7 +1344,10 @@ mod tests {
                 exit_on_kill: false,
             },
         )?;
-        let mgr3 = SessionManager::new(Arc::clone(&storage), ArcMockInspector(Arc::clone(&mock_proc3)));
+        let mgr3 = SessionManager::new(
+            Arc::clone(&storage),
+            ArcMockInspector(Arc::clone(&mock_proc3)),
+        );
         assert_eq!(
             mgr3.terminate_session_with_app(
                 distinct_fail.session_id(),
@@ -1321,6 +1382,147 @@ mod tests {
             storage
                 .read_session_if_exists(distinct_fail.session_id())?
                 .is_none()
+        );
+
+        // Racing storage simulating live supervisor removing metadata right after `app_id` dies.
+        struct RacingStorage {
+            inner: Arc<MockStorage>,
+            proc: Arc<MockInspector>,
+            race_sid: SessionId,
+            race_owner: ProcessIdentity,
+            reads: AtomicUsize,
+        }
+        impl SessionStorage for RacingStorage {
+            fn list_session_ids(&self) -> CoreResult<Vec<SessionId>> {
+                self.inner.list_session_ids()
+            }
+            fn read_session_if_exists(
+                &self,
+                session_id: &SessionId,
+            ) -> CoreResult<Option<SessionMetadata>> {
+                let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                if session_id == &self.race_sid && n == 1 {
+                    let _ = self
+                        .inner
+                        .remove_session_if_identity_matches(session_id, self.race_owner);
+                    let _ = self.proc.set_state(
+                        self.race_owner,
+                        MockProcState {
+                            verification: ProcessVerification::Exited,
+                            exit_on_term: true,
+                            exit_on_kill: true,
+                        },
+                    );
+                }
+                self.inner.read_session_if_exists(session_id)
+            }
+            fn update_session(&self, metadata: &SessionMetadata) -> CoreResult<PathBuf> {
+                self.inner.update_session(metadata)
+            }
+            fn remove_session_if_exists(&self, session_id: &SessionId) -> CoreResult<bool> {
+                self.inner.remove_session_if_exists(session_id)
+            }
+            fn remove_session_if_identity_matches(
+                &self,
+                session_id: &SessionId,
+                expected_owner: ProcessIdentity,
+            ) -> CoreResult<bool> {
+                self.inner
+                    .remove_session_if_identity_matches(session_id, expected_owner)
+            }
+            fn remove_verified_corrupt_session(&self, session_id: &SessionId) -> CoreResult<bool> {
+                self.inner.remove_verified_corrupt_session(session_id)
+            }
+            fn prune_orphaned_temp_files(&self, min_age: Duration) -> CoreResult<usize> {
+                self.inner.prune_orphaned_temp_files(min_age)
+            }
+        }
+
+        let raced_meta = sample_meta("11223344", 601, 6001, 602, 6002)?;
+        storage.insert_valid(raced_meta.clone())?;
+        let mock_proc4 = Arc::new(MockInspector::new());
+        mock_proc4.set_state(
+            raced_meta.dpissoff_identity(),
+            MockProcState {
+                verification: ProcessVerification::Alive,
+                exit_on_term: true,
+                exit_on_kill: true,
+            },
+        )?;
+        mock_proc4.set_state(
+            raced_meta.app_identity(),
+            MockProcState {
+                verification: ProcessVerification::Alive,
+                exit_on_term: true,
+                exit_on_kill: true,
+            },
+        )?;
+        let raced_storage = Arc::new(RacingStorage {
+            inner: Arc::clone(&storage),
+            proc: Arc::clone(&mock_proc4),
+            race_sid: raced_meta.session_id().clone(),
+            race_owner: raced_meta.dpissoff_identity(),
+            reads: AtomicUsize::new(0),
+        });
+        let mgr4 = SessionManager::new(raced_storage, ArcMockInspector(Arc::clone(&mock_proc4)));
+        assert_eq!(
+            mgr4.terminate_session_with_app(
+                raced_meta.session_id(),
+                Duration::from_millis(20),
+                true
+            )?,
+            TerminateOutcome::TerminatedGracefully
+        );
+
+        // `finalize_vanished_session_owner` handles live, refusing, and unverifiable owners.
+        let live_owner = ProcessIdentity::try_new(701, 7001)?;
+        mock_proc4.set_state(
+            live_owner,
+            MockProcState {
+                verification: ProcessVerification::Alive,
+                exit_on_term: true,
+                exit_on_kill: true,
+            },
+        )?;
+        assert_eq!(
+            mgr4.finalize_vanished_session_owner(
+                live_owner,
+                Duration::from_millis(10),
+                true,
+                false
+            ),
+            TerminateOutcome::TerminatedGracefully
+        );
+        let stubborn_owner = ProcessIdentity::try_new(702, 7002)?;
+        mock_proc4.set_state(
+            stubborn_owner,
+            MockProcState {
+                verification: ProcessVerification::Alive,
+                exit_on_term: false,
+                exit_on_kill: false,
+            },
+        )?;
+        assert_eq!(
+            mgr4.finalize_vanished_session_owner(
+                stubborn_owner,
+                Duration::from_millis(10),
+                true,
+                true
+            ),
+            TerminateOutcome::Unverifiable
+        );
+        let unv_owner = ProcessIdentity::try_new(703, 7003)?;
+        mock_proc4.set_state(
+            unv_owner,
+            MockProcState {
+                verification: ProcessVerification::Unverifiable,
+                exit_on_term: false,
+                exit_on_kill: false,
+            },
+        )?;
+        assert_eq!(
+            mgr4.finalize_vanished_session_owner(unv_owner, Duration::from_millis(10), true, true),
+            TerminateOutcome::Unverifiable
         );
 
         Ok(())

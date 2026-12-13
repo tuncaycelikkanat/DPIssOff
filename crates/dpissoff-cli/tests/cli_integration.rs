@@ -129,14 +129,19 @@ fn non_utf8_argument_is_rejected_safely() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn unimplemented_subcommands_fail_honestly_on_stderr() -> Result<(), Box<dyn Error>> {
-    let out = run_cli(["run", "demo", "--detach"])?;
-    assert_eq!(out.status.code(), Some(1));
+fn run_detach_validates_environment_and_discord_profile_validates_cleanly()
+-> Result<(), Box<dyn Error>> {
+    let out = run_cli(["run", "missing-profile", "--detach"])?;
+    assert_ne!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty());
 
-    let stderr = String::from_utf8(out.stderr)?;
-    assert!(stderr.contains("not implemented"));
-    assert!(stderr.contains("run --detach"));
+    let discord_toml =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packaging/profiles/discord.toml");
+    let out_discord = run_cli(["profile", "validate", &discord_toml.to_string_lossy()])?;
+    assert_eq!(out_discord.status.code(), Some(0));
+    let stdout = String::from_utf8(out_discord.stdout)?;
+    assert!(stdout.contains("profile 'discord' valid"));
+    assert!(stdout.contains("kind=chromium"));
     Ok(())
 }
 

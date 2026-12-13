@@ -9,6 +9,7 @@ pub mod log;
 pub mod profile_store;
 pub mod proxy;
 pub mod resolver;
+pub mod runner;
 pub mod runtime;
 pub mod session;
 pub mod sys;
