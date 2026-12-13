@@ -4,6 +4,7 @@
 pub mod cli;
 pub mod doctor;
 pub mod executor;
+pub mod launcher;
 pub mod log;
 pub mod profile_store;
 pub mod proxy;
