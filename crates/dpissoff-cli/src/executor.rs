@@ -1,16 +1,15 @@
-//! Bounded, fail-safe bidirectional pass-through TCP relay engine
-//! (`docs/REPOSITORY_STRUCTURE.md` §4, `REQ-V2-S06`).
+//! Bounded, fail-safe bidirectional TCP relay and desync execution engine
+//! (`docs/REPOSITORY_STRUCTURE.md` §4, `ADR-V2-004`, `REQ-V2-F07`, `REQ-V2-S06`).
 //!
 //! Coordinates:
 //! - Bounded upstream TCP connection setup (`upstream_connect_timeout_ms`, `TCP_NODELAY`),
-//! - Byte-for-byte bidirectional forwarding preserving pipelined initial application bytes,
+//! - Bounded `16 KiB` initial payload peek with `initial_peek_timeout` and immediate
+//!   server-speaks-first pass-through,
+//! - Profile strategy segmentation (`tlsrec` / `split` write plans) with fail-open fallback
+//!   and explicit peek buffer `drop()` before long-lived relay,
 //! - Bounded copy buffers (`PEEK_BUFFER_BYTES = 16 KiB` default) with natural TCP backpressure,
 //! - True TCP half-close propagation (`AsyncWriteExt::shutdown`) and bounded `half_close_timeout`
 //!   / `idle_timeout` enforcement to prevent FD leaks.
-//!
-//! **Implementation status:** Pass-through TCP relay only. Profile strategy segmentation
-//! (`tlsrec` / `split` write execution) remains explicitly **PENDING** (`M4` follow-up) and is
-//! not performed here.
 
 use std::error::Error;
 use std::fmt;
@@ -23,11 +22,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
+use dpissoff_core::protocol::ParseStatus;
 use dpissoff_core::resource::{
-    DEFAULT_HALF_CLOSE_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS,
-    PEEK_BUFFER_BYTES, TimeoutBudget,
+    DEFAULT_HALF_CLOSE_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_INITIAL_PEEK_TIMEOUT_MS,
+    DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS, PEEK_BUFFER_BYTES, TimeoutBudget,
 };
 use dpissoff_core::socks5::Socks5ReplyCode;
+use dpissoff_core::strategy::{StrategyPolicy, WritePlan};
+use dpissoff_core::tls::{TLS_CONTENT_TYPE_HANDSHAKE, parse_client_hello};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
@@ -46,6 +48,8 @@ pub const DEFAULT_RELAY_BUFFER_BYTES: usize = PEEK_BUFFER_BYTES;
 pub struct RelayConfig {
     /// Upstream TCP connect timeout (`upstream_connect_timeout_ms`).
     pub connect_timeout: Duration,
+    /// Initial payload peek / server-speaks-first timeout (`initial_peek_timeout_ms`).
+    pub initial_peek_timeout: Duration,
     /// Drain timeout after the first direction closes cleanly (`half_close_timeout_ms`).
     pub half_close_timeout: Duration,
     /// Inactivity timeout when neither direction transfers bytes (`idle_timeout_ms`).
@@ -58,6 +62,7 @@ impl Default for RelayConfig {
     fn default() -> Self {
         Self {
             connect_timeout: Duration::from_millis(DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS),
+            initial_peek_timeout: Duration::from_millis(DEFAULT_INITIAL_PEEK_TIMEOUT_MS),
             half_close_timeout: Duration::from_millis(DEFAULT_HALF_CLOSE_TIMEOUT_MS),
             idle_timeout: Duration::from_millis(DEFAULT_IDLE_TIMEOUT_MS),
             buffer_bytes: DEFAULT_RELAY_BUFFER_BYTES,
@@ -71,6 +76,7 @@ impl RelayConfig {
     pub const fn from_timeout_budget(timeouts: &TimeoutBudget) -> Self {
         Self {
             connect_timeout: Duration::from_millis(timeouts.upstream_connect_ms()),
+            initial_peek_timeout: Duration::from_millis(timeouts.initial_peek_ms()),
             half_close_timeout: Duration::from_millis(timeouts.half_close_ms()),
             idle_timeout: Duration::from_millis(timeouts.idle_ms()),
             buffer_bytes: DEFAULT_RELAY_BUFFER_BYTES,
@@ -320,6 +326,196 @@ where
     }
 }
 
+/// Peeks the initial outbound payload up to [`PEEK_BUFFER_BYTES`] (`16 KiB`) while racing
+/// upstream for server-speaks-first banners, applies any matched [`StrategyPolicy`] segmentation
+/// (`tlsrec` / `split`) with fail-open fallback, drops the peek buffer, and transitions to
+/// [`relay_bidirectional`].
+pub async fn relay_with_strategy<C, U>(
+    mut client: C,
+    mut upstream: U,
+    initial_client_bytes: &[u8],
+    policy: Option<&StrategyPolicy>,
+    destination_port: u16,
+    fallback_host: Option<&str>,
+    config: RelayConfig,
+) -> RelayStats
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some(policy) = policy else {
+        return relay_bidirectional(client, upstream, initial_client_bytes, config).await;
+    };
+    if policy.strategies().is_empty()
+        || destination_port == 0
+        || policy
+            .target_ports()
+            .binary_search(&destination_port)
+            .is_err()
+        || initial_client_bytes.len() > PEEK_BUFFER_BYTES
+    {
+        return relay_bidirectional(client, upstream, initial_client_bytes, config).await;
+    }
+
+    let mut peek_buf = Vec::with_capacity(initial_client_bytes.len().min(PEEK_BUFFER_BYTES));
+    peek_buf.extend_from_slice(initial_client_bytes);
+    let deadline = Instant::now() + config.initial_peek_timeout;
+
+    if peek_buf.is_empty() {
+        enum PeekRaceOutcome {
+            Client(std::io::Result<usize>),
+            Upstream(std::io::Result<usize>),
+            Timeout,
+        }
+
+        let mut c_tmp = vec![0_u8; PEEK_BUFFER_BYTES];
+        let mut u_tmp = vec![0_u8; 4096];
+
+        let outcome = {
+            let mut client_fut = pin!(client.read(&mut c_tmp));
+            let mut upstream_fut = pin!(upstream.read(&mut u_tmp));
+            let mut sleep_fut = pin!(tokio::time::sleep_until(deadline));
+            poll_fn(|cx| {
+                if let Poll::Ready(res) = upstream_fut.as_mut().poll(cx) {
+                    return Poll::Ready(PeekRaceOutcome::Upstream(res));
+                }
+                if let Poll::Ready(res) = client_fut.as_mut().poll(cx) {
+                    return Poll::Ready(PeekRaceOutcome::Client(res));
+                }
+                if sleep_fut.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(PeekRaceOutcome::Timeout);
+                }
+                Poll::Pending
+            })
+            .await
+        };
+
+        match outcome {
+            PeekRaceOutcome::Upstream(Ok(0) | Err(_))
+            | PeekRaceOutcome::Timeout
+            | PeekRaceOutcome::Client(Ok(0) | Err(_)) => {
+                drop(peek_buf);
+                drop(c_tmp);
+                drop(u_tmp);
+                return relay_bidirectional(client, upstream, &[], config).await;
+            }
+            PeekRaceOutcome::Upstream(Ok(n)) => {
+                drop(peek_buf);
+                drop(c_tmp);
+                let u2c_bytes = AtomicU64::new(0);
+                let progress_seq = AtomicU64::new(0);
+                let res = tokio::time::timeout(
+                    config.idle_timeout,
+                    write_all_counted(&mut client, &u_tmp[..n], &u2c_bytes, &progress_seq),
+                )
+                .await;
+                drop(u_tmp);
+                match res {
+                    Ok(Ok(())) => {
+                        let initial_u2c = u2c_bytes.load(Ordering::Acquire);
+                        let mut stats = relay_bidirectional(client, upstream, &[], config).await;
+                        stats.upstream_to_client_bytes =
+                            stats.upstream_to_client_bytes.saturating_add(initial_u2c);
+                        return stats;
+                    }
+                    Ok(Err(())) => {
+                        return RelayStats {
+                            client_to_upstream_bytes: 0,
+                            upstream_to_client_bytes: u2c_bytes.load(Ordering::Acquire),
+                            termination: RelayTermination::IoError,
+                        };
+                    }
+                    Err(_) => {
+                        return RelayStats {
+                            client_to_upstream_bytes: 0,
+                            upstream_to_client_bytes: u2c_bytes.load(Ordering::Acquire),
+                            termination: RelayTermination::IdleTimeout,
+                        };
+                    }
+                }
+            }
+            PeekRaceOutcome::Client(Ok(n)) => {
+                peek_buf.extend_from_slice(&c_tmp[..n]);
+            }
+        }
+    }
+
+    if peek_buf.first() == Some(&TLS_CONTENT_TYPE_HANDSHAKE)
+        && matches!(
+            parse_client_hello(&peek_buf),
+            Ok(ParseStatus::Incomplete { .. })
+        )
+    {
+        let mut tmp = vec![0_u8; PEEK_BUFFER_BYTES];
+        while peek_buf.len() < PEEK_BUFFER_BYTES {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let remaining_cap = PEEK_BUFFER_BYTES.saturating_sub(peek_buf.len());
+            match tokio::time::timeout_at(deadline, client.read(&mut tmp[..remaining_cap])).await {
+                Ok(Ok(n)) if n > 0 => {
+                    peek_buf.extend_from_slice(&tmp[..n]);
+                    if !matches!(
+                        parse_client_hello(&peek_buf),
+                        Ok(ParseStatus::Incomplete { .. })
+                    ) {
+                        break;
+                    }
+                }
+                Ok(Ok(_)) | Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    }
+
+    let plan = policy.plan_initial_payload(&peek_buf, destination_port, fallback_host);
+    let c2u_bytes = AtomicU64::new(0);
+    let progress_seq = AtomicU64::new(0);
+
+    let write_res = tokio::time::timeout(config.idle_timeout, async {
+        match &plan {
+            WritePlan::Segmented { chunks, .. } => {
+                for chunk in chunks {
+                    write_all_counted(&mut upstream, chunk, &c2u_bytes, &progress_seq).await?;
+                    if upstream.flush().await.is_err() {
+                        return Err(());
+                    }
+                }
+            }
+            WritePlan::PassThrough { .. } => {
+                write_all_counted(&mut upstream, &peek_buf, &c2u_bytes, &progress_seq).await?;
+                if upstream.flush().await.is_err() {
+                    return Err(());
+                }
+            }
+        }
+        Ok::<(), ()>(())
+    })
+    .await;
+
+    drop(plan);
+    drop(peek_buf);
+
+    match write_res {
+        Ok(Ok(())) => {
+            let initial_c2u = c2u_bytes.load(Ordering::Acquire);
+            let mut stats = relay_bidirectional(client, upstream, &[], config).await;
+            stats.client_to_upstream_bytes =
+                stats.client_to_upstream_bytes.saturating_add(initial_c2u);
+            stats
+        }
+        Ok(Err(())) => RelayStats {
+            client_to_upstream_bytes: c2u_bytes.load(Ordering::Acquire),
+            upstream_to_client_bytes: 0,
+            termination: RelayTermination::IoError,
+        },
+        Err(_) => RelayStats {
+            client_to_upstream_bytes: c2u_bytes.load(Ordering::Acquire),
+            upstream_to_client_bytes: 0,
+            termination: RelayTermination::IdleTimeout,
+        },
+    }
+}
+
 async fn write_all_counted<W>(
     writer: &mut W,
     data: &[u8],
@@ -466,6 +662,7 @@ mod tests {
                 half_close_timeout: Duration::from_millis(40),
                 idle_timeout: Duration::from_secs(5),
                 buffer_bytes: 1024,
+                ..RelayConfig::default()
             };
             client_app.write_all(b"ping").await?;
             client_app.shutdown().await?;
@@ -481,6 +678,7 @@ mod tests {
                 half_close_timeout: Duration::from_secs(5),
                 idle_timeout: Duration::from_millis(40),
                 buffer_bytes: 1024,
+                ..RelayConfig::default()
             };
             let idle_stats =
                 relay_bidirectional(client_proxy_2, upstream_proxy_2, &[], idle_cfg).await;
@@ -594,6 +792,7 @@ mod tests {
                 half_close_timeout: Duration::from_secs(1),
                 idle_timeout: Duration::from_secs(1),
                 buffer_bytes: 1024,
+                ..RelayConfig::default()
             };
 
             // 1. Initial pipelined bytes partially accepted (3 of 10), then BrokenPipe.
@@ -645,6 +844,7 @@ mod tests {
                 half_close_timeout: Duration::from_secs(30),
                 idle_timeout: Duration::from_millis(35),
                 buffer_bytes: 1024,
+                ..RelayConfig::default()
             };
             let start = Instant::now();
             let bounded_stats =

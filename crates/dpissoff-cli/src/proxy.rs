@@ -6,12 +6,10 @@
 //! - `RLIMIT_NOFILE`-reconciled connection and pending-handshake RAII permit quotas,
 //! - Fail-closed cross-user peer UID verification before any SOCKS5 bytes are sent,
 //! - Bounded SOCKS5 greeting/request framing (`<= 257` / `<= 262` bytes), handshake timeout,
-//!   SSRF-validated target resolution, and graceful shutdown draining active tasks.
+//!   SSRF-validated target resolution, bidirectional TCP relay, optional `StrategyPolicy`
+//!   desync execution, and graceful shutdown draining active tasks.
 //!
-//! **Implementation status:** Bidirectional relay and desync execution (`executor.rs`) are
-//! **not** wired yet; validated upstream targets reply honestly with RFC 1928 `0x01`
-//! (`GeneralFailure`) without opening external connections. Multi-user cross-UID enforcement
-//! remains subject to the mandatory Alpha gate `TEST-V2-S02-VM`.
+//! Multi-user cross-UID enforcement remains subject to the mandatory Alpha gate `TEST-V2-S02-VM`.
 
 use std::error::Error;
 use std::fmt;
@@ -29,15 +27,16 @@ use dpissoff_core::resource::{
 };
 use dpissoff_core::socks5::{
     AUTH_METHOD_NO_ACCEPTABLE, MAX_SOCKS5_GREETING_BYTES, MAX_SOCKS5_REQUEST_BYTES, SOCKS5_VERSION,
-    Socks5ReplyCode, parse_greeting, parse_request,
+    Socks5ReplyCode, Socks5TargetAddr, parse_greeting, parse_request,
 };
+use dpissoff_core::strategy::StrategyPolicy;
 use rustix::process::{Resource, getrlimit};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::executor::{RelayConfig, UpstreamConnector, relay_bidirectional};
+use crate::executor::{RelayConfig, UpstreamConnector, relay_with_strategy};
 use crate::resolver::{BoundedResolver, DnsLookupBackend, ResolverError};
 use crate::sys::sock_diag::{LocalPeerAuthorizer, PeerUidProvider};
 use crate::sys::sockopt::configure_relay_socket;
@@ -407,6 +406,16 @@ impl<P: PeerUidProvider, B: DnsLookupBackend> ProxyAdmissionController<P, B> {
     /// Evaluates a bounded SOCKS5 request slice (`<= MAX_SOCKS5_REQUEST_BYTES`) and executes
     /// pre-DNS, bounded DNS, and post-DNS SSRF validation before upstream connection setup.
     pub async fn evaluate_socks5_request(&self, raw: &[u8]) -> Result<SocketAddr, ProxyError> {
+        let (addr, _) = self.evaluate_socks5_request_with_host(raw).await?;
+        Ok(addr)
+    }
+
+    /// Evaluates a bounded SOCKS5 request slice (`<= MAX_SOCKS5_REQUEST_BYTES`) and returns both
+    /// the SSRF-validated upstream socket address and any requested SOCKS5 domain hostname.
+    pub async fn evaluate_socks5_request_with_host(
+        &self,
+        raw: &[u8],
+    ) -> Result<(SocketAddr, Option<String>), ProxyError> {
         let req = match parse_request(raw) {
             Ok(ParseStatus::Complete { value, .. }) => value,
             Err(ProtocolError::Unsupported {
@@ -422,10 +431,16 @@ impl<P: PeerUidProvider, B: DnsLookupBackend> ProxyAdmissionController<P, B> {
                 return Err(ProxyError::ProtocolRejected);
             }
         };
-        self.resolver
+        let requested_host = match req.addr() {
+            Socks5TargetAddr::Domain(domain) => Some(domain.clone()),
+            Socks5TargetAddr::Ipv4(_) | Socks5TargetAddr::Ipv6(_) => None,
+        };
+        let addr = self
+            .resolver
             .resolve_socks5_target(&req)
             .await
-            .map_err(ProxyError::ResolutionFailed)
+            .map_err(ProxyError::ResolutionFailed)?;
+        Ok((addr, requested_host))
     }
 }
 
@@ -480,10 +495,8 @@ where
 }
 
 /// Ephemeral loopback TCP proxy listener enforcing peer UID access control, bounded
-/// connection/handshake/DNS quotas, SOCKS5/SSRF validation, and graceful task shutdown.
-///
-/// Upstream relay (`executor.rs`) is not wired yet; validated requests close honestly with
-/// RFC 1928 `0x01` (`GeneralFailure`) without opening external connections.
+/// connection/handshake/DNS quotas, SOCKS5/SSRF validation, bidirectional relay with optional
+/// `StrategyPolicy` segmentation, and graceful task shutdown.
 pub struct LocalLoopbackProxy<P, B> {
     listener: TcpListener,
     local_addr: SocketAddr,
@@ -535,7 +548,7 @@ where
     where
         F: Future<Output = ()>,
     {
-        self.serve_internal::<NoRelayConnector, F>(None, Duration::ZERO, shutdown)
+        self.serve_internal::<NoRelayConnector, F>(None, None, Duration::ZERO, shutdown)
             .await
     }
 
@@ -553,13 +566,42 @@ where
         C: UpstreamConnector,
         F: Future<Output = ()>,
     {
-        self.serve_internal(Some((connector, relay_config)), shutdown_drain, shutdown)
-            .await
+        self.serve_internal(
+            Some((connector, relay_config)),
+            None,
+            shutdown_drain,
+            shutdown,
+        )
+        .await
+    }
+
+    /// Runs the bounded SOCKS5 `CONNECT` accept + strategy-aware TCP relay loop (`tlsrec` / `split`
+    /// with fail-open fallback) until `shutdown` resolves.
+    pub async fn serve_with_strategy_until<C, F>(
+        self,
+        connector: Arc<C>,
+        relay_config: RelayConfig,
+        strategy: Arc<StrategyPolicy>,
+        shutdown_drain: Duration,
+        shutdown: F,
+    ) -> Result<(), ProxyError>
+    where
+        C: UpstreamConnector,
+        F: Future<Output = ()>,
+    {
+        self.serve_internal(
+            Some((connector, relay_config)),
+            Some(strategy),
+            shutdown_drain,
+            shutdown,
+        )
+        .await
     }
 
     async fn serve_internal<C, F>(
         self,
         relay: Option<(Arc<C>, RelayConfig)>,
+        strategy: Option<Arc<StrategyPolicy>>,
         shutdown_drain: Duration,
         shutdown: F,
     ) -> Result<(), ProxyError>
@@ -608,7 +650,11 @@ where
                     };
                     let controller = Arc::clone(&self.controller);
                     let local_addr = self.local_addr;
-                    let task_relay = relay.as_ref().map(|(conn, cfg)| (Arc::clone(conn), *cfg));
+                    let relay_opts = relay.as_ref().map(|(conn, cfg)| RelayOptions {
+                        connector: Arc::clone(conn),
+                        config: *cfg,
+                        strategy: strategy.clone(),
+                    });
                     tasks.spawn(async move {
                         handle_socks5_connection(
                             stream,
@@ -617,7 +663,7 @@ where
                             controller,
                             conn_permit,
                             hs_permit,
-                            task_relay,
+                            relay_opts,
                         )
                         .await;
                     });
@@ -679,6 +725,12 @@ impl UpstreamConnector for NoRelayConnector {
     }
 }
 
+struct RelayOptions<C> {
+    connector: Arc<C>,
+    config: RelayConfig,
+    strategy: Option<Arc<StrategyPolicy>>,
+}
+
 async fn handle_socks5_connection<P, B, C>(
     mut stream: TcpStream,
     local_addr: SocketAddr,
@@ -686,7 +738,7 @@ async fn handle_socks5_connection<P, B, C>(
     controller: Arc<ProxyAdmissionController<P, B>>,
     _conn_permit: ConnectionPermit,
     hs_permit: HandshakePermit,
-    relay: Option<(Arc<C>, RelayConfig)>,
+    relay: Option<RelayOptions<C>>,
 ) where
     P: PeerUidProvider + Send + Sync + 'static,
     B: DnsLookupBackend + 'static,
@@ -783,8 +835,8 @@ async fn handle_socks5_connection<P, B, C>(
         };
 
         // Phase 3: Evaluate parsed SOCKS5 request + SSRF/DNS policy.
-        let verified_target = match controller
-            .evaluate_socks5_request(&req_buf[..req_consumed])
+        let (verified_target, requested_host) = match controller
+            .evaluate_socks5_request_with_host(&req_buf[..req_consumed])
             .await
         {
             Ok(target) => target,
@@ -808,16 +860,21 @@ async fn handle_socks5_connection<P, B, C>(
         }
 
         let pipelined_app = req_buf[req_consumed..req_len].to_vec();
-        Some((verified_target, pipelined_app))
+        Some((verified_target, requested_host, pipelined_app))
     })
     .await;
 
-    let Ok(Some((verified_target, pipelined_app))) = parsed_request else {
+    let Ok(Some((verified_target, requested_host, pipelined_app))) = parsed_request else {
         drop(hs_permit);
         return;
     };
 
-    let Some((connector, relay_cfg)) = relay else {
+    let Some(RelayOptions {
+        connector,
+        config: relay_cfg,
+        strategy,
+    }) = relay
+    else {
         drop(hs_permit);
         return;
     };
@@ -853,7 +910,16 @@ async fn handle_socks5_connection<P, B, C>(
     drop(hs_permit);
 
     if reply_sent {
-        let _stats = relay_bidirectional(stream, upstream, &pipelined_app, relay_cfg).await;
+        let _stats = relay_with_strategy(
+            stream,
+            upstream,
+            &pipelined_app,
+            strategy.as_deref(),
+            verified_target.port(),
+            requested_host.as_deref(),
+            relay_cfg,
+        )
+        .await;
     }
 }
 

@@ -341,6 +341,7 @@ fn tcp_relay_half_close_eof_and_half_close_timeout() -> Result<(), Box<dyn Error
             half_close_timeout: Duration::from_millis(60),
             idle_timeout: Duration::from_secs(5),
             buffer_bytes: 4096,
+            ..RelayConfig::default()
         };
         let proxy_task = tokio::spawn(async move {
             proxy
@@ -431,6 +432,7 @@ fn tcp_relay_idle_timeout_connect_errors_and_cancellation() -> Result<(), Box<dy
                             half_close_timeout: Duration::from_secs(1),
                             idle_timeout: Duration::from_secs(1),
                             buffer_bytes: 4096,
+                            ..RelayConfig::default()
                         },
                         Duration::from_millis(100),
                         async {
@@ -489,6 +491,7 @@ fn tcp_relay_idle_timeout_connect_errors_and_cancellation() -> Result<(), Box<dy
                         half_close_timeout: Duration::from_secs(1),
                         idle_timeout: Duration::from_millis(60),
                         buffer_bytes: 4096,
+                        ..RelayConfig::default()
                     },
                     Duration::from_millis(100),
                     async {
@@ -782,6 +785,7 @@ fn upstream_connect_timeout_exceeds_socks5_handshake_timeout_and_replies_honestl
                         half_close_timeout: Duration::from_secs(1),
                         idle_timeout: Duration::from_secs(1),
                         buffer_bytes: 4096,
+                        ..RelayConfig::default()
                     },
                     Duration::from_millis(200),
                     async {
@@ -831,6 +835,7 @@ fn upstream_connect_timeout_exceeds_socks5_handshake_timeout_and_replies_honestl
                         half_close_timeout: Duration::from_secs(1),
                         idle_timeout: Duration::from_secs(1),
                         buffer_bytes: 4096,
+                        ..RelayConfig::default()
                     },
                     Duration::from_millis(200),
                     async {
