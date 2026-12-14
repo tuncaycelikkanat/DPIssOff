@@ -200,25 +200,51 @@ impl StrategyPolicy {
         destination_port: u16,
         fallback_host: Option<&str>,
     ) -> WritePlan {
+        self.plan_initial_payload_at(payload, destination_port, fallback_host, 0)
+            .0
+    }
+
+    /// Produces a deterministic write plan starting from `start_index % strategies.len()` and
+    /// returns the selected strategy index when [`WritePlan::Segmented`] is chosen.
+    #[must_use]
+    pub fn plan_initial_payload_at(
+        &self,
+        payload: &[u8],
+        destination_port: u16,
+        fallback_host: Option<&str>,
+        start_index: usize,
+    ) -> (WritePlan, Option<usize>) {
         if self.strategies.is_empty() {
-            return WritePlan::PassThrough {
-                reason: PassThroughReason::NoConfiguredStrategy,
-            };
+            return (
+                WritePlan::PassThrough {
+                    reason: PassThroughReason::NoConfiguredStrategy,
+                },
+                None,
+            );
         }
         if payload.is_empty() {
-            return WritePlan::PassThrough {
-                reason: PassThroughReason::EmptyPayload,
-            };
+            return (
+                WritePlan::PassThrough {
+                    reason: PassThroughReason::EmptyPayload,
+                },
+                None,
+            );
         }
         if payload.len() > PEEK_BUFFER_BYTES {
-            return WritePlan::PassThrough {
-                reason: PassThroughReason::PayloadExceedsPeekBuffer,
-            };
+            return (
+                WritePlan::PassThrough {
+                    reason: PassThroughReason::PayloadExceedsPeekBuffer,
+                },
+                None,
+            );
         }
         if !self.is_port_targeted(destination_port) {
-            return WritePlan::PassThrough {
-                reason: PassThroughReason::PortNotTargeted,
-            };
+            return (
+                WritePlan::PassThrough {
+                    reason: PassThroughReason::PortNotTargeted,
+                },
+                None,
+            );
         }
 
         let (tls_meta, has_ech, sni_span, parsed_host) = if let Ok(ParseStatus::Complete {
@@ -254,10 +280,14 @@ impl StrategyPolicy {
         };
 
         if let StrategyOutcome::PassThrough { reason } = self.evaluate(&ctx) {
-            return WritePlan::PassThrough { reason };
+            return (WritePlan::PassThrough { reason }, None);
         }
 
-        for &spec in &self.strategies {
+        let len = self.strategies.len();
+        let base = start_index % len;
+        for shift in 0..len {
+            let idx = (base + shift) % len;
+            let spec = self.strategies[idx];
             match spec {
                 StrategySpec::TlsRecord(pos) => {
                     if let Some((rec_ver, rec_payload_len, tls_consumed)) = tls_meta {
@@ -269,21 +299,24 @@ impl StrategyPolicy {
                             sni_span,
                             pos,
                         ) {
-                            return WritePlan::Segmented { spec, chunks };
+                            return (WritePlan::Segmented { spec, chunks }, Some(idx));
                         }
                     }
                 }
                 StrategySpec::Split(pos) => {
                     if let Some(chunks) = build_split_chunks(payload, sni_span, pos) {
-                        return WritePlan::Segmented { spec, chunks };
+                        return (WritePlan::Segmented { spec, chunks }, Some(idx));
                     }
                 }
             }
         }
 
-        WritePlan::PassThrough {
-            reason: PassThroughReason::ParserFailOpen,
-        }
+        (
+            WritePlan::PassThrough {
+                reason: PassThroughReason::ParserFailOpen,
+            },
+            None,
+        )
     }
 }
 
@@ -795,6 +828,38 @@ ports = [443, 80]
                 reason: PassThroughReason::ParserFailOpen,
             }
         );
+
+        // `plan_initial_payload_at` rotates cleanly across configured strategies.
+        let ch = build_synthetic_client_hello(Some("example.com"), false);
+        let rotating = StrategyPolicy::new(
+            DomainMatcher::from_profile(&profile),
+            vec![443],
+            vec![
+                StrategySpec::TlsRecord(SplitPosition::Sni),
+                StrategySpec::Split(SplitPosition::Sni),
+            ],
+        );
+        let (p0, idx0) = rotating.plan_initial_payload_at(&ch, 443, Some("example.com"), 0);
+        assert_eq!(idx0, Some(0));
+        assert!(matches!(
+            p0,
+            WritePlan::Segmented {
+                spec: StrategySpec::TlsRecord(SplitPosition::Sni),
+                ..
+            }
+        ));
+        let (p1, idx1) = rotating.plan_initial_payload_at(&ch, 443, Some("example.com"), 1);
+        assert_eq!(idx1, Some(1));
+        assert!(matches!(
+            p1,
+            WritePlan::Segmented {
+                spec: StrategySpec::Split(SplitPosition::Sni),
+                ..
+            }
+        ));
+        let (p2, idx2) = rotating.plan_initial_payload_at(&ch, 443, Some("example.com"), 2);
+        assert_eq!(idx2, Some(0));
+        assert_eq!(p2, p0);
 
         Ok(())
     }

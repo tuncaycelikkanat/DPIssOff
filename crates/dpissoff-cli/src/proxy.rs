@@ -17,6 +17,7 @@ use std::future::{Future, poll_fn};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -36,7 +37,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::executor::{RelayConfig, UpstreamConnector, relay_with_strategy};
+use crate::executor::{RelayConfig, UpstreamConnector, relay_with_strategy_at};
 use crate::resolver::{BoundedResolver, DnsLookupBackend, ResolverError};
 use crate::sys::sock_diag::{LocalPeerAuthorizer, PeerUidProvider};
 use crate::sys::sockopt::configure_relay_socket;
@@ -628,6 +629,7 @@ where
         let mut tasks = JoinSet::new();
         let mut accept_backoff = INITIAL_ACCEPT_BACKOFF;
         let mut fatal_accept = false;
+        let strategy_cursor = Arc::new(AtomicUsize::new(0));
 
         loop {
             while tasks.try_join_next().is_some() {}
@@ -664,6 +666,7 @@ where
                         connector: Arc::clone(conn),
                         config: *cfg,
                         strategy: strategy.clone(),
+                        strategy_cursor: Arc::clone(&strategy_cursor),
                     });
                     tasks.spawn(async move {
                         handle_socks5_connection(
@@ -743,6 +746,7 @@ struct RelayOptions<C> {
     connector: Arc<C>,
     config: RelayConfig,
     strategy: Option<Arc<StrategyPolicy>>,
+    strategy_cursor: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1072,6 +1076,7 @@ async fn handle_socks5_connection<P, B, C>(
         connector,
         config: relay_cfg,
         strategy,
+        strategy_cursor,
     }) = relay
     else {
         drop(hs_permit);
@@ -1123,16 +1128,29 @@ async fn handle_socks5_connection<P, B, C>(
     drop(hs_permit);
 
     if reply_sent {
-        let _stats = relay_with_strategy(
+        let start_idx = strategy_cursor.load(Ordering::Acquire);
+        let (stats, used_idx) = relay_with_strategy_at(
             stream,
             upstream,
             &pipelined_app,
             strategy.as_deref(),
+            start_idx,
             verified_target.port(),
             requested_host.as_deref(),
             relay_cfg,
         )
         .await;
+        if let (Some(policy), Some(idx)) = (strategy.as_deref(), used_idx) {
+            if policy.strategies().len() > 1 && stats.upstream_to_client_bytes == 0 {
+                let next = (idx + 1) % policy.strategies().len();
+                let _ = strategy_cursor.compare_exchange(
+                    idx,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
     }
 }
 
@@ -2179,6 +2197,177 @@ mod tests {
             let _ = tx_nr.send(());
             assert_eq!(task_nr.await?, Ok(()));
 
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_strategy_fallback_switches_from_tlsrec_to_split_on_zero_byte_eof()
+    -> Result<(), Box<dyn Error>> {
+        use dpissoff_core::domain::DomainMatcher;
+        use dpissoff_core::profile::{SplitPosition, StrategySpec};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()?;
+
+        rt.block_on(async {
+            // Minimal valid TLS 1.2 ClientHello with SNI `discord.com`.
+            let sni_host = b"discord.com";
+            let server_name_entry_len = 3 + sni_host.len();
+            let sni_ext_len = 2 + server_name_entry_len;
+            let exts_len = 4 + sni_ext_len;
+            let ch_body_len = 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + exts_len;
+            let hs_len = 4 + ch_body_len;
+            let mut ch = Vec::with_capacity(5 + hs_len);
+            ch.extend_from_slice(&[0x16, 0x03, 0x01]);
+            ch.extend_from_slice(&(hs_len as u16).to_be_bytes());
+            ch.push(0x01);
+            ch.extend_from_slice(&[0x00, 0x00, ch_body_len as u8]);
+            ch.extend_from_slice(&[0x03, 0x03]);
+            ch.extend_from_slice(&[0xAA; 32]);
+            ch.push(0); // session id len
+            ch.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suites
+            ch.extend_from_slice(&[0x01, 0x00]); // compression
+            ch.extend_from_slice(&(exts_len as u16).to_be_bytes());
+            ch.extend_from_slice(&[0x00, 0x00]); // SNI ext type
+            ch.extend_from_slice(&(sni_ext_len as u16).to_be_bytes());
+            ch.extend_from_slice(&(server_name_entry_len as u16).to_be_bytes());
+            ch.push(0x00); // host_name
+            ch.extend_from_slice(&(sni_host.len() as u16).to_be_bytes());
+            ch.extend_from_slice(sni_host);
+
+            let upstream_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let upstream_addr = upstream_listener.local_addr()?;
+            let expected_len = ch.len();
+            let up_task = tokio::spawn(async move {
+                // Connection 1 (tlsrec:sni adds a 2nd 5-byte TLS record header -> len == expected_len + 5):
+                // read and close immediately with 0 bytes returned (simulating eduroam EOF).
+                if let Ok((mut s1, _)) = upstream_listener.accept().await {
+                    let mut buf = [0_u8; 256];
+                    let mut total = 0_usize;
+                    while total < expected_len + 5 {
+                        match s1.read(&mut buf[total..]).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => total += n,
+                        }
+                    }
+                    assert_eq!(total, expected_len + 5);
+                    drop(s1);
+                }
+                // Connection 2 (split:sni keeps exact 1 TLS record -> len == expected_len): reply b"OK".
+                if let Ok((mut s2, _)) = upstream_listener.accept().await {
+                    let mut buf = [0_u8; 256];
+                    let mut total = 0_usize;
+                    while total < expected_len {
+                        match s2.read(&mut buf[total..]).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => total += n,
+                        }
+                    }
+                    assert_eq!(total, expected_len);
+                    let _ = s2.write_all(b"OK").await;
+                }
+            });
+
+            struct DirectLocalConnector(SocketAddr);
+            impl UpstreamConnector for DirectLocalConnector {
+                fn connect(
+                    &self,
+                    _target: SocketAddr,
+                    _timeout: Duration,
+                ) -> crate::executor::ConnectFuture<'_> {
+                    let addr = self.0;
+                    Box::pin(async move {
+                        let s = TcpStream::connect(addr).await.map_err(|e| {
+                            crate::executor::UpstreamConnectError::from_io_error(&e)
+                        })?;
+                        let local = s.local_addr().unwrap_or_else(|_| {
+                            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+                        });
+                        Ok((s, local))
+                    })
+                }
+            }
+
+            let budget = ResourceBudget::try_new(16, TimeoutBudget::default())?;
+            let cfg = ProxyConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), budget, 1024)?;
+            let ctrl = ProxyAdmissionController::new(
+                cfg,
+                LocalPeerAuthorizer::new(1000, MockUid(PeerUidLookup::Found(1000)))?,
+                BoundedResolver::new(
+                    DestinationPolicy::new(false, &[443])?,
+                    budget,
+                    Arc::new(MockDns(Ok(vec![IpAddr::V4(Ipv4Addr::new(
+                        162, 159, 136, 232,
+                    ))]))),
+                ),
+            );
+            let prof = dpissoff_core::profile::parse_profile_toml(
+                r#"
+version = 1
+name = "fallback"
+exec = "/usr/bin/true"
+kind = "generic"
+domains = ["discord.com"]
+strategies = ["tlsrec:sni", "split:sni"]
+ports = [443]
+"#,
+            )?;
+            let policy = Arc::new(StrategyPolicy::new(
+                DomainMatcher::from_profile(&prof),
+                vec![443],
+                vec![
+                    StrategySpec::TlsRecord(SplitPosition::Sni),
+                    StrategySpec::Split(SplitPosition::Sni),
+                ],
+            ));
+            let proxy = LocalLoopbackProxy::bind_ephemeral(ctrl).await?;
+            let proxy_addr = proxy.local_addr();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(proxy.serve_with_strategy_until(
+                Arc::new(DirectLocalConnector(upstream_addr)),
+                RelayConfig::default(),
+                policy,
+                Duration::from_millis(50),
+                async move {
+                    let _ = rx.await;
+                },
+            ));
+
+            // Attempt 1: tlsrec:sni gets 0-byte EOF -> triggers fallback cursor 0 -> 1.
+            let mut c1 = TcpStream::connect(proxy_addr).await?;
+            c1.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            let mut head1 = [0_u8; 39];
+            c1.read_exact(&mut head1).await?;
+            assert_eq!(&head1, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            c1.write_all(&ch).await?;
+            let mut resp1 = Vec::new();
+            c1.read_to_end(&mut resp1).await?;
+            assert!(resp1.is_empty());
+            drop(c1);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Attempt 2: automatically uses split:sni -> receives b"OK".
+            let mut c2 = TcpStream::connect(proxy_addr).await?;
+            c2.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            let mut head2 = [0_u8; 39];
+            c2.read_exact(&mut head2).await?;
+            assert_eq!(&head2, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            c2.write_all(&ch).await?;
+            let mut ok_buf = [0_u8; 2];
+            c2.read_exact(&mut ok_buf).await?;
+            assert_eq!(&ok_buf, b"OK");
+            drop(c2);
+
+            let _ = tx.send(());
+            assert_eq!(task.await?, Ok(()));
+            let _ = up_task.await;
             Ok::<(), Box<dyn Error>>(())
         })?;
 

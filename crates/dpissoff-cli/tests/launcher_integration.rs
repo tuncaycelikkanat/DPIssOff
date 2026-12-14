@@ -171,6 +171,7 @@ lockfile = "{lock_str}"
 version = 1
 name = "it-env-sleep"
 exec = "/usr/bin/sleep"
+args = ["5"]
 kind = "generic"
 domains = ["example.com"]
 strategies = ["tlsrec:sni"]

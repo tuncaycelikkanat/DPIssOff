@@ -369,11 +369,43 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    relay_with_strategy_at(
+        client,
+        upstream,
+        initial_client_bytes,
+        policy,
+        0,
+        destination_port,
+        fallback_host,
+        config,
+    )
+    .await
+    .0
+}
+
+/// Variant of [`relay_with_strategy`] starting policy evaluation at `strategy_start_index`
+/// and returning `(RelayStats, Option<used_strategy_index>)` for automatic fallback tracking.
+#[allow(clippy::too_many_arguments)]
+pub async fn relay_with_strategy_at<C, U>(
+    client: C,
+    upstream: U,
+    initial_client_bytes: &[u8],
+    policy: Option<&StrategyPolicy>,
+    strategy_start_index: usize,
+    destination_port: u16,
+    fallback_host: Option<&str>,
+    config: RelayConfig,
+) -> (RelayStats, Option<usize>)
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send,
+    U: AsyncRead + AsyncWrite + Unpin + Send,
+{
     relay_with_strategy_dyn(
         Box::new(client),
         Box::new(upstream),
         initial_client_bytes,
         policy,
+        strategy_start_index,
         destination_port,
         fallback_host,
         config,
@@ -381,17 +413,22 @@ where
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_with_strategy_dyn(
     mut client: Box<dyn AsyncStream + '_>,
     mut upstream: Box<dyn AsyncStream + '_>,
     initial_client_bytes: &[u8],
     policy: Option<&StrategyPolicy>,
+    strategy_start_index: usize,
     destination_port: u16,
     fallback_host: Option<&str>,
     config: RelayConfig,
-) -> RelayStats {
+) -> (RelayStats, Option<usize>) {
     let Some(policy) = policy else {
-        return relay_bidirectional_dyn(client, upstream, initial_client_bytes, config).await;
+        return (
+            relay_bidirectional_dyn(client, upstream, initial_client_bytes, config).await,
+            None,
+        );
     };
     if policy.strategies().is_empty()
         || destination_port == 0
@@ -401,7 +438,10 @@ async fn relay_with_strategy_dyn(
             .is_err()
         || initial_client_bytes.len() > PEEK_BUFFER_BYTES
     {
-        return relay_bidirectional_dyn(client, upstream, initial_client_bytes, config).await;
+        return (
+            relay_bidirectional_dyn(client, upstream, initial_client_bytes, config).await,
+            None,
+        );
     }
 
     let mut peek_buf = Vec::with_capacity(initial_client_bytes.len().min(PEEK_BUFFER_BYTES));
@@ -444,7 +484,10 @@ async fn relay_with_strategy_dyn(
                 drop(peek_buf);
                 drop(c_tmp);
                 drop(u_tmp);
-                return relay_bidirectional_dyn(client, upstream, &[], config).await;
+                return (
+                    relay_bidirectional_dyn(client, upstream, &[], config).await,
+                    None,
+                );
             }
             PeekRaceOutcome::Upstream(Ok(n)) => {
                 drop(peek_buf);
@@ -464,21 +507,27 @@ async fn relay_with_strategy_dyn(
                             relay_bidirectional_dyn(client, upstream, &[], config).await;
                         stats.upstream_to_client_bytes =
                             stats.upstream_to_client_bytes.saturating_add(initial_u2c);
-                        return stats;
+                        return (stats, None);
                     }
                     Ok(Err(())) => {
-                        return RelayStats {
-                            client_to_upstream_bytes: 0,
-                            upstream_to_client_bytes: u2c_bytes.load(Ordering::Acquire),
-                            termination: RelayTermination::IoError,
-                        };
+                        return (
+                            RelayStats {
+                                client_to_upstream_bytes: 0,
+                                upstream_to_client_bytes: u2c_bytes.load(Ordering::Acquire),
+                                termination: RelayTermination::IoError,
+                            },
+                            None,
+                        );
                     }
                     Err(_) => {
-                        return RelayStats {
-                            client_to_upstream_bytes: 0,
-                            upstream_to_client_bytes: u2c_bytes.load(Ordering::Acquire),
-                            termination: RelayTermination::IdleTimeout,
-                        };
+                        return (
+                            RelayStats {
+                                client_to_upstream_bytes: 0,
+                                upstream_to_client_bytes: u2c_bytes.load(Ordering::Acquire),
+                                termination: RelayTermination::IdleTimeout,
+                            },
+                            None,
+                        );
                     }
                 }
             }
@@ -515,7 +564,12 @@ async fn relay_with_strategy_dyn(
         }
     }
 
-    let plan = policy.plan_initial_payload(&peek_buf, destination_port, fallback_host);
+    let (plan, used_strategy_idx) = policy.plan_initial_payload_at(
+        &peek_buf,
+        destination_port,
+        fallback_host,
+        strategy_start_index,
+    );
     let c2u_bytes = AtomicU64::new(0);
     let progress_seq = AtomicU64::new(0);
 
@@ -549,18 +603,24 @@ async fn relay_with_strategy_dyn(
             let mut stats = relay_bidirectional_dyn(client, upstream, &[], config).await;
             stats.client_to_upstream_bytes =
                 stats.client_to_upstream_bytes.saturating_add(initial_c2u);
-            stats
+            (stats, used_strategy_idx)
         }
-        Ok(Err(())) => RelayStats {
-            client_to_upstream_bytes: c2u_bytes.load(Ordering::Acquire),
-            upstream_to_client_bytes: 0,
-            termination: RelayTermination::IoError,
-        },
-        Err(_) => RelayStats {
-            client_to_upstream_bytes: c2u_bytes.load(Ordering::Acquire),
-            upstream_to_client_bytes: 0,
-            termination: RelayTermination::IdleTimeout,
-        },
+        Ok(Err(())) => (
+            RelayStats {
+                client_to_upstream_bytes: c2u_bytes.load(Ordering::Acquire),
+                upstream_to_client_bytes: 0,
+                termination: RelayTermination::IoError,
+            },
+            used_strategy_idx,
+        ),
+        Err(_) => (
+            RelayStats {
+                client_to_upstream_bytes: c2u_bytes.load(Ordering::Acquire),
+                upstream_to_client_bytes: 0,
+                termination: RelayTermination::IdleTimeout,
+            },
+            used_strategy_idx,
+        ),
     }
 }
 
