@@ -124,38 +124,36 @@ flowchart LR
 - **Suggested Git branch:** `feature/local-protocol-foundation`.
 - **Definition of Done (Milestone 3 — `COMPLETE`):** `fmt`, `clippy --all-targets -- -D warnings`, release build, fuzz check, ana + fuzz `cargo deny check`, taze seeded fuzz regresyonları (`4,208,698` koşu, `0` crash) ve M3 çekirdek + Linux loopback I/O/proxy testleri Stable ve MSRV `1.85.0` üzerinde geçti; kalan canlı upstream relay/desync, launcher ve çok-kullanıcılı **`TEST-V2-S02-VM`** doğrulamaları M4–M7 kapsamına bırakıldı.
 
-### Milestone 4 — TCP Relay and Reliability *(IN PROGRESS — Pass-Through Temeli)*
+### Milestone 4 — TCP Relay and Reliability *(IN PROGRESS — Active Desync Implemented; `testkit/lab` Pending)*
 - **Goal:** Çift yönlü standart TCP relay, `tlsrec`/`split` yazma planı, `select!` server-speaks-first, backpressure, kotalar ve 6 zaman aşımını implemente etmek (`T-V2-3.6`, `T-V2-3.7`).
-- **Implemented Scope:** `crates/dpissoff-cli/src/{executor.rs,sys/sockopt.rs}`, genel amaçlı çift yönlü pass-through TCP relay, `TCP_NODELAY` yönetimi, backpressure, EOF/half-close, idle/handshake/connect/shutdown timeout'ları, kota/izin temizliği ve kontrollü loopback doğrulaması (`tests/tcp_relay_integration.rs`).
-- **Pending Scope (Tamamlanmadı):** Aktif `tlsrec`/`split` trafik manipülasyonu yürütmesi, rootless `netns` `testkit/lab` ve `testkit/dpi-sim` (`TEST-V2-E01`..`E04`), kayıtlı düşük öncelikli `M4-L01`/`M4-L02` bulguları.
+- **Implemented Scope:** `crates/dpissoff-cli/src/{executor.rs,proxy.rs,resolver.rs,sys/sockopt.rs}` ve `crates/dpissoff-core/src/strategy.rs`; çift yönlü TCP relay, aktif `tlsrec`/`split` yazma planı yürütmesi, sıfır-bayt upstream EOF üzerinde kilitsiz otomatik strateji fallback (`strategy_cursor`), ECH GREASE (`0xFE0D`) ile hedeflenen SNI segmentasyonu, çift protokol (SOCKS5 + HTTP `CONNECT`) loopback dinleyici, hızlı IPv4 UDP DNS + fallback, `TCP_NODELAY`, backpressure, EOF/half-close ve zaman aşımları (`tests/tcp_relay_integration.rs`, `tests/desync_integration.rs`).
+- **Pending Scope (Tamamlanmadı):** Rootless `netns` `testkit/lab` ve `testkit/dpi-sim` (`TEST-V2-E01`..`E04`), kayıtlı düşük öncelikli `M4-L01`/`M4-L02` bulguları.
 - **Dependencies:** Milestone 3 (`COMPLETE`).
 - **Acceptance criteria:** Half-close `0` kayıp / `0` FD sızıntısı; server-first `< 50 ms`; parse hatasında SHA-256 özdeş fail-open; `tokio` `current_thread` + `max_blocking_threads(16)` korunur.
 - **Security requirements:** `REQ-V2-F06`, `REQ-V2-F07`, `REQ-V2-S06`.
 - **Test requirements:** `TEST-V2-I02..I03`, `TEST-V2-S07`, `TEST-V2-E01` (revize), `TEST-V2-E02`, `TEST-V2-E04`.
 - **Suggested Git branch:** `feature/tcp-relay-reliability`.
-- **Status (`IN PROGRESS`):** Pass-through TCP relay ve güvenilirlik sözleşmeleri doğrulandı; strateji yürütmesi ile `testkit/lab` henüz uygulanmadığından `IN PROGRESS` korunur.
+- **Status (`IN PROGRESS`):** Çekirdek TCP relay, aktif `tlsrec`/`split` yürütmesi ve loopback entegrasyon testleri doğrulandı; `testkit/lab` henüz uygulanmadığından `IN PROGRESS` korunur.
 
-### Milestone 5 — Launcher and Lifecycle *(IN PROGRESS — Süreç & Oturum Temeli)*
+### Milestone 5 — Launcher and Lifecycle *(COMPLETE)*
 - **Goal:** Shell'siz uygulama başlatma, `systemd --user --scope --slice=app.slice`, single-instance tespiti, `pidfd` + `cgroup.events` ve çökme kurtarmasını kurmak (`T-V2-4.1`, `T-V2-4.2`).
-- **Implemented Scope:** `crates/dpissoff-cli/src/{session.rs,sys/pidfd.rs}`, `ControlledChildGuard` (proxy env temizliği + mutlak yol yürütme), `LinuxProcessInspector` (`pidfd_open` + PID-reuse korumalı `start_time_ticks`), `SessionManager` / `ManagedSession` mutabakatı, fail-closed sonlandırma (`TerminateOutcome::Unverifiable` sonrası metadata korunumu), çekirdek `rustix::fs::flock` `.lifecycle.lock` kilidi (`M5-F01` düzeltildi) ve `tests/process_lifecycle.rs` + `tests/integrated_reliability.rs`.
-- **Pending Scope (Tamamlanmadı):** `launcher.rs` (`systemd-run --user --scope --slice=app.slice`, `--proxy-server` yalnız `kind="chromium"`, `canonicalize`+`cmdline` single-instance) ve `dpissoff run` / `stop` orkestrasyonu.
+- **Implemented Scope:** `crates/dpissoff-cli/src/{launcher.rs,runner.rs,session.rs,sys/pidfd.rs}`, `systemd-run --user --scope --slice=app.slice` + `--proxy-server` (ve opt-in `proxy_env`), `ControlledChildGuard`, `LinuxProcessInspector` (`pidfd_open` + `start_time_ticks`), `SessionManager` / `ManagedSession`, fail-closed sonlandırma, çekirdek `rustix::fs::flock` `.lifecycle.lock` kilidi, single-instance kontrolleri ve `tests/{launcher_integration,process_lifecycle,integrated_reliability}.rs`.
 - **Dependencies:** Milestone 4.
 - **Acceptance criteria:** Alt süreçler `app.slice` altında kalır; son alt süreç çıkınca scope temizlenir; `SIGKILL` sonrası `start_time` uyumsuzluğunda sahte sinyal atılmaz.
 - **Security requirements:** `REQ-V2-F02`, `REQ-V2-F09`, `REQ-V2-F10`, `REQ-V2-I01`, `REQ-V2-I03`, `REQ-V2-S05`.
 - **Test requirements:** `TEST-V2-I05`, `TEST-V2-E03`, `TEST-V2-E05..E06`, `TEST-V2-S05..S06`, `TEST-V2-R01..R05`.
 - **Suggested Git branch:** `feature/launcher-lifecycle`.
-- **Status (`IN PROGRESS`):** `pidfd` süreç doğrulama, `SessionManager` ve kernel `flock` kurtarma temeli tamamlandı; `launcher.rs` ve `systemd-run --user` başlatma zinciri açık olduğu için `IN PROGRESS` korunur.
+- **Status (`COMPLETE`):** `launcher.rs`, `runner.rs`, `pidfd` doğrulaması, `SessionManager` ve kernel `flock` kurtarma entegre edildi ve testlerden geçti (`716bc25`).
 
-### Milestone 6 — CLI Integration *(IN PROGRESS — Profil, Tanı & Gizlilik Temeli)*
+### Milestone 6 — CLI Integration *(COMPLETE)*
 - **Goal:** Tüm `dpissoff` CLI alt komutlarını, deterministik çıkış kodlarını (`0`–`6`), `--json`/`--detach`/`--redact` desteğini ve gizlilik korumalı loglamayı tamamlamak (`T-V2-4.3`, `T-V2-4.4`, `T-V2-4.5`).
-- **Implemented Scope:** `main.rs` (`euid == 0` reddi), `cli.rs` (`--help`, `--version`, `status [--json]`, `doctor [--json] [--redact]`, `profile list|show|new|validate|rm`, `config validate`, `0`–`6` çıkış kodları), `profile_store.rs` (`ValidatedProfile` ile `0700`/`0600` atomik profil deposu, `O_NOFOLLOW | O_NONBLOCK` dosya okumaları — `M6-F02`), `doctor.rs` (salt-okunur tanı), `log.rs` (birincil yapısal `OperationalEvent` gizlilik loglaması + sertleştirilmiş fallback redaksiyon — `M6-F01`) ve `tests/cli_integration.rs`.
-- **Pending Scope (Tamamlanmadı):** `dpissoff run` ve `dpissoff stop` (`exit 1` / `not implemented`), `--detach` akışı ve `packaging/profiles/discord.toml`.
+- **Implemented Scope:** `main.rs` (`euid == 0` reddi), `cli.rs` (`--help`, `--version`, `run [--detach] [--json]`, `stop [--json]`, `status [--json]`, `doctor [--json] [--redact]`, `profile list|show|new|validate|rm`, `config validate`, `0`–`6` çıkış kodları), `profile_store.rs`, `doctor.rs`, `log.rs`, `packaging/profiles/discord.toml` ve `tests/cli_integration.rs`.
 - **Dependencies:** Milestone 5.
 - **Acceptance criteria:** `euid == 0` deterministik `exit 1`; tüm komutlar & `0`–`6` çıkış kodları ve `--json` sözleşmesi geçer; loglarda hassas veri yok.
 - **Security requirements:** `REQ-V2-S01`, `REQ-V2-S04`, `REQ-V2-S07`, `REQ-V2-F11`.
 - **Test requirements:** `TEST-V2-S01`, `TEST-V2-S08`, `TEST-V2-I04`, `TEST-V2-I07`.
 - **Suggested Git branch:** `feature/cli-integration`.
-- **Status (`IN PROGRESS`):** Profil CRUD, tanı, yapısal gizlilik loglaması ve güvenli dosya erişimi doğrulandı; `run`/`stop` ile `packaging/profiles/discord.toml` eksik olduğundan `IN PROGRESS` korunur.
+- **Status (`COMPLETE`):** Tüm CLI alt komutları, `--detach` transient `systemd-run --user` supervisor akışı, profil yönetimi ve `packaging/profiles/discord.toml` entegre edildi ve doğrulandı (`716bc25`).
 
 ### Milestone 7 — Security and Application Validation (Alpha Exit Gate)
 - **Goal:** Alpha öncesi zorunlu çok kullanıcılı `POC-07` VM güvenlik doğrulamasını, ertelenen `POC-01`/`02`/`09` uygulama uyumluluk kontrollerini ve tam `dpissoff-cli` performans benchmarklarını gerçekleştirmek (`T-V2-5.1..T-V2-5.5`).
