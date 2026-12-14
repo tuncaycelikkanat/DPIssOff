@@ -41,7 +41,7 @@ The closed-source Discord Linux desktop client does not use a single networking 
 | 10 | **Screen sharing** | High-bandwidth UDP + control WS | **`PARTIALLY SUPPORTED`** (**`NOT SUPPORTED`** on blocked networks) | `UNKNOWN` | Native media UDP stream does not enter the proxy. |
 | 11 | **Updates (Host/Module)** | HTTPS (`discord.com`) | **`UNKNOWN`** | `UNKNOWN` | Enters proxy if using Electron `net`; leaks if using Node `https` (`POC-02`). `SKIP_HOST_UPDATE` on Arch is also checked in `POC-01`. |
 
-*Additional Note (Arch Package, DNS & Milestone 7 Deferral):* `--proxy-server=socks5://...` and `ATYP 0x03` remote DNS behavior were verified with real `Chromium 158` over local mock HTTP (`POC-02`/`POC-09` `PARTIAL`). However, because `/usr/bin/discord` is not installed on the host, the real Arch wrapper script (`POC-01`), Discord Electron/Node/updater split (`POC-02`), and Discord Electron async DNS (`POC-09`) checks were deferred under the **`DEFER TO APPLICATION INTEGRATION` (Milestone 7)** decision; live Discord support or real ISP DPI effectiveness is not presented as a verified product feature.
+*Live Host Observation Note:* On an Arch Linux host (`0.1.0-dev` on `develop`), launching `/usr/bin/discord` via `dpissoff run discord --detach` with `packaging/profiles/discord.toml` (`strategies = ["tlsrec:sni", "split:sni"]`, `proxy_env = true`) was observed to complete `[GatewaySocket] [READY]`, `Phoenix update: updated`, and `BlockedDomainsStore` fetches on both a university network (`eduroam`, auto-falling back to `split:sni`) and a mobile uplink (`Phone_Uplink` with TTL=65, using `tlsrec:sni` + ECH GREASE SNI targeting). Voice/video/screen-share UDP remains out of MVP scope and unverified on UDP-blocked networks.
 
 ---
 
