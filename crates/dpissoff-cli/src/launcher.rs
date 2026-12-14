@@ -446,7 +446,13 @@ pub fn launch_profile_app(
     let spec = build_launch_spec(profile, session_id, proxy_addr, &mode)?;
     check_single_instance(profile, expected_uid)?;
     let arg_refs: Vec<&str> = spec.args.iter().map(String::as_str).collect();
-    let guard = ControlledChildGuard::spawn_absolute(&spec.program, &arg_refs)?;
+    let http_proxy = (profile.proxy_env() && proxy_addr.ip().is_loopback())
+        .then(|| format!("http://{proxy_addr}"));
+    let guard = ControlledChildGuard::spawn_absolute_with_http_proxy(
+        &spec.program,
+        &arg_refs,
+        http_proxy.as_deref(),
+    )?;
     Ok(LaunchedApp {
         guard,
         scope_unit: spec.scope_unit,

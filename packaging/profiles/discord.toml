@@ -15,3 +15,4 @@ domains = [
 strategies = ["tlsrec:sni", "split:2"]
 ports = [443]
 lockfile = "SingletonLock"
+proxy_env = true

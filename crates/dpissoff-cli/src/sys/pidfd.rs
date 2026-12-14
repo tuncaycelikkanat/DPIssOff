@@ -317,6 +317,17 @@ impl ControlledChildGuard {
     /// Spawns an absolute executable path directly via `execve` semantics (never via a
     /// shell), clears proxy environment variables, and records its pinned [`ProcessIdentity`].
     pub fn spawn_absolute(exec: &Path, args: &[&str]) -> CoreResult<Self> {
+        Self::spawn_absolute_with_http_proxy(exec, args, None)
+    }
+
+    /// Spawns an absolute executable path directly via `execve` semantics (never via a
+    /// shell), strips all inherited proxy environment variables, and optionally injects a
+    /// validated loopback HTTP proxy URL (`HTTPS_PROXY` / `HTTP_PROXY`) for opt-in apps.
+    pub fn spawn_absolute_with_http_proxy(
+        exec: &Path,
+        args: &[&str],
+        http_proxy: Option<&str>,
+    ) -> CoreResult<Self> {
         if !exec.is_absolute() {
             return Err(CoreError::InvalidArgument(
                 "executable path must be absolute".to_owned(),
@@ -337,6 +348,18 @@ impl ControlledChildGuard {
                 ));
             }
         }
+        if let Some(proxy_url) = http_proxy {
+            let valid_loopback_http = !proxy_url.chars().any(char::is_control)
+                && proxy_url
+                    .strip_prefix("http://")
+                    .and_then(|host_port| host_port.parse::<std::net::SocketAddr>().ok())
+                    .is_some_and(|addr| addr.ip().is_loopback() && addr.port() != 0);
+            if !valid_loopback_http {
+                return Err(CoreError::InvalidArgument(
+                    "opt-in HTTP proxy env URL must target loopback http://127.0.0.1:<port> or http://[::1]:<port>".to_owned(),
+                ));
+            }
+        }
 
         let mut cmd = Command::new(exec);
         cmd.args(args)
@@ -345,6 +368,11 @@ impl ControlledChildGuard {
             .stderr(Stdio::null());
         for var in PROXY_ENV_VARS {
             cmd.env_remove(var);
+        }
+        if let Some(proxy_url) = http_proxy {
+            for var in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+                cmd.env(var, proxy_url);
+            }
         }
 
         let mut child = cmd.spawn().map_err(|_| {
@@ -774,6 +802,60 @@ mod tests {
         assert!(status.success());
         assert!(slot_done.is_none());
         assert!(started_exited.elapsed() < Duration::from_secs(1));
+
+        // 4. `spawn_absolute_with_http_proxy` enforces loopback URLs and injects only HTTP(S)_PROXY.
+        assert!(
+            ControlledChildGuard::spawn_absolute_with_http_proxy(
+                Path::new("/usr/bin/true"),
+                &[],
+                Some("http://192.0.2.1:8080"),
+            )
+            .is_err()
+        );
+        assert!(
+            ControlledChildGuard::spawn_absolute_with_http_proxy(
+                Path::new("/usr/bin/true"),
+                &[],
+                Some("http://127.0.0.1:4444\n"),
+            )
+            .is_err()
+        );
+        assert!(
+            ControlledChildGuard::spawn_absolute_with_http_proxy(
+                Path::new("/usr/bin/true"),
+                &[],
+                Some("http://127.0.0.1:8080@evil.com"),
+            )
+            .is_err()
+        );
+        assert!(
+            ControlledChildGuard::spawn_absolute_with_http_proxy(
+                Path::new("/usr/bin/true"),
+                &[],
+                Some("http://127.0.0.1:0"),
+            )
+            .is_err()
+        );
+        let mut injected = ControlledChildGuard::spawn_absolute_with_http_proxy(
+            Path::new("/usr/bin/sleep"),
+            &["5"],
+            Some("http://127.0.0.1:44475"),
+        )?;
+        let environ = std::fs::read(format!("/proc/{}/environ", injected.identity().pid()))?;
+        let entries: Vec<&str> = environ
+            .split(|&b| b == 0)
+            .filter_map(|raw| std::str::from_utf8(raw).ok())
+            .collect();
+        assert!(entries.contains(&"HTTPS_PROXY=http://127.0.0.1:44475"));
+        assert!(entries.contains(&"HTTP_PROXY=http://127.0.0.1:44475"));
+        assert!(entries.contains(&"https_proxy=http://127.0.0.1:44475"));
+        assert!(entries.contains(&"http_proxy=http://127.0.0.1:44475"));
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.starts_with("ALL_PROXY=") || e.starts_with("all_proxy="))
+        );
+        let _ = injected.terminate_gracefully(Duration::from_millis(200))?;
 
         Ok(())
     }

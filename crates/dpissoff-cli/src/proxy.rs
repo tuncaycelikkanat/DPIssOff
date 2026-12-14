@@ -27,7 +27,7 @@ use dpissoff_core::resource::{
 };
 use dpissoff_core::socks5::{
     AUTH_METHOD_NO_ACCEPTABLE, MAX_SOCKS5_GREETING_BYTES, MAX_SOCKS5_REQUEST_BYTES, SOCKS5_VERSION,
-    Socks5ReplyCode, Socks5TargetAddr, parse_greeting, parse_request,
+    Socks5ReplyCode, Socks5Request, Socks5TargetAddr, parse_greeting, parse_request,
 };
 use dpissoff_core::strategy::StrategyPolicy;
 use rustix::process::{Resource, getrlimit};
@@ -50,6 +50,7 @@ pub const PEER_AUTH_CONCURRENCY_LIMIT: usize = MAX_BLOCKING_THREADS;
 const PEER_AUTH_TIMEOUT_CAP_MS: u64 = 500;
 const INITIAL_ACCEPT_BACKOFF: Duration = Duration::from_millis(5);
 const MAX_ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_HTTP_CONNECT_BYTES: usize = 4096;
 
 /// Deterministic classification for `TcpListener::accept` errors preventing spin loops (`M3-F03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -431,13 +432,22 @@ impl<P: PeerUidProvider, B: DnsLookupBackend> ProxyAdmissionController<P, B> {
                 return Err(ProxyError::ProtocolRejected);
             }
         };
+        self.evaluate_parsed_socks5_request_with_host(&req).await
+    }
+
+    /// Evaluates an already-parsed [`Socks5Request`] (shared by SOCKS5 and HTTP `CONNECT`)
+    /// through SSRF, port allowlist, and bounded DNS resolution checks.
+    pub async fn evaluate_parsed_socks5_request_with_host(
+        &self,
+        req: &Socks5Request,
+    ) -> Result<(SocketAddr, Option<String>), ProxyError> {
         let requested_host = match req.addr() {
             Socks5TargetAddr::Domain(domain) => Some(domain.clone()),
             Socks5TargetAddr::Ipv4(_) | Socks5TargetAddr::Ipv6(_) => None,
         };
         let addr = self
             .resolver
-            .resolve_socks5_target(&req)
+            .resolve_socks5_target(req)
             .await
             .map_err(ProxyError::ResolutionFailed)?;
         Ok((addr, requested_host))
@@ -735,6 +745,174 @@ struct RelayOptions<C> {
     strategy: Option<Arc<StrategyPolicy>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyProtocol {
+    Socks5,
+    HttpConnect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpConnectParseError {
+    BadRequest,
+    MethodNotAllowed,
+}
+
+fn find_http_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+fn parse_http_connect_request(header_bytes: &[u8]) -> Result<Socks5Request, HttpConnectParseError> {
+    let header_str =
+        std::str::from_utf8(header_bytes).map_err(|_| HttpConnectParseError::BadRequest)?;
+    if header_str
+        .bytes()
+        .any(|b| b == 0 || (b.is_ascii_control() && b != b'\r' && b != b'\n' && b != b'\t'))
+    {
+        return Err(HttpConnectParseError::BadRequest);
+    }
+    let first_line = header_str.split("\r\n").next().unwrap_or("");
+    let mut parts = first_line.split(' ');
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if parts.next().is_some() || target.is_empty() || version.is_empty() {
+        return Err(HttpConnectParseError::BadRequest);
+    }
+    if method != "CONNECT" {
+        return Err(HttpConnectParseError::MethodNotAllowed);
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(HttpConnectParseError::BadRequest);
+    }
+
+    let (host_str, port_str) = if let Some(rest) = target.strip_prefix('[') {
+        let close = rest.find(']').ok_or(HttpConnectParseError::BadRequest)?;
+        let host = &rest[..close];
+        let after = &rest[close + 1..];
+        let port = after
+            .strip_prefix(':')
+            .ok_or(HttpConnectParseError::BadRequest)?;
+        (host, port)
+    } else {
+        let (host, port) = target
+            .rsplit_once(':')
+            .ok_or(HttpConnectParseError::BadRequest)?;
+        if host.contains(':') {
+            return Err(HttpConnectParseError::BadRequest);
+        }
+        (host, port)
+    };
+
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| HttpConnectParseError::BadRequest)?;
+    if port == 0 {
+        return Err(HttpConnectParseError::BadRequest);
+    }
+
+    let bracketed = target.starts_with('[');
+    let target_addr = if let Ok(v4) = host_str.parse::<std::net::Ipv4Addr>() {
+        if bracketed {
+            return Err(HttpConnectParseError::BadRequest);
+        }
+        Socks5TargetAddr::Ipv4(v4)
+    } else if let Ok(v6) = host_str.parse::<std::net::Ipv6Addr>() {
+        if !bracketed {
+            return Err(HttpConnectParseError::BadRequest);
+        }
+        Socks5TargetAddr::Ipv6(v6)
+    } else {
+        if bracketed {
+            return Err(HttpConnectParseError::BadRequest);
+        }
+        Socks5TargetAddr::Domain(host_str.to_owned())
+    };
+
+    Socks5Request::new_connect(target_addr, port).map_err(|_| HttpConnectParseError::BadRequest)
+}
+
+async fn write_http_error_and_close(stream: &mut TcpStream, response: &[u8]) {
+    let _ = stream.write_all(response).await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+}
+
+async fn handle_http_connect_handshake<P, B>(
+    stream: &mut TcpStream,
+    controller: &ProxyAdmissionController<P, B>,
+    has_relay: bool,
+) -> Option<(ProxyProtocol, SocketAddr, Option<String>, Vec<u8>)>
+where
+    P: PeerUidProvider + Send + Sync + 'static,
+    B: DnsLookupBackend + 'static,
+{
+    let mut buf = vec![0_u8; MAX_HTTP_CONNECT_BYTES];
+    let mut total_len = 0_usize;
+
+    let header_end = loop {
+        if let Some(end) = find_http_header_end(&buf[..total_len]) {
+            break end;
+        }
+        if total_len == MAX_HTTP_CONNECT_BYTES {
+            write_http_error_and_close(stream, b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            return None;
+        }
+        let Ok(n) = stream.read(&mut buf[total_len..]).await else {
+            return None;
+        };
+        if n == 0 {
+            return None;
+        }
+        total_len += n;
+    };
+
+    let req = match parse_http_connect_request(&buf[..header_end]) {
+        Ok(r) => r,
+        Err(HttpConnectParseError::MethodNotAllowed) => {
+            write_http_error_and_close(stream, b"HTTP/1.1 405 Method Not Allowed\r\n\r\n").await;
+            return None;
+        }
+        Err(HttpConnectParseError::BadRequest) => {
+            write_http_error_and_close(stream, b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            return None;
+        }
+    };
+
+    let (verified_target, requested_host) = match controller
+        .evaluate_parsed_socks5_request_with_host(&req)
+        .await
+    {
+        Ok(target) => target,
+        Err(err) => {
+            let msg = if matches!(
+                err.socks5_reply_code(),
+                Some(Socks5ReplyCode::ConnectionNotAllowed)
+            ) {
+                b"HTTP/1.1 403 Forbidden\r\n\r\n".as_slice()
+            } else {
+                b"HTTP/1.1 502 Bad Gateway\r\n\r\n".as_slice()
+            };
+            write_http_error_and_close(stream, msg).await;
+            return None;
+        }
+    };
+
+    if !has_relay {
+        write_http_error_and_close(stream, b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+        return None;
+    }
+
+    let pipelined_app = buf[header_end..total_len].to_vec();
+    Some((
+        ProxyProtocol::HttpConnect,
+        verified_target,
+        requested_host,
+        pipelined_app,
+    ))
+}
+
 async fn handle_socks5_connection<P, B, C>(
     mut stream: TcpStream,
     local_addr: SocketAddr,
@@ -765,6 +943,17 @@ async fn handle_socks5_connection<P, B, C>(
         Duration::from_millis(controller.config().timeouts().socks5_handshake_ms());
 
     let parsed_request = tokio::time::timeout(handshake_timeout, async {
+        let mut first = [0_u8; 1];
+        let Ok(peeked) = stream.peek(&mut first).await else {
+            return None;
+        };
+        if peeked == 0 {
+            return None;
+        }
+        if first[0] == b'C' {
+            return handle_http_connect_handshake(&mut stream, &controller, relay.is_some()).await;
+        }
+
         // Phase 1: Bounded SOCKS5 greeting (`<= 257` bytes).
         let mut greet_buf = [0_u8; MAX_SOCKS5_GREETING_BYTES];
         let mut greet_len = 0_usize;
@@ -864,11 +1053,17 @@ async fn handle_socks5_connection<P, B, C>(
         }
 
         let pipelined_app = req_buf[req_consumed..req_len].to_vec();
-        Some((verified_target, requested_host, pipelined_app))
+        Some((
+            ProxyProtocol::Socks5,
+            verified_target,
+            requested_host,
+            pipelined_app,
+        ))
     })
     .await;
 
-    let Ok(Some((verified_target, requested_host, pipelined_app))) = parsed_request else {
+    let Ok(Some((protocol, verified_target, requested_host, pipelined_app))) = parsed_request
+    else {
         drop(hs_permit);
         return;
     };
@@ -892,7 +1087,12 @@ async fn handle_socks5_connection<P, B, C>(
     {
         Ok(connected) => connected,
         Err(err) => {
-            let reply = encode_socks5_reply(err.socks5_reply_code(), local_addr);
+            let reply = match protocol {
+                ProxyProtocol::Socks5 => {
+                    encode_socks5_reply(err.socks5_reply_code(), local_addr).to_vec()
+                }
+                ProxyProtocol::HttpConnect => b"HTTP/1.1 502 Bad Gateway\r\n\r\n".to_vec(),
+            };
             let _ = tokio::time::timeout(handshake_timeout, async {
                 let _ = stream.write_all(&reply).await;
                 let _ = stream.shutdown().await;
@@ -903,9 +1103,18 @@ async fn handle_socks5_connection<P, B, C>(
         }
     };
 
-    let ok_reply = encode_socks5_reply(Socks5ReplyCode::Succeeded, upstream_local);
+    let ok_reply = match protocol {
+        ProxyProtocol::Socks5 => {
+            encode_socks5_reply(Socks5ReplyCode::Succeeded, upstream_local).to_vec()
+        }
+        ProxyProtocol::HttpConnect => b"HTTP/1.1 200 Connection Established\r\n\r\n".to_vec(),
+    };
     let reply_sent = matches!(
-        tokio::time::timeout(handshake_timeout, stream.write_all(&ok_reply)).await,
+        tokio::time::timeout(handshake_timeout, async {
+            stream.write_all(&ok_reply).await?;
+            stream.flush().await
+        })
+        .await,
         Ok(Ok(()))
     );
 
@@ -1719,6 +1928,256 @@ mod tests {
                     .await
                     .is_err()
             );
+
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn http_connect_parsing_ssrf_and_live_relay() -> Result<(), Box<dyn Error>> {
+        use super::{HttpConnectParseError, find_http_header_end, parse_http_connect_request};
+
+        assert_eq!(
+            find_http_header_end(b"CONNECT a:443 HTTP/1.1\r\n\r\n"),
+            Some(26)
+        );
+        assert_eq!(find_http_header_end(b"CONNECT a:443 HTTP/1.1\r\n"), None);
+
+        let req_dom =
+            parse_http_connect_request(b"CONNECT Updates.Discord.COM:443 HTTP/1.1\r\n\r\n")
+                .map_err(|_| "domain CONNECT should parse")?;
+        assert_eq!(
+            req_dom.addr(),
+            &Socks5TargetAddr::Domain("updates.discord.com".to_owned())
+        );
+        assert_eq!(req_dom.port(), 443);
+
+        let req_v4 = parse_http_connect_request(b"CONNECT 1.1.1.1:443 HTTP/1.0\r\n\r\n")
+            .map_err(|_| "IPv4 CONNECT should parse")?;
+        assert_eq!(
+            req_v4.addr(),
+            &Socks5TargetAddr::Ipv4(Ipv4Addr::new(1, 1, 1, 1))
+        );
+
+        let req_v6 = parse_http_connect_request(b"CONNECT [2606:4700::1]:443 HTTP/1.1\r\n\r\n")
+            .map_err(|_| "IPv6 CONNECT should parse")?;
+        assert!(matches!(req_v6.addr(), Socks5TargetAddr::Ipv6(_)));
+
+        assert_eq!(
+            parse_http_connect_request(b"COPY example.com:443 HTTP/1.1\r\n\r\n"),
+            Err(HttpConnectParseError::MethodNotAllowed)
+        );
+        for bad in [
+            b"CONNECT example.com:443 HTTP/2.0\r\n\r\n".as_slice(),
+            b"CONNECT example.com HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT example.com:0 HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT [::1 HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT [1.2.3.4]:443 HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT [example.com]:443 HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT [2606:4700::1]443 HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT 2606:4700::1:443 HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT example.com:443 HTTP/1.1\r\nX: \x00\r\n\r\n".as_slice(),
+            b"CONNECT bad\x07.com:443 HTTP/1.1\r\n\r\n".as_slice(),
+            b"\xff\xfe".as_slice(),
+        ] {
+            assert_eq!(
+                parse_http_connect_request(bad),
+                Err(HttpConnectParseError::BadRequest)
+            );
+        }
+
+        struct MockConnectUpstream {
+            target: SocketAddr,
+            fail: bool,
+        }
+        impl UpstreamConnector for MockConnectUpstream {
+            fn connect(
+                &self,
+                _target: SocketAddr,
+                _timeout: Duration,
+            ) -> crate::executor::ConnectFuture<'_> {
+                let target = self.target;
+                let fail = self.fail;
+                Box::pin(async move {
+                    if fail {
+                        return Err(crate::executor::UpstreamConnectError::ConnectionRefused);
+                    }
+                    let stream = TcpStream::connect(target)
+                        .await
+                        .map_err(|e| crate::executor::UpstreamConnectError::from_io_error(&e))?;
+                    let local = stream.local_addr().unwrap_or_else(|_| {
+                        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+                    });
+                    Ok((stream, local))
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()?;
+
+        rt.block_on(async {
+            let upstream_echo = TcpListener::bind("127.0.0.1:0").await?;
+            let upstream_addr = upstream_echo.local_addr()?;
+            let echo_task = tokio::spawn(async move {
+                if let Ok((mut s, _)) = upstream_echo.accept().await {
+                    let mut buf = [0_u8; 4];
+                    if s.read_exact(&mut buf).await.is_ok() {
+                        let _ = s.write_all(&buf).await;
+                    }
+                }
+            });
+
+            let budget = ResourceBudget::try_new(32, TimeoutBudget::default())?;
+            let cfg = ProxyConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), budget, 1024)?;
+            let ctrl = ProxyAdmissionController::new(
+                cfg,
+                LocalPeerAuthorizer::new(1000, MockUid(PeerUidLookup::Found(1000)))?,
+                BoundedResolver::new(
+                    DestinationPolicy::new(false, &[443])?,
+                    budget,
+                    Arc::new(MockDns(Ok(vec![IpAddr::V4(Ipv4Addr::new(
+                        162, 159, 136, 232,
+                    ))]))),
+                ),
+            );
+            let proxy = LocalLoopbackProxy::bind_ephemeral(ctrl).await?;
+            let proxy_addr = proxy.local_addr();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(proxy.serve_with_connector_until(
+                Arc::new(MockConnectUpstream {
+                    target: upstream_addr,
+                    fail: false,
+                }),
+                RelayConfig::default(),
+                Duration::from_millis(50),
+                async move {
+                    let _ = rx.await;
+                },
+            ));
+
+            // 1. SSRF 127.0.0.1 denied -> 403 Forbidden.
+            let mut c_ssrf = TcpStream::connect(proxy_addr).await?;
+            c_ssrf
+                .write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            let mut resp_ssrf = String::new();
+            c_ssrf.read_to_string(&mut resp_ssrf).await?;
+            assert!(resp_ssrf.starts_with("HTTP/1.1 403 Forbidden"));
+
+            // 2. MethodNotAllowed -> 405, BadRequest -> 400, Oversized -> 400.
+            let mut c_405 = TcpStream::connect(proxy_addr).await?;
+            c_405
+                .write_all(b"COPY example.com:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            let mut resp_405 = String::new();
+            c_405.read_to_string(&mut resp_405).await?;
+            assert!(resp_405.starts_with("HTTP/1.1 405 Method Not Allowed"));
+
+            let mut c_400 = TcpStream::connect(proxy_addr).await?;
+            c_400.write_all(b"CONNECT example.com HTTP/1.1\r\n\r\n").await?;
+            let mut resp_400 = String::new();
+            c_400.read_to_string(&mut resp_400).await?;
+            assert!(resp_400.starts_with("HTTP/1.1 400 Bad Request"));
+
+            let mut c_big = TcpStream::connect(proxy_addr).await?;
+            c_big.write_all(&vec![b'C'; super::MAX_HTTP_CONNECT_BYTES]).await?;
+            let mut resp_big = String::new();
+            c_big.read_to_string(&mut resp_big).await?;
+            assert!(resp_big.starts_with("HTTP/1.1 400 Bad Request"));
+
+            // 3. Valid CONNECT with pipelined payload -> 200 Connection Established + relay.
+            let mut c_ok = TcpStream::connect(proxy_addr).await?;
+            c_ok.write_all(
+                b"CONNECT updates.discord.com:443 HTTP/1.1\r\nHost: updates.discord.com:443\r\n\r\nPING",
+            )
+            .await?;
+            let mut ok_head = [0_u8; 39];
+            c_ok.read_exact(&mut ok_head).await?;
+            assert_eq!(&ok_head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let mut pong = [0_u8; 4];
+            c_ok.read_exact(&mut pong).await?;
+            assert_eq!(&pong, b"PING");
+            drop(c_ok);
+
+            let _ = tx.send(());
+            assert_eq!(task.await?, Ok(()));
+            let _ = echo_task.await;
+
+            // 4. Upstream connect error -> 502 Bad Gateway.
+            let cfg_fail = ProxyConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), budget, 1024)?;
+            let ctrl_fail = ProxyAdmissionController::new(
+                cfg_fail,
+                LocalPeerAuthorizer::new(1000, MockUid(PeerUidLookup::Found(1000)))?,
+                BoundedResolver::new(
+                    DestinationPolicy::new(false, &[443])?,
+                    budget,
+                    Arc::new(MockDns(Ok(vec![IpAddr::V4(Ipv4Addr::new(
+                        162, 159, 136, 232,
+                    ))]))),
+                ),
+            );
+            let proxy_fail = LocalLoopbackProxy::bind_ephemeral(ctrl_fail).await?;
+            let fail_addr = proxy_fail.local_addr();
+            let (tx_f, rx_f) = tokio::sync::oneshot::channel::<()>();
+            let task_f = tokio::spawn(proxy_fail.serve_with_connector_until(
+                Arc::new(MockConnectUpstream {
+                    target: upstream_addr,
+                    fail: true,
+                }),
+                RelayConfig::default(),
+                Duration::from_millis(50),
+                async move {
+                    let _ = rx_f.await;
+                },
+            ));
+            let mut c_502 = TcpStream::connect(fail_addr).await?;
+            c_502
+                .write_all(b"CONNECT updates.discord.com:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            let mut resp_502 = String::new();
+            c_502.read_to_string(&mut resp_502).await?;
+            assert!(resp_502.starts_with("HTTP/1.1 502 Bad Gateway"));
+            let _ = tx_f.send(());
+            assert_eq!(task_f.await?, Ok(()));
+
+            // 5. Handshake-only (`serve_until`) and DNS failure -> 502 Bad Gateway.
+            let proxy_no_relay = LocalLoopbackProxy::bind_ephemeral(ProxyAdmissionController::new(
+                ProxyConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), budget, 1024)?,
+                LocalPeerAuthorizer::new(1000, MockUid(PeerUidLookup::Found(1000)))?,
+                BoundedResolver::new(
+                    DestinationPolicy::new(false, &[443])?,
+                    budget,
+                    Arc::new(MockDns(Err(crate::resolver::DnsBackendError::LookupFailed))),
+                ),
+            ))
+            .await?;
+            let no_relay_addr = proxy_no_relay.local_addr();
+            let (tx_nr, rx_nr) = tokio::sync::oneshot::channel::<()>();
+            let task_nr = tokio::spawn(proxy_no_relay.serve_until(async move {
+                let _ = rx_nr.await;
+            }));
+            let mut c_dns_fail = TcpStream::connect(no_relay_addr).await?;
+            c_dns_fail
+                .write_all(b"CONNECT updates.discord.com:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            let mut resp_dns = String::new();
+            c_dns_fail.read_to_string(&mut resp_dns).await?;
+            assert!(resp_dns.starts_with("HTTP/1.1 502 Bad Gateway"));
+
+            let mut c_ip_nr = TcpStream::connect(no_relay_addr).await?;
+            c_ip_nr
+                .write_all(b"CONNECT 93.184.216.34:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            let mut resp_nr = String::new();
+            c_ip_nr.read_to_string(&mut resp_nr).await?;
+            assert!(resp_nr.starts_with("HTTP/1.1 502 Bad Gateway"));
+            let _ = tx_nr.send(());
+            assert_eq!(task_nr.await?, Ok(()));
 
             Ok::<(), Box<dyn Error>>(())
         })?;

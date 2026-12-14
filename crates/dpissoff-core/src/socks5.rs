@@ -164,6 +164,33 @@ impl Socks5Request {
         self.port
     }
 
+    /// Constructs a validated `CONNECT` [`Socks5Request`] from an address and non-zero port.
+    pub fn new_connect(addr: Socks5TargetAddr, port: u16) -> Result<Self, ProtocolError> {
+        if port == 0 {
+            return Err(ProtocolError::InvalidFormat {
+                protocol: "socks5",
+                detail: "destination port must be non-zero",
+            });
+        }
+        let validated_addr = match addr {
+            Socks5TargetAddr::Domain(domain) => {
+                if domain.is_empty() || domain.len() > 255 {
+                    return Err(ProtocolError::InvalidLength {
+                        protocol: "socks5",
+                        detail: "domain length must be 1..=255 bytes",
+                    });
+                }
+                Socks5TargetAddr::Domain(validate_ascii_hostname(domain.as_bytes(), "socks5")?)
+            }
+            other => other,
+        };
+        Ok(Self {
+            command: Socks5Command::Connect,
+            addr: validated_addr,
+            port,
+        })
+    }
+
     /// Enforces MVP command restriction, returning `ProtocolError::Unsupported`
     /// (`CommandNotSupported = 0x07`) for `BIND` and `UDP ASSOCIATE`.
     pub const fn ensure_mvp_supported(&self) -> Result<(), ProtocolError> {
@@ -654,5 +681,21 @@ mod tests {
                 max: 262
             })
         ));
+
+        // Direct CONNECT construction validates domain and non-zero port.
+        let ok_req = Socks5Request::new_connect(
+            Socks5TargetAddr::Domain("Updates.Discord.COM".to_owned()),
+            443,
+        );
+        assert!(matches!(
+            ok_req,
+            Ok(ref r)
+                if r.port() == 443
+                    && matches!(r.addr(), Socks5TargetAddr::Domain(d) if d == "updates.discord.com")
+        ));
+        assert!(
+            Socks5Request::new_connect(Socks5TargetAddr::Ipv4(Ipv4Addr::LOCALHOST), 0).is_err()
+        );
+        assert!(Socks5Request::new_connect(Socks5TargetAddr::Domain(String::new()), 443).is_err());
     }
 }

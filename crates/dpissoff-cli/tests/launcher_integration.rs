@@ -165,5 +165,37 @@ lockfile = "{lock_str}"
     let outcome = ok_launch.guard_mut().wait_bounded(Duration::from_secs(2))?;
     assert_eq!(outcome, Some(ChildExitOutcome::Exited(0)));
 
+    // 3. Opt-in `proxy_env = true` injects loopback `HTTPS_PROXY`/`HTTP_PROXY` while omitting `ALL_PROXY`.
+    let env_sleep = parse_profile_toml(
+        r#"
+version = 1
+name = "it-env-sleep"
+exec = "/usr/bin/sleep"
+kind = "generic"
+domains = ["example.com"]
+strategies = ["tlsrec:sni"]
+ports = [443]
+proxy_env = true
+"#,
+    )?;
+    let mut launched_env = launch_profile_app(
+        &env_sleep,
+        SessionId::parse("12345678")?,
+        proxy_addr,
+        uid,
+        LaunchMode::Direct,
+    )?;
+    let environ = fs::read(format!("/proc/{}/environ", launched_env.identity().pid()))?;
+    let vars: Vec<&str> = environ
+        .split(|&b| b == 0)
+        .filter_map(|raw| std::str::from_utf8(raw).ok())
+        .collect();
+    assert!(vars.contains(&"HTTPS_PROXY=http://127.0.0.1:44101"));
+    assert!(vars.contains(&"HTTP_PROXY=http://127.0.0.1:44101"));
+    assert!(!vars.iter().any(|v| v.starts_with("ALL_PROXY=")));
+    let _ = launched_env
+        .guard_mut()
+        .terminate_gracefully(Duration::from_millis(200))?;
+
     Ok(())
 }
