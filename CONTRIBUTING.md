@@ -1,28 +1,28 @@
-# DPIssOff'a Katkıda Bulunma Rehberi
+# Contributing to DPIssOff
 
-**Amaç:** DPIssOff geliştirme ortamını, derleme ve test iş akışını, kod stili ve commit kurallarını, katkı lisanslama sürecini ve güvenlik bildirimi yönlendirmesini özetler.  
-**Proje Durumu:** Faz 3 Core Implementation — Milestone 1 (`feature/workspace-foundation`; Architecture V2 Freeze tamamlandı, `MIT OR Apache-2.0`).
+**Purpose:** Summarizes the DPIssOff development environment, build and test workflow, code style and commit rules, contribution licensing process, and security reporting guidelines.  
+**Project Status:** Phase 3 Core Implementation — Milestone 1 (`feature/workspace-foundation`; Architecture V2 Freeze complete, `MIT OR Apache-2.0`).
 
-## İçindekiler
-- [1. Geliştirme Ortamı](#1-geliştirme-ortamı)
-- [2. Derleme ve Test İş Akışı](#2-derleme-ve-test-iş-akışı)
-- [3. Kod Stili ve Commit Kuralları](#3-kod-stili-ve-commit-kuralları)
-- [4. Katkı Lisanslaması ve Güvenlik Bildirimi](#4-katkı-lisanslaması-ve-güvenlik-bildirimi)
-
----
-
-## 1. Geliştirme Ortamı
-
-DPIssOff birincil olarak **Arch Linux (`x86_64`)** üzerinde geliştirilir:
-- **Gerekli Araçlar (Faz 3+ kodlama başladığında):** `rustup` / `rust` (stable toolchain, `rust-toolchain.toml` ile sabitlenir), `systemd` + `cgroup v2`.
-- **Opsiyonel Test Araçları (yalnız test lab/CI için):** `iproute2`, `tcpdump`, `openssl`, `cargo-deny`, `cargo-fuzz` (nightly yalnız fuzzing için).
-- Rootless MVP testleri sistem ayarlarını veya firewall'u değiştirmez. İsteğe bağlı çok kullanıcılı (`UID 1000 vs 1001`) veya ilerideki Faz 7 testleri yerel sistem yerine izole bir VM (QEMU / `virtme-ng`) içinde çalıştırılmalıdır.
+## Table of Contents
+- [1. Development Environment](#1-development-environment)
+- [2. Build and Test Workflow](#2-build-and-test-workflow)
+- [3. Git Workflow, Code Style, and Commit Rules](#3-git-workflow-code-style-and-commit-rules)
+- [4. Contribution Licensing and Security Reporting](#4-contribution-licensing-and-security-reporting)
 
 ---
 
-## 2. Derleme ve Test İş Akışı
+## 1. Development Environment
 
-*(Faz 3 `Milestone 1` ile birlikte aşağıdaki workspace kontrolleri etkindir; `cargo deny check` aracı kurulu olan ortamlarda/CI'da çalıştırılır.)*
+DPIssOff is primarily developed on **Arch Linux (`x86_64`)**:
+- **Required Tools (once Phase 3+ coding begins):** `rustup` / `rust` (stable toolchain, pinned via `rust-toolchain.toml`), `systemd` + `cgroup v2`.
+- **Optional Test Tools (for test lab/CI only):** `iproute2`, `tcpdump`, `openssl`, `cargo-deny`, `cargo-fuzz` (nightly for fuzzing only).
+- Rootless MVP tests do not modify system settings or the firewall. Optional multi-user (`UID 1000 vs 1001`) or future Phase 7 tests must be run inside an isolated VM (QEMU / `virtme-ng`) rather than on the local system.
+
+---
+
+## 2. Build and Test Workflow
+
+*(With Phase 3 `Milestone 1`, the following workspace checks are active; `cargo deny check` is run in environments/CI where installed.)*
 
 ```bash
 cargo fmt --check
@@ -31,31 +31,31 @@ cargo test --workspace
 cargo deny check
 ```
 
-Rootless ağ izolasyon testleri için (`T-V2-3.7`):
+For rootless network isolation tests (`T-V2-3.7`):
 ```bash
 ./testkit/lab/run-isolation-tests.sh
 ```
 
 ---
 
-## 3. Git İş Akışı, Kod Stili ve Commit Kuralları
+## 3. Git Workflow, Code Style, and Commit Rules
 
-- Tüm katkılar [AGENTS.md](./AGENTS.md) içindeki güvenlik, 2-crate sınırı (`dpissoff-core` + `dpissoff-cli`) ve süreç kurallarına uymak zorundadır.
-- Tek aktif mimari kaynağı [docs/](./docs/README.md) dizinidir; [audit/](./audit/AUDIT_REPORT.md) yalnızca tarihsel referanstır.
-- **Branch Stratejisi:** Kalıcı branch'ler `main` ve `develop`'tır. Yeni çalışmalar `develop` üzerinden `research/<topic>`, `feature/<feature-name>`, `fix/<issue-name>`, `refactor/<component>` veya `docs/<topic>` olarak açılır ve inceleme + test kapısı sonrası `develop` ile birleştirilir. `release/<version>` ve `hotfix/<issue-name>` değişiklikleri hem `main` hem `develop` üzerinde korunur.
-- **Tarihçe ve Force-Push Koruması:** `main` ve `develop` branch'lerinde `--force` push ve commit geçmişini yeniden yazma yasaktır. Sürümler Semantic Versioning (`v0.1.0` vb.) ile etiketlenir.
-- **Atomic & Conventional Commits 1.0.0:** Desteklenen tipler `feat`, `fix`, `docs`, `refactor`, `test`, `perf`, `build`, `ci`, `chore`, `revert`. Mesajlar İngilizce ve imperative mood olmalıdır; commit öncesi staged diff içinde gizli veri, anahtar veya `pcap` bulunmadığı doğrulanmalıdır:
+- All contributions must follow the security, 2-crate boundary (`dpissoff-core` + `dpissoff-cli`), and process rules in [AGENTS.md](./AGENTS.md).
+- The [docs/](./docs/README.md) directory is the sole active architectural source; [audit/](./audit/AUDIT_REPORT.md) is historical reference only.
+- **Branch Strategy:** Permanent branches are `main` and `develop`. New work is branched from `develop` as `research/<topic>`, `feature/<feature-name>`, `fix/<issue-name>`, `refactor/<component>`, or `docs/<topic>` and merged back into `develop` after review and test gate passage. `release/<version>` and `hotfix/<issue-name>` changes are preserved on both `main` and `develop`.
+- **History and Force-Push Protection:** `--force` push and rewriting commit history on `main` and `develop` branches are prohibited. Releases are tagged with Semantic Versioning (`v0.1.0`, etc.).
+- **Atomic & Conventional Commits 1.0.0:** Supported types are `feat`, `fix`, `docs`, `refactor`, `test`, `perf`, `build`, `ci`, `chore`, `revert`. Messages must be in English and imperative mood; verify before committing that the staged diff contains no secrets, keys, or `pcap` files:
   - `feat(core): add TLS ClientHello SNI parser`
   - `fix(proxy): enforce fail-closed NETLINK_SOCK_DIAG UID check`
   - `docs(adr): update ADR-V2-003 after POC-01`
   - `test(lab): add TEST-V2-E01 pcap isolation comparison`
-- Mevcut DPI atlatma araçlarından (GoodbyeDPI, Zapret, ByeDPI, SpoofDPI) doğrudan kod kopyalamayın; fikir esinlenmelerini referanslayın.
+- Do not copy code directly from existing DPI circumvention tools (GoodbyeDPI, Zapret, ByeDPI, SpoofDPI); reference conceptual inspirations instead.
 
 ---
 
-## 4. Katkı Lisanslaması ve Güvenlik Bildirimi
+## 4. Contribution Licensing and Security Reporting
 
-- **Çift Lisanslama (`MIT OR Apache-2.0` — `OQ-08` Onaylandı):** DPIssOff, [LICENSE-MIT](./LICENSE-MIT) veya [LICENSE-APACHE](./LICENSE-APACHE) (`SPDX: MIT OR Apache-2.0`) koşulları altında çift lisanslıdır (`ADR-V2-008`). Gelecekteki Cargo workspace yapılandırmasında (`Cargo.toml`) `license = "MIT OR Apache-2.0"` kullanılacaktır.
-- **Katkı Koşulu (Inbound = Outbound):** Aksi katkı sahibince açıkça belirtilmedikçe (Apache-2.0 Bölüm 5 anlamında), DPIssOff deposuna dahil edilmek üzere kasıtlı olarak gönderilen tüm katkılar ek şart veya kısıtlama olmaksızın aynı şekilde **`MIT OR Apache-2.0`** çift lisansı kapsamında sunulmuş kabul edilir. Hafif **Developer Certificate of Origin (`Signed-off-by`)** modeli planlanmaktadır.
-- **Güvenlik Açıkları:** Güvenlik açıklarını herkese açık GitHub issue'su olarak **açmayın**. Süreç için [docs/SECURITY.md](./docs/SECURITY.md#7-ölçülebilir-güvenlik-garantileri-ve-bildirim-politikası) bölümünü izleyin.
-- **Davranış Kuralları:** Teknik eleştiriler fikirlere ve koda yönelik olmalı, kişisel saldırı içermemelidir.
+- **Dual Licensing (`MIT OR Apache-2.0` — `OQ-08` Approved):** DPIssOff is dual-licensed under [LICENSE-MIT](./LICENSE-MIT) or [LICENSE-APACHE](./LICENSE-APACHE) (`SPDX: MIT OR Apache-2.0`) (`ADR-V2-008`). The future Cargo workspace configuration (`Cargo.toml`) will use `license = "MIT OR Apache-2.0"`.
+- **Contribution Terms (Inbound = Outbound):** Unless explicitly stated otherwise by the contributor (within the meaning of Apache-2.0 Section 5), all contributions intentionally submitted for inclusion in the DPIssOff repository are deemed submitted under the same **`MIT OR Apache-2.0`** dual license without additional terms or restrictions. A lightweight **Developer Certificate of Origin (`Signed-off-by`)** model is planned.
+- **Security Vulnerabilities:** Do **not** open public GitHub issues for security vulnerabilities. Follow [docs/SECURITY.md](./docs/SECURITY.md#7-measurable-security-guarantees-and-disclosure-policy).
+- **Code of Conduct:** Technical criticism must target ideas and code, not include personal attacks.

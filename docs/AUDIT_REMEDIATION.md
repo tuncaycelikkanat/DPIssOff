@@ -1,279 +1,279 @@
-# DPIssOff — Denetim İyileştirme ve Denetimin Denetimi (`AUDIT_REMEDIATION`)
+# DPIssOff — Audit Remediation and Audit-of-the-Audit (`AUDIT_REMEDIATION`)
 
-Bu belge; `audit/` altındaki bağımsız teknik denetim raporunu (`FINDINGS.md`, `REMEDIATION_PLAN.md`, `FINAL_VERDICT.md`), bu denetimin kendi teknik boşluklarını (§1) ve tüm 14 bulgu ile 14 `REM-*` görevinin Architecture V2 içindeki kesin kararlarını kayıt altına alır.
+This document records the independent technical audit report under `audit/` (`FINDINGS.md`, `REMEDIATION_PLAN.md`, `FINAL_VERDICT.md`), the audit's own technical gaps (§1), and the final Architecture V2 dispositions of all 14 findings and 14 `REM-*` tasks.
 
 > [!IMPORTANT]
-> Bu aşamada hiçbir düzeltme henüz kodla uygulanmamıştır. Bu nedenle **hiçbir bulgu `RESOLVED` olarak işaretlenmemiştir**. Mevcut statüler `SPECIFIED IN V2`, `PENDING POC` veya `DEFERRED TO PHASE 7` olarak tutulur.
+> At this stage, no fix has been implemented in code yet. Therefore, **no finding is marked `RESOLVED`**. Current statuses are tracked as `SPECIFIED IN V2`, `PENDING POC`, or `DEFERRED TO PHASE 7`.
 
 ---
 
-## 1. Denetimin Denetimi (Bağımsız Teknik Sorgulama)
+## 1. Audit of the Audit (Independent Technical Scrutiny)
 
-Önceki denetim raporu (`audit/`) birçok gerçek çelişkiyi yakalamış olsa da, bazı önerileri aşırı kesin veya kapsamı aşan genellemeler içermektedir. Aşağıda 6 kritik alan yeniden değerlendirilmiştir.
+Although the prior audit report (`audit/`) caught many real contradictions, several of its recommendations contained overly absolute claims or scope-exceeding generalizations. Six critical areas are re-evaluated below.
 
-### 1.1 UID Doğrulaması Uygulama Kimliği Değildir
+### 1.1 UID Verification Is Not Application Identity
 
-Antigravity denetimi, loopback SOCKS5 dinleyicisinde `NETLINK_SOCK_DIAG` ile peer UID doğrulaması (`idiag_uid == geteuid()`) önermiştir (`SEC-001`, `EXP-01`). Bu önerinin teknik sınırları V2'de kesin biçimde ayrıştırılmıştır:
+The Antigravity audit recommended peer UID verification via `NETLINK_SOCK_DIAG` (`idiag_uid == geteuid()`) on the loopback SOCKS5 listener (`SEC-001`, `EXP-01`). V2 strictly separates the technical boundaries of this recommendation:
 
-- **`NETLINK_SOCK_DIAG` yalnızca kullanıcı düzeyi (UID) kontrolüdür (`VERIFIED BY SOURCE` — `net/ipv4/inet_diag.c`, `sk_uid(sk)`).** Aynı Linux kullanıcısı (`UID 1000`) altında çalışan Discord, Firefox, Steam, `curl` veya yetkisiz bir tarayıcı eklentisi aynı `UID` değerini taşır.
-- **`EXP-01` deneyi (`audit/TEST_RESULTS.md`) yalnızca aynı süreç ve aynı `UID=1000` içindeki bir TCP bağlantısında `idiag_uid=1000` okunduğunu göstermiştir (`PARTIALLY VERIFIED`).** Bu deneyden ne cross-user (`UID 1001 -> UID 1000`) ne de aynı kullanıcı içi uygulama kimliği doğrulaması garantisi çıkarılamaz.
-- **Ephemeral port (`127.0.0.1:0`) kimlik doğrulama mekanizması değildir:** Aynı kullanıcı altındaki herhangi bir süreç `/proc/net/tcp`, `ss`, `NETLINK_SOCK_DIAG` veya `/proc/<pid>/cmdline` üzerinden açık loopback portu keşfedip bağlanabilir.
-- **Loopback üzerinde dinlemek tek başına güvenlik sınırı değildir:** Yerel servislere pivot (SSRF) riski nedeniyle destination IP ve port politikası (`REQ-V2-S03`) zorunludur.
+- **`NETLINK_SOCK_DIAG` is strictly a user-level (UID) check (`VERIFIED BY SOURCE` — `net/ipv4/inet_diag.c`, `sk_uid(sk)`).** Discord, Firefox, Steam, `curl`, or an unauthorized browser extension running under the same Linux user (`UID 1000`) carry the exact same `UID`.
+- **`EXP-01` (`audit/TEST_RESULTS.md`) only showed `idiag_uid=1000` on a TCP connection within the same process and same `UID=1000` (`PARTIALLY VERIFIED`).** That experiment guarantees neither cross-user rejection (`UID 1001 -> UID 1000`) nor intra-user application identity verification.
+- **An ephemeral port (`127.0.0.1:0`) is not an authentication mechanism:** Any process under the same user can discover and connect to the open loopback port via `/proc/net/tcp`, `ss`, `NETLINK_SOCK_DIAG`, or `/proc/<pid>/cmdline`.
+- **Listening on loopback alone is not a security boundary:** Destination IP and port policy (`REQ-V2-S03`) is mandatory due to pivot (SSRF) risk to local services.
 
-**MVP (`v0.1`) Garanti Ayrımı (5 Garanti):**
+**MVP (`v0.1`) Guarantee Breakdown (5 Guarantees):**
 
-| # | Garanti İfadesi | MVP V2 Durumu | Kanıt / Gerekçe |
+| # | Guarantee Statement | MVP V2 Status | Evidence / Rationale |
 | :-: | :--- | :--- | :--- |
-| 1 | **Seçilmeyen uygulamaların ağ ayarlarının değiştirilmemesi** | **SAĞLANIR** (`REQ-V2-I01`) | Sistem proxy/DNS/firewall değiştirilmez; `ALL_PROXY`/`HTTPS_PROXY` env enjekte edilmez. |
-| 2 | **Seçilen uygulamanın desteklenen bağlantılarının işlenmesi** | **KOŞULLU SAĞLANIR** (`REQ-V2-F02`, `REQ-V2-F07`) | Yalnızca `--proxy-server` flag'ini onurlandıran Chromium/Electron TCP akışları kapsanır; gerçek kapsam `POC-02` ile doğrulanacaktır. |
-| 3 | **Diğer kullanıcıların proxy erişiminin engellenmesi** | **TASARIMDA SAĞLANIR, VM DOĞRULAMASI BEKLER** (`REQ-V2-S02`, `REQ-V2-I02`) | `NETLINK_SOCK_DIAG` (`idiag_uid == geteuid()`) + fail-closed politikası (`PARTIALLY VERIFIED`, çok kullanıcılı `POC-07` gerekir). |
-| 4 | **Aynı kullanıcıya ait diğer süreçlerin proxy erişiminin engellenmesi** | **SAĞLANAMAZ (KAPSAM DIŞI)** | Linux UID güven sınırı içinde aynı UID süreçleri loopback portu görüp bağlanabilir; `sock_diag` bunu engellemez. |
-| 5 | **Seçilen uygulamanın bütün ağ trafiğinin kapsanması** | **SAĞLANAMAZ (MVP SINIRI)** | Node.js core modülleri, harici updater'lar, UDP medya ve sistem DNS (`nss-resolve`) `--proxy-server` dışında kalabilir (`THEORETICAL`, `POC-02`/`POC-09`). |
+| 1 | **Not modifying unselected applications' network settings** | **GUARANTEED** (`REQ-V2-I01`) | System proxy/DNS/firewall are unchanged; `ALL_PROXY`/`HTTPS_PROXY` env vars are not injected. |
+| 2 | **Processing supported connections of the selected application** | **CONDITIONALLY GUARANTEED** (`REQ-V2-F02`, `REQ-V2-F07`) | Covers only Chromium/Electron TCP streams that honor `--proxy-server`; actual coverage will be verified in `POC-02`. |
+| 3 | **Blocking proxy access by other users** | **GUARANTEED IN DESIGN, AWAITS VM VERIFICATION** (`REQ-V2-S02`, `REQ-V2-I02`) | `NETLINK_SOCK_DIAG` (`idiag_uid == geteuid()`) + fail-closed policy (`PARTIALLY VERIFIED`, multi-user `POC-07` required). |
+| 4 | **Blocking proxy access by other processes of the same user** | **NOT GUARANTEED (OUT OF SCOPE)** | Within the Linux UID trust boundary, same-UID processes can observe and connect to the loopback port; `sock_diag` does not block this. |
+| 5 | **Covering all network traffic of the selected application** | **NOT GUARANTEED (MVP LIMITATION)** | Node.js core modules, external updaters, UDP media, and system DNS (`nss-resolve`) may remain outside `--proxy-server` (`THEORETICAL`, `POC-02`/`POC-09`). |
 
-### 1.2 TCP Stream ve Paket Sınırları
+### 1.2 TCP Stream and Packet Boundaries
 
-Denetimdeki `EXP-03` deneyi, `TCP_NODELAY=1` açıkken bile iki ayrı `write()` çağrısının (`"HELLO"`, `"WORLD"`) loopback `recv()` tarafında tek çağrıda (`'HELLOWORLD'`) okunabildiğini göstermiştir (`VERIFIED BY EXPERIMENT` — yalnızca alıcı/stream birleşimi için). Ancak bu deney **ağ üzerinde kaç TCP segmenti gönderildiğinin kanıtı değildir**:
+Experiment `EXP-03` in the audit showed that even with `TCP_NODELAY=1` enabled, two separate `write()` calls (`"HELLO"`, `"WORLD"`) can be read in a single `recv()` call (`'HELLOWORLD'`) on loopback (`VERIFIED BY EXPERIMENT` — for receiver/stream coalescing only). However, that experiment is **not proof of how many TCP segments were sent on the wire**:
 
-- **Application write boundaries:** Uygulamanın `write()` / `send()` çağrıları yalnızca kernel soket gönderme tamponuna veri kopyalar (`VERIFIED BY SOURCE` — `tcp(7)`).
-- **TCP stream semantics:** TCP mesaj sınırı taşımayan bayt akışıdır; alıcı `recv()` tek `write()`'ı bölebilir veya birden fazla segmenti birleştirebilir.
-- **TCP segment boundaries (wire-level):** Ağ arayüzünden çıkan gerçek TCP segmentleri `tcp_write_xmit()`, Nagle, tail coalescing, MSS/PMTU ve zamanlamaya bağlıdır; yalnızca `veth`/`NIC` üzerinde `tcpdump` yakalamasıyla (`POC-17`) gözlemlenebilir.
-- **TLS record boundaries (`RFC 8446` §5.1):** `tlsrec` tekniği bayt akışı içine birden fazla `TLSPlaintext` (`0x16`) başlığı yerleştirir; bu uygulama düzeyi bayt çerçevelemesi olduğundan kernel segmentleri birleştirse bile korunur (`VERIFIED BY SOURCE`).
-- **Receiver buffering:** Alıcı soketin `recv()` zamanlaması (ör. `EXP-03`'teki `20 ms` bekleme) ayrı gelen segmentleri tek userspace okumada birleştirir; bu nedenle alıcı `recv()` sayısı wire segment sayısını ölçemez.
-- **Kernel offload (TSO/GSO/GRO):** NIC donanım/yazılım offload katmanı küçük segmentleri birleştirebilir veya büyük yazmaları MSS parçalarına bölebilir (`VERIFIED BY SOURCE`).
+- **Application write boundaries:** Application `write()` / `send()` calls only copy data into the kernel socket send buffer (`VERIFIED BY SOURCE` — `tcp(7)`).
+- **TCP stream semantics:** TCP is a byte stream without message boundaries; receiver `recv()` may split a single `write()` or coalesce multiple segments.
+- **TCP segment boundaries (wire-level):** Actual TCP segments leaving the network interface depend on `tcp_write_xmit()`, Nagle, tail coalescing, MSS/PMTU, and timing; they can only be observed via `tcpdump` capture on `veth`/`NIC` (`POC-17`).
+- **TLS record boundaries (`RFC 8446` §5.1):** The `tlsrec` technique inserts multiple `TLSPlaintext` (`0x16`) headers into the byte stream; because this is application-level byte framing, it is preserved even if the kernel coalesces segments (`VERIFIED BY SOURCE`).
+- **Receiver buffering:** The receiving socket's `recv()` timing (e.g., the `20 ms` sleep in `EXP-03`) coalesces separately arriving segments into one userspace read; thus receiver `recv()` count cannot measure wire segment count.
+- **Kernel offload (TSO/GSO/GRO):** The NIC hardware/software offload layer may coalesce small segments or split large writes into MSS chunks (`VERIFIED BY SOURCE`).
 
-*V2 Kararı:* `split` stratejisi wire segmentasyonu kesinliği garanti etmeyen ikincil/tamamlayıcı bir stream adımı olarak belgelenir; gerçek wire davranışı `POC-17` (`veth` + `tcpdump`) ile ölçülmeden başarılı kabul edilmez. `TCP_MAXSEG` (`mss`) kalıcı hız düşüşü nedeniyle `MUST` olmaktan çıkarılıp `COULD` seviyesine indirilmiştir.
+*V2 Decision:* The `split` strategy is documented as a secondary/complementary stream step that does not guarantee wire segmentation certainty; it is not considered successful until real wire behavior is measured with `POC-17` (`veth` + `tcpdump`). `TCP_MAXSEG` (`mss`) is downgraded from `MUST` to `COULD` due to permanent throughput degradation.
 
-### 1.3 Saf Rust Netlink Zorunlu Değildir
+### 1.3 Pure Rust Netlink Is Not Mandatory
 
-Denetim, `libnftables` C FFI yerine saf Rust netlink (`NETLINK_NETFILTER`) kullanımını P0 zorunluluğu ilan etmiştir (`ARCH-002`, `REM-004`). V2'nin bağımsız değerlendirmesi:
+The audit declared using pure Rust netlink (`NETLINK_NETFILTER`) instead of `libnftables` C FFI a P0 mandate (`ARCH-002`, `REM-004`). V2's independent evaluation:
 
-- **Lisans tespiti doğrudur (`VERIFIED BY SOURCE`):** Netfilter `COPYING` dosyası `nftables` / `libnftables` için açıkça **`GPL-2.0-only`** ("or any later version" yok) belirtir; `GPL-3.0-or-later` ve `Apache-2.0` ile uyumsuzdur.
-- **Ancak "saf Rust netlink otomatik olarak daha güvenli ve sürdürülebilirdir" çıkarımı abartılıdır:**
-  - `NETLINK_NETFILTER` / `nfnetlink` batch + `nft_expr` (özellikle `socket cgroupv2`, `nat redirect`, `reject`, `set` interval elemanları) netlink attribute ikili kodlaması karmaşıktır ve kernel ABI'siyle birebir uyumlu bakım ister.
-  - Rust ekosistemindeki saf Rust `nftables` crate'lerinin (`rustables` vb.) olgunluğu ve bakım sürekliliği sınırlıdır (`ASSUMPTION`); ham `AF_NETLINK` attribute parser/serializer yazmak da ciddi geliştirme ve test maliyeti doğurur.
-  - Buna karşın helper süreci ayrı bir TCB olduğu için `nft` C FFI (`GPL-2.0-only` uyumlu bir dağıtım sınırı veya ayrı süreç sınırı) vs saf Rust netlink kıyası **Faz 7'de (A2 helper aşamasında)** yapılmalıdır.
-- **MVP Ön Koşulu Değildir:** Architecture V2 MVP'de (`v0.1`) `dpissoff-helper`, `nftables` ve netfilter kural yönetimi **bulunmaz**. Dolayısıyla netlink kütüphanesi seçimi Faz 0/MVP blokajı değildir (`ADR-V2-002`, `ADR-V2-008`).
+- **The license finding is accurate (`VERIFIED BY SOURCE`):** The Netfilter `COPYING` file explicitly specifies **`GPL-2.0-only`** ("or any later version" absent) for `nftables` / `libnftables`, which is incompatible with `GPL-3.0-or-later` and `Apache-2.0`.
+- **However, the conclusion that "pure Rust netlink is automatically safer and more maintainable" is overstated:**
+  - Binary netlink attribute encoding for `NETLINK_NETFILTER` / `nfnetlink` batches + `nft_expr` (especially `socket cgroupv2`, `nat redirect`, `reject`, and `set` interval elements) is complex and requires exact maintenance against the kernel ABI.
+  - Pure Rust `nftables` crates in the Rust ecosystem (`rustables`, etc.) have limited maturity and maintenance continuity (`ASSUMPTION`); writing a raw `AF_NETLINK` attribute parser/serializer also incurs substantial development and testing cost.
+  - Conversely, because the helper process is a separate TCB, the comparison between `nft` C FFI (a `GPL-2.0-only`-compatible distribution boundary or separate process boundary) vs pure Rust netlink should be made **in Phase 7 (during the A2 helper phase)**.
+- **Not an MVP Prerequisite:** Architecture V2 MVP (`v0.1`) has **no** `dpissoff-helper`, `nftables`, or netfilter rule management. Therefore, netlink library choice is not a Phase 0/MVP blocker (`ADR-V2-002`, `ADR-V2-008`).
 
-### 1.4 Firewall `flags owner` Problemi (`COMPAT-001`)
+### 1.4 Firewall `flags owner` Issue (`COMPAT-001`)
 
-Denetim, `table inet dpissoff { flags owner }` kullanımının `nft flush ruleset` ve `sudo nft delete table` komutlarını `EPERM` ile kırdığını belirtmiştir:
+The audit noted that using `table inet dpissoff { flags owner }` breaks `nft flush ruleset` and `sudo nft delete table` with `EPERM`:
 
-- **Kernel/nftables mekanizması birincil kaynakla doğrulanmıştır (`VERIFIED BY SOURCE`):** Linux `net/netfilter/nf_tables_api.c` (`NFT_TABLE_F_OWNER`, `nlportid` kontrolü) ve `firewalld` `NftablesTableOwner` belgeleri, `owner` bayraklı tabloların sahip netlink soketi dışında (root dahil) değiştirilmesini/silinmesini `EPERM` ile reddettiğini doğrular.
-- **Deneysel doğrulama eksiktir (`NOT VERIFIED BY EXPERIMENT`):** `EXP-04` ortamında `CAP_NET_ADMIN` ve `unshare` kapalı olduğu için bu davranış VM üzerinde henüz çalıştırılarak test edilmemiştir.
-- **V2 Kararı:** `COMPAT-001` teknik bulgusu geçerlidir, ancak MVP'de hiçbir firewall/nftables değişikliği yapılmayacağı için bu konunun çözümü (`flags owner` kaldırma + `ExecStopPost` veya izole tablo yaşam döngüsü) **Faz 7 (Future Architecture)** tasarımına ertelenmiştir.
+- **The kernel/nftables mechanism is verified by primary source (`VERIFIED BY SOURCE`):** Linux `net/netfilter/nf_tables_api.c` (`NFT_TABLE_F_OWNER`, `nlportid` check) and `firewalld` `NftablesTableOwner` documentation confirm that tables with the `owner` flag reject modification/deletion with `EPERM` from any socket other than the owning netlink socket (including root).
+- **Experimental verification is missing (`NOT VERIFIED BY EXPERIMENT`):** Because `CAP_NET_ADMIN` and `unshare` were disabled in the `EXP-04` environment, this behavior has not yet been executed and tested in a VM.
+- **V2 Decision:** Technical finding `COMPAT-001` is valid, but because no firewall/nftables changes are made in the MVP, resolving it (removing `flags owner` + `ExecStopPost` or isolated table lifecycle) is deferred to the **Phase 7 (Future Architecture)** design.
 
-### 1.5 UDP ve Discord Uyumluluğu (`COMPAT-002`)
+### 1.5 UDP and Discord Compatibility (`COMPAT-002`)
 
-- TCP/SOCKS5 proxy desteği ile tam Discord uyumluluğu **eş anlamlı değildir**.
-- Discord'un sesli görüşme, görüntülü görüşme ve ekran paylaşımı bileşenlerinin UDP (`STUN`/`DTLS-SRTP`/`RTP`) davranışı ve hedef ISP'nin UDP engelleme durumu henüz ölçülmemiştir (`UNKNOWN`).
-- Stream düzeyi TCP proxy (`v0.1`) UDP medya akışlarını yakalayamaz ve değiştiremez.
-- V2'de UDP/NFQUEUE (`A3`) erken MVP'ye zorla sokulmaz; bunun yerine [DISCORD_COMPATIBILITY.md](./DISCORD_COMPATIBILITY.md) içinde her özellik ayrı statüyle (hiçbiri `VERIFIED SUPPORTED` olmadan) dürüstçe tanımlanır ve README/pazarlama dilinde "tam Discord desteği" iddiası **yasaklanır**.
+- TCP/SOCKS5 proxy support is **not synonymous** with full Discord compatibility.
+- The UDP (`STUN`/`DTLS-SRTP`/`RTP`) behavior of Discord's voice, video, and screen-sharing components and target ISP UDP blocking status have not yet been measured (`UNKNOWN`).
+- A stream-level TCP proxy (`v0.1`) cannot intercept or modify UDP media flows.
+- In V2, UDP/NFQUEUE (`A3`) is not forced into an early MVP; instead, each feature is honestly specified with an individual status (none `VERIFIED SUPPORTED`) in [DISCORD_COMPATIBILITY.md](./DISCORD_COMPATIBILITY.md), and claiming "full Discord support" in README/marketing copy is **prohibited**.
 
-### 1.6 P0 Kapsamının Daraltılması (Daemonsuz MVP Kararı)
+### 1.6 Narrowing P0 Scope (Daemonless MVP Decision)
 
-İlk denetimin `REMEDIATION_PLAN.md` belgesi `REM-014` (daemonsuz MVP değerlendirmesi) görevini `P3` sonrasına koyarken, `P0` içine `REM-004` (`libnftables` vs saf Rust netlink) ve `REM-005` (`flags owner` vs `flush ruleset`) gibi A2 helper konularını sokmuştur. Bu sıralama tutarsızdır:
+The initial audit's `REMEDIATION_PLAN.md` placed `REM-014` (daemonless MVP evaluation) after `P3`, while putting A2 helper issues such as `REM-004` (`libnftables` vs pure Rust netlink) and `REM-005` (`flags owner` vs `flush ruleset`) into `P0`. That ordering is inconsistent:
 
-- Eğer `v0.1` MVP **rootless, daemonsuz ve oturum tabanlı** olacaksa `dpissoff-helper`, `nftables`, `flags owner`, `Global Mode`, `eBPF`, `NFQUEUE`, `dpissoffd.service` ve sistem geneli crash reconciliation MVP'den tamamen çıkarılır.
-- Bu nedenle `REM-014` V2'de **Faz 0 erken mimari kararı** yapılmıştır; `REM-004`, `REM-005`, `REM-011`, `REM-012`, `REM-013` ise Faz 7'ye taşınmıştır.
+- If the `v0.1` MVP is **rootless, daemonless, and session-based**, then `dpissoff-helper`, `nftables`, `flags owner`, `Global Mode`, `eBPF`, `NFQUEUE`, `dpissoffd.service`, and system-wide crash reconciliation are removed entirely from the MVP.
+- Therefore, in V2, `REM-014` was promoted to a **Phase 0 early architectural decision**; `REM-004`, `REM-005`, `REM-011`, `REM-012`, and `REM-013` were moved to Phase 7.
 
 ---
 
-## 2. Bütün Denetim Bulgularının Değerlendirilmesi (`ARCH-001`..`DOC-001`)
+## 2. Evaluation of All Audit Findings (`ARCH-001`..`DOC-001`)
 
-| Finding ID | Karar | Kısa Gerekçe | Hedef Sürüm |
+| Finding ID | Decision | Brief Rationale | Target Version |
 | :--- | :---: | :--- | :--- |
-| `ARCH-001` | **ACCEPT** | Paylaşılan port çoklu profili kırar; oturum başına ephemeral port ile çözülür | `v0.1` (MVP) |
-| `COMPAT-001` | **PARTIALLY ACCEPT** | Kernel `EPERM` riski `VERIFIED BY SOURCE`, ancak henüz deneysel ölçülmedi; MVP'de `nft` yok | Faz 7 (`A2`) |
-| `SEC-001` | **PARTIALLY ACCEPT** | Loopback `NO AUTH` + SSRF açığı geçerli; ancak `sock_diag` yalnızca cross-UID sınırıdır, app kimliği değildir | `v0.1` (MVP) |
-| `SEC-002` | **PARTIALLY ACCEPT** | Helper `CAP_NET_ADMIN` ve TOCTOU riskleri geçerli; saf Rust netlink zorlaması abartılı; helper MVP'de yok | Faz 7 (`A2`) |
-| `ARCH-002` | **PARTIALLY ACCEPT** | `libnftables` `GPL-2.0-only` çelişkisi `VERIFIED BY SOURCE`; P0 saf Rust netlink zorunluluğu MVP'de gereksiz | Faz 0 (`ADR-V2-008`) / Faz 7 |
-| `PERF-001` | **ACCEPT** | `4096` bağlantı × 2 FD / RAM / Tokio `512` thread çelişkisi matematiksel olarak doğru | `v0.1` (MVP) |
-| `ISO-001` | **ACCEPT** | `systemd` scope ağ izolasyonu değildir; `--slice=app.slice` ve wrapper single-instance eksikti | `v0.1` (MVP) |
-| `COMPAT-002` | **PARTIALLY ACCEPT** | Ürün beklentisi riski gerçek; çözüm erken `NFQUEUE` değil dürüst kapsam sözleşmesi + `POC-02`/`POC-17` | `v0.1` (MVP kapsam) / Faz 7 (`UDP`) |
-| `REL-001` | **ACCEPT** | A1 doğal fail-closed, daemon restart ephemeral portta bozulur; daemonsuz oturum bunu sadeleştirir | `v0.1` (MVP) / Faz 7 (`A2`) |
-| `SEC-003` | **ACCEPT** | `PrivateTmp=yes` user unit'te `226/NAMESPACE` verir; MVP'de daemon unit yok, kural Faz 7'de korunur | `v0.1` (kaldırıldı) / Faz 7 |
-| `ARCH-003` | **ACCEPT** | 5 crate + always-on daemon + IPC MVP için aşırı mühendislik; 2 crate daemonsuz V2 seçildi | `v0.1` (MVP) |
-| `PROTO-001` | **ACCEPT** | `TCP_MAXSEG` kalıcı hız düşüşü, `2s` server-speaks-first donması ve eksik half-close/idle timeout gerçek | `v0.1` (MVP) |
-| `TEST-001` | **ACCEPT** | MVP kabul kapısında VM gerektiren testlerin olması tutarsız; MVP kapısı %100 rootless ayrıldı | `v0.1` (MVP) |
-| `DOC-001` | **ACCEPT** | Çapraz doküman port/CLI/etiket tutarsızlıkları; V2 tekil kaynak disipliniyle temizlendi | `v0.1` (Faz 0) |
+| `ARCH-001` | **ACCEPT** | Shared port breaks multi-profile; solved with per-session ephemeral ports | `v0.1` (MVP) |
+| `COMPAT-001` | **PARTIALLY ACCEPT** | Kernel `EPERM` risk `VERIFIED BY SOURCE`, but not yet experimentally measured; no `nft` in MVP | Phase 7 (`A2`) |
+| `SEC-001` | **PARTIALLY ACCEPT** | Loopback `NO AUTH` + SSRF gap valid; however, `sock_diag` is only a cross-UID boundary, not app identity | `v0.1` (MVP) |
+| `SEC-002` | **PARTIALLY ACCEPT** | Helper `CAP_NET_ADMIN` and TOCTOU risks valid; pure Rust netlink mandate overstated; no helper in MVP | Phase 7 (`A2`) |
+| `ARCH-002` | **PARTIALLY ACCEPT** | `libnftables` `GPL-2.0-only` conflict `VERIFIED BY SOURCE`; P0 pure Rust netlink mandate unnecessary in MVP | Phase 0 (`ADR-V2-008`) / Phase 7 |
+| `PERF-001` | **ACCEPT** | Mathematical contradiction of `4096` connections × 2 FD / RAM / Tokio `512` threads is accurate | `v0.1` (MVP) |
+| `ISO-001` | **ACCEPT** | `systemd` scope is not network isolation; `--slice=app.slice` and wrapper single-instance were missing | `v0.1` (MVP) |
+| `COMPAT-002` | **PARTIALLY ACCEPT** | Product expectation risk is real; solution is an honest scope contract + `POC-02`/`POC-17`, not early `NFQUEUE` | `v0.1` (MVP scope) / Phase 7 (`UDP`) |
+| `REL-001` | **ACCEPT** | A1 natural fail-closed breaks on daemon restart with ephemeral ports; daemonless session simplifies this | `v0.1` (MVP) / Phase 7 (`A2`) |
+| `SEC-003` | **ACCEPT** | `PrivateTmp=yes` causes `226/NAMESPACE` in user units; no daemon unit in MVP, rule preserved for Phase 7 | `v0.1` (removed) / Phase 7 |
+| `ARCH-003` | **ACCEPT** | 5 crates + always-on daemon + IPC is over-engineering for MVP; 2-crate daemonless V2 chosen | `v0.1` (MVP) |
+| `PROTO-001` | **ACCEPT** | `TCP_MAXSEG` permanent throughput loss, `2s` server-speaks-first stall, and missing half-close/idle timeout are real | `v0.1` (MVP) |
+| `TEST-001` | **ACCEPT** | Requiring VM tests in the MVP acceptance gate was inconsistent; MVP gate separated as 100% rootless | `v0.1` (MVP) |
+| `DOC-001` | **ACCEPT** | Cross-document port/CLI/tag inconsistencies; cleaned up with V2 single-source discipline | `v0.1` (Phase 0) |
 
-### Detaylı Bulgu Kayıtları
+### Detailed Finding Records
 
-#### `ARCH-001` — Tek Paylaşılan Dinleyici Portu Çoklu Profili Kırar
-- **Karar:** `ACCEPT`
-- **Teknik Gerekçe:** Statik tek port (`47010`) eşzamanlı oturumlarda hangi profilin `domains` ve `strategies` kurallarının uygulanacağını deterministik ayırt edemez.
-- **Mevcut Kanıt:** `CONTRADICTED` (V1 tasarımı içinde `MVP_SPECIFICATION.md:92` vs `REQUIREMENTS.md:57`).
-- **Denetim Önerisinin Yeterliliği:** Yeterli — oturum başına ephemeral loopback port (`127.0.0.1:0` / `[::1]:0`) sorunu kökten çözer.
-- **V2 Çözümü:** Daemonsuz oturum modeli ile her `dpissoff run` kendi sürecinde izole ephemeral port çifti açar ve profil bağlamını doğrudan bu dinleyiciye bağlar.
-- **Etkilenen Gereksinimler & ADR'ler:** `REQ-V2-F03`, `REQ-V2-F04`; `ADR-V2-002`, `ADR-V2-004`.
-- **Doğrulama Yöntemi:** `POC-04`, `TEST-V2-E02` — Statü: `SPECIFIED IN V2 / PENDING POC` — **Hedef Sürüm:** `v0.1` (MVP).
+#### `ARCH-001` — Single Shared Listener Port Breaks Multi-Profile
+- **Decision:** `ACCEPT`
+- **Technical Rationale:** A static single port (`47010`) cannot deterministically distinguish which profile's `domains` and `strategies` rules apply across concurrent sessions.
+- **Existing Evidence:** `CONTRADICTED` (within V1 design: `MVP_SPECIFICATION.md:92` vs `REQUIREMENTS.md:57`).
+- **Sufficiency of Audit Recommendation:** Sufficient — per-session ephemeral loopback ports (`127.0.0.1:0` / `[::1]:0`) solve the problem at the root.
+- **V2 Resolution:** Under the daemonless session model, each `dpissoff run` opens an isolated ephemeral port pair in its own process and binds profile context directly to that listener.
+- **Affected Requirements & ADRs:** `REQ-V2-F03`, `REQ-V2-F04`; `ADR-V2-002`, `ADR-V2-004`.
+- **Verification Method:** `POC-04`, `TEST-V2-E02` — Status: `SPECIFIED IN V2 / PENDING POC` — **Target Version:** `v0.1` (MVP).
 
 #### `COMPAT-001` — `nftables` `flags owner` vs `flush ruleset` (`EPERM`)
-- **Karar:** `PARTIALLY ACCEPT`
-- **Teknik Gerekçe:** `NFT_TABLE_F_OWNER` tablosuna sahip soket dışında (root dahil) `flush ruleset` veya `delete table` çağrılarının `EPERM` ile reddedildiği doğrudur; ancak MVP'de `nftables` yoktur.
-- **Mevcut Kanıt:** `VERIFIED BY SOURCE` (`nf_tables_api.c`, `nft(8)`, `firewalld` `NftablesTableOwner`); VM'de henüz `NOT VERIFIED BY EXPERIMENT`.
-- **Denetim Önerisinin Yeterliliği:** `ExecStopPost` + standart tablo önerisi makul ancak P0 olarak sınıflandırılması MVP kapsamı açısından gereksizdir.
-- **V2 Çözümü:** MVP'den tüm `nftables`/helper bileşenleri çıkarıldı; `flags owner` vs `ExecStopPost` kararı Faz 7 VM spike'ına ertelendi.
-- **Etkilenen Gereksinimler & ADR'ler:** `REQ-V2-S01` (MVP'de firewall değişmez); `ADR-V2-002`.
-- **Doğrulama Yöntemi:** Faz 7 VM testi (`systemd reload nftables` + `SIGKILL` kurtarma) — Statü: `DEFERRED TO PHASE 7` — **Hedef Sürüm:** Faz 7 (`A2`).
+- **Decision:** `PARTIALLY ACCEPT`
+- **Technical Rationale:** It is accurate that `flush ruleset` or `delete table` calls from outside the socket owning an `NFT_TABLE_F_OWNER` table (including root) are rejected with `EPERM`; however, there is no `nftables` in the MVP.
+- **Existing Evidence:** `VERIFIED BY SOURCE` (`nf_tables_api.c`, `nft(8)`, `firewalld` `NftablesTableOwner`); `NOT VERIFIED BY EXPERIMENT` in a VM yet.
+- **Sufficiency of Audit Recommendation:** `ExecStopPost` + standard table is reasonable, but classifying it as P0 is unnecessary for the MVP scope.
+- **V2 Resolution:** All `nftables`/helper components were removed from the MVP; the `flags owner` vs `ExecStopPost` decision was deferred to the Phase 7 VM spike.
+- **Affected Requirements & ADRs:** `REQ-V2-S01` (no firewall changes in MVP); `ADR-V2-002`.
+- **Verification Method:** Phase 7 VM test (`systemd reload nftables` + `SIGKILL` recovery) — Status: `DEFERRED TO PHASE 7` — **Target Version:** Phase 7 (`A2`).
 
-#### `SEC-001` — Kimliksiz Loopback SOCKS5 ve SSRF Eksikliği
-- **Karar:** `PARTIALLY ACCEPT`
-- **Teknik Gerekçe:** `NO AUTH` loopback dinleyicisinin başka kullanıcılar tarafından kullanımı ve özel IP'lere (SSRF) açık olması geçerli bir HIGH açıktır. Ancak denetim `NETLINK_SOCK_DIAG`'ı yanlışlıkla uygulama izolasyonu/kimliği gibi konumlandırmaya yaklaşmıştır (§1.1).
-- **Mevcut Kanıt:** `VERIFIED BY EXPERIMENT` (`EXP-02`: `AF_INET` `SO_PEERCRED` `pid=0, uid=-1` döner; `EXP-01`: aynı süreçte `idiag_uid=1000` okundu); çoklu kullanıcı reddi `PARTIALLY VERIFIED` (VM/multi-user test yok).
-- **Denetim Önerisinin Yeterliliği:** Kısmen yeterli (`NETLINK_SOCK_DIAG` + ephemeral port + SSRF filtresi doğru, ancak `::ffff:0:0/96` IPv4-mapped IPv6 bypass'ı ve DNS rebinding tek-çözümleme şartı denetimde eksikti).
-- **V2 Çözümü:** Her bağlantıda `NETLINK_SOCK_DIAG` (`/proc/net/tcp{,6}` fallback, fail-closed) ile `idiag_uid == geteuid()` zorunluluğu + pre/post-DNS tek-çözümleme SSRF & port allowlist filtresi (`REQ-V2-S02`, `REQ-V2-S03`); aynı-UID süreçlerin kapsam dışı olduğunun açık belgelendirilmesi.
-- **Etkilenen Gereksinimler & ADR'ler:** `REQ-V2-S02`, `REQ-V2-S03`, `REQ-V2-I02`; `ADR-V2-005`.
-- **Doğrulama Yöntemi:** `POC-06`, `POC-07`, `TEST-V2-S02`, `TEST-V2-S03` — Statü: `SPECIFIED IN V2 / PENDING POC` — **Hedef Sürüm:** `v0.1` (MVP).
+#### `SEC-001` — Unauthenticated Loopback SOCKS5 and Missing SSRF Protection
+- **Decision:** `PARTIALLY ACCEPT`
+- **Technical Rationale:** Allowing other users to use a `NO AUTH` loopback listener and leaving it open to private IPs (SSRF) is a valid HIGH vulnerability. However, the audit came close to misframing `NETLINK_SOCK_DIAG` as application isolation/identity (§1.1).
+- **Existing Evidence:** `VERIFIED BY EXPERIMENT` (`EXP-02`: `AF_INET` `SO_PEERCRED` returns `pid=0, uid=-1`; `EXP-01`: `idiag_uid=1000` read within the same process); multi-user rejection is `PARTIALLY VERIFIED` (no VM/multi-user test).
+- **Sufficiency of Audit Recommendation:** Partially sufficient (`NETLINK_SOCK_DIAG` + ephemeral port + SSRF filter are right, but `::ffff:0:0/96` IPv4-mapped IPv6 bypass and single-resolution DNS rebinding constraints were missing from the audit).
+- **V2 Resolution:** Mandatory `idiag_uid == geteuid()` via `NETLINK_SOCK_DIAG` (`/proc/net/tcp{,6}` fallback, fail-closed) on every connection + pre/post-DNS single-resolution SSRF & port allowlist filter (`REQ-V2-S02`, `REQ-V2-S03`); explicit documentation that same-UID processes are out of scope.
+- **Affected Requirements & ADRs:** `REQ-V2-S02`, `REQ-V2-S03`, `REQ-V2-I02`; `ADR-V2-005`.
+- **Verification Method:** `POC-06`, `POC-07`, `TEST-V2-S02`, `TEST-V2-S03` — Status: `SPECIFIED IN V2 / PENDING POC` — **Target Version:** `v0.1` (MVP).
 
-#### `SEC-002` — `dpissoff-helper` `CAP_NET_ADMIN` Etki Alanı ve Port TOCTOU
-- **Karar:** `PARTIALLY ACCEPT`
-- **Teknik Gerekçe:** `init_net` içinde `CAP_NET_ADMIN` yetkisi tüm routing/netfilter/XFRM alanına dokunabilir; `O_NOFOLLOW` + `fstat` ve port inode takibi gereklidir. Ancak MVP'de helper bulunmadığı için ve saf Rust netlink zorlaması mutlak olmadığından kısmen kabul edilir.
-- **Mevcut Kanıt:** `VERIFIED BY SOURCE` (`capabilities(7)`, `openat(2)`).
-- **Denetim Önerisinin Yeterliliği:** `O_NOFOLLOW`, `<1024` port reddi ve inode takibi yerinde; C `libnftables` yasağı abartılı.
-- **V2 Çözümü:** Helper Faz 7'ye ertelendi; `O_NOFOLLOW` + inode takibi Faz 7 güvenlik ön şartlarına işlendi.
-- **Etkilenen Gereksinimler & ADR'ler:** Faz 7 gereksinimleri; `ADR-V2-002`.
-- **Doğrulama Yöntemi:** Faz 7 VM güvenlik testleri — Statü: `DEFERRED TO PHASE 7` — **Hedef Sürüm:** Faz 7 (`A2`).
+#### `SEC-002` — `dpissoff-helper` `CAP_NET_ADMIN` Blast Radius and Port TOCTOU
+- **Decision:** `PARTIALLY ACCEPT`
+- **Technical Rationale:** `CAP_NET_ADMIN` in `init_net` can touch the entire routing/netfilter/XFRM plane; `O_NOFOLLOW` + `fstat` and port inode tracking are necessary. However, partially accepted because there is no helper in the MVP and the pure Rust netlink mandate is not absolute.
+- **Existing Evidence:** `VERIFIED BY SOURCE` (`capabilities(7)`, `openat(2)`).
+- **Sufficiency of Audit Recommendation:** `O_NOFOLLOW`, `<1024` port rejection, and inode tracking are sound; prohibiting C `libnftables` is overstated.
+- **V2 Resolution:** Helper deferred to Phase 7; `O_NOFOLLOW` + inode tracking recorded as Phase 7 security prerequisites.
+- **Affected Requirements & ADRs:** Phase 7 requirements; `ADR-V2-002`.
+- **Verification Method:** Phase 7 VM security tests — Status: `DEFERRED TO PHASE 7` — **Target Version:** Phase 7 (`A2`).
 
-#### `ARCH-002` — `libnftables` `GPL-2.0-only` Lisans Çelişkisi
-- **Karar:** `PARTIALLY ACCEPT`
-- **Teknik Gerekçe:** `libnftables` gerçekten `GPL-2.0-only`'dir ve `GPL-3.0-or-later` / `Apache-2.0` ile çelişir. Ancak bunun çözümü "MVP öncesinde saf Rust netlink yazmayı zorunlu kılmak" değildir; MVP'de `libnftables` zaten yoktur ve `ADR-V2-008` lisansı bu gerçeği bilerek seçer.
-- **Mevcut Kanıt:** `VERIFIED BY SOURCE` (Netfilter `COPYING`, SPDX `GPL-2.0-only`).
-- **Denetim Önerisinin Yeterliliği:** Lisans tespiti doğru, P0 saf Rust netlink zorlaması gereksiz derecede katı.
-- **V2 Çözümü:** MVP'de `libnftables` bağımlılığı yok; `ADR-V2-008` içinde `MIT OR Apache-2.0` veya `GPL-3.0-or-later` seçilirken Faz 7 helper'ı için `GPL-2.0-only` çelişkisi açık kısıt olarak kaydedilir (Faz 7'de ya saf Rust netlink kullanılır ya da helper uyumlu süreç/lisans modeli değerlendirilir).
-- **Etkilenen Gereksinimler & ADR'ler:** `REQ-V2-S08`; `ADR-V2-008`.
-- **Doğrulama Yöntemi:** `T-V2-0.3` (`OQ-08` kapanışı) + `T-V2-3.1` (`cargo deny check licenses`) — Statü: `SPECIFIED IN V2 / PENDING DECISION` — **Hedef Sürüm:** Faz 0/2 (`ADR-V2-008`), netlink kararı Faz 7.
+#### `ARCH-002` — `libnftables` `GPL-2.0-only` License Conflict
+- **Decision:** `PARTIALLY ACCEPT`
+- **Technical Rationale:** `libnftables` is indeed `GPL-2.0-only` and conflicts with `GPL-3.0-or-later` / `Apache-2.0`. However, the fix is not "mandate writing pure Rust netlink before MVP"; the MVP has no `libnftables`, and `ADR-V2-008` selects the license with this reality in mind.
+- **Existing Evidence:** `VERIFIED BY SOURCE` (Netfilter `COPYING`, SPDX `GPL-2.0-only`).
+- **Sufficiency of Audit Recommendation:** License finding is accurate; P0 pure Rust netlink mandate is unnecessarily strict.
+- **V2 Resolution:** No `libnftables` dependency in MVP; when selecting `MIT OR Apache-2.0` or `GPL-3.0-or-later` in `ADR-V2-008`, the `GPL-2.0-only` conflict is recorded as an explicit constraint for the Phase 7 helper (in Phase 7, either pure Rust netlink is used or a compatible process/license model for the helper is evaluated).
+- **Affected Requirements & ADRs:** `REQ-V2-S08`; `ADR-V2-008`.
+- **Verification Method:** `T-V2-0.3` (`OQ-08` closure) + `T-V2-3.1` (`cargo deny check licenses`) — Status: `SPECIFIED IN V2 / PENDING DECISION` — **Target Version:** Phase 0/2 (`ADR-V2-008`), netlink decision Phase 7.
 
-#### `PERF-001` — FD, `MemoryMax` ve `TasksMax` Matematiksel Çelişkisi
-- **Karar:** `ACCEPT`
-- **Teknik Gerekçe:** `4096` bağlantı `≥ 8224` FD (> `8192`) ve `~156–164 MiB` RAM (> `128M`), Tokio varsayılan `512` blocking thread de `256` sınırını aşar. Ayrıca tek uygulama oturumu için `4096` bağlantı hedefi gerçekçi değildir.
-- **Mevcut Kanıt:** `CONTRADICTED` (Matematiksel hesap + `VERIFIED BY SOURCE` Tokio `max_blocking_threads=512` ve `copy_bidirectional` 2×8 KiB tampon).
-- **Denetim Önerisinin Yeterliliği:** Yeterli — ek olarak handshake tamponu havuzu sınırı (`max_handshakes`) ve `RLIMIT_NOFILE` başlangıç kontrolü de eklenmelidir.
-- **V2 Çözümü:** Oturum başına varsayılan `max_connections = 256` (üst sınır `1024`), `max_blocking_threads(16)`, DNS `Semaphore(16)`, handshake tamponunun (`16 KiB`) relay öncesi `drop()` edilmesi, `RLIMIT_NOFILE` uyumluluk denetimi ([ARCHITECTURE.md](./ARCHITECTURE.md)).
-- **Etkilenen Gereksinimler & ADR'ler:** `REQ-V2-S06`; `ADR-V2-001`.
-- **Doğrulama Yöntemi:** `POC-13`, `TEST-V2-P01..P05`, `TEST-V2-S07` — Statü: `SPECIFIED IN V2 / PENDING POC` — **Hedef Sürüm:** `v0.1` (MVP).
+#### `PERF-001` — FD, `MemoryMax`, and `TasksMax` Mathematical Contradiction
+- **Decision:** `ACCEPT`
+- **Technical Rationale:** `4096` connections require `≥ 8224` FDs (> `8192`) and `~156–164 MiB` RAM (> `128M`), and Tokio's default `512` blocking threads exceed the `256` limit. Moreover, a `4096`-connection target for a single application session is unrealistic.
+- **Existing Evidence:** `CONTRADICTED` (Mathematical calculation + `VERIFIED BY SOURCE` Tokio `max_blocking_threads=512` and `copy_bidirectional` 2×8 KiB buffers).
+- **Sufficiency of Audit Recommendation:** Sufficient — additionally, a handshake buffer pool cap (`max_handshakes`) and startup `RLIMIT_NOFILE` check must be included.
+- **V2 Resolution:** Per-session default `max_connections = 256` (hard cap `1024`), `max_blocking_threads(16)`, DNS `Semaphore(16)`, `drop()` of the handshake buffer (`16 KiB`) before relay, and `RLIMIT_NOFILE` compatibility check ([ARCHITECTURE.md](./ARCHITECTURE.md)).
+- **Affected Requirements & ADRs:** `REQ-V2-S06`; `ADR-V2-001`.
+- **Verification Method:** `POC-13`, `TEST-V2-P01..P05`, `TEST-V2-S07` — Status: `SPECIFIED IN V2 / PENDING POC` — **Target Version:** `v0.1` (MVP).
 
-#### `ISO-001` — A1 `systemd` Scope Yanılsaması ve Wrapper/Symlink Kaçışları
-- **Karar:** `ACCEPT`
-- **Teknik Gerekçe:** `systemd` scope yalnızca süreç grubudur, ağ trafiğini yönlendirmez; `--slice=app.slice` zorunlu geçilmelidir; `/usr/bin/discord` wrapper/symlink olabileceği için salt `/proc/*/exe` taraması çalışan örneği kaçırabilir.
-- **Mevcut Kanıt:** `PARTIALLY VERIFIED` (`EXP-04`: 5 seviyeli `app.slice` cgroup doğrulandı; Discord wrapper `UNKNOWN`).
-- **Denetim Önerisinin Yeterliliği:** Yeterli.
-- **V2 Çözümü:** Dokümanlarda "ağ izolasyonu" yerine "süreç grubu + `--proxy-server` bayrağı" ayrımı netleştirildi; `--slice=app.slice` zorunlu kılındı; single-instance taramasına `canonicalize()`, `cmdline[0]` / wrapper hedefi ve opsiyonel `lockfile` kontrolü eklendi (`REQ-V2-F09`).
-- **Etkilenen Gereksinimler & ADR'ler:** `REQ-V2-F09`, `REQ-V2-I01`; `ADR-V2-003`, `ADR-V2-006`.
-- **Doğrulama Yöntemi:** `POC-01`, `POC-03`, `POC-05`, `TEST-V2-I05`, `TEST-V2-E03` — Statü: `SPECIFIED IN V2 / PENDING POC` — **Hedef Sürüm:** `v0.1` (MVP).
+#### `ISO-001` — A1 `systemd` Scope Illusion and Wrapper/Symlink Escapes
+- **Decision:** `ACCEPT`
+- **Technical Rationale:** A `systemd` scope is only a process group, not network routing; `--slice=app.slice` must be passed explicitly; because `/usr/bin/discord` may be a wrapper/symlink, a bare `/proc/*/exe` scan can miss a running instance.
+- **Existing Evidence:** `PARTIALLY VERIFIED` (`EXP-04`: 5-level `app.slice` cgroup verified; Discord wrapper `UNKNOWN`).
+- **Sufficiency of Audit Recommendation:** Sufficient.
+- **V2 Resolution:** Docs clarify "process group + `--proxy-server` flag" rather than "network isolation"; `--slice=app.slice` made mandatory; single-instance scan adds `canonicalize()`, `cmdline[0]` / wrapper target, and optional `lockfile` checks (`REQ-V2-F09`).
+- **Affected Requirements & ADRs:** `REQ-V2-F09`, `REQ-V2-I01`; `ADR-V2-003`, `ADR-V2-006`.
+- **Verification Method:** `POC-01`, `POC-03`, `POC-05`, `TEST-V2-I05`, `TEST-V2-E03` — Status: `SPECIFIED IN V2 / PENDING POC` — **Target Version:** `v0.1` (MVP).
 
-#### `COMPAT-002` — UDP/Ses Desteğinin Eksikliğinin Discord Ana Senaryosuna Etkisi
-- **Karar:** `PARTIALLY ACCEPT`
-- **Teknik Gerekçe:** UDP engelliyse TCP proxy ses/görüntüyü çözemez — bu ürün riski gerçektir. Ancak denetimin önerdiği "T0.1 UDP engeli bulursa erken A3 NFQUEUE'ya geç" seçeneği tek geliştirici MVP sürdürülebilirliğini bozar.
-- **Mevcut Kanıt:** `UNKNOWN` (Canlı ISP UDP ve Discord stack ölçümü yok).
-- **Denetim Önerisinin Yeterliliği:** Risk tespiti doğru; çözüm ürün konumlandırmasını dürüst tutmak olmalıdır.
-- **V2 Çözümü:** DPIssOff MVP (`v0.1`) açıkça **TCP/TLS (`HTTP/HTTPS/WSS`) stream desync** aracı olarak konumlandırılır; Discord ses/görüntü/ekran paylaşımı MVP teslim kriterinden ayrılır ve "tam Discord desteği" iddiası yapılmaz ([DISCORD_COMPATIBILITY.md](./DISCORD_COMPATIBILITY.md)). UDP desteği Faz 7 (`A3`) değerlendirmesine bırakılır.
-- **Etkilenen Gereksinimler & ADR'ler:** `REQ-V2-F07`; `ADR-V2-004`.
-- **Doğrulama Yöntemi:** `POC-02`, `POC-17` — Statü: `SPECIFIED IN V2 / PENDING POC` — **Hedef Sürüm:** `v0.1` (kapsam netliği) / Faz 7 (UDP).
+#### `COMPAT-002` — Impact of Missing UDP/Voice Support on Primary Discord Scenario
+- **Decision:** `PARTIALLY ACCEPT`
+- **Technical Rationale:** If UDP is blocked, a TCP proxy cannot resolve voice/video — this product risk is real. However, the audit's recommendation to "switch early to A3 NFQUEUE if T0.1 finds UDP blocking" undermines single-developer MVP sustainability.
+- **Existing Evidence:** `UNKNOWN` (No live ISP UDP or Discord stack measurements).
+- **Sufficiency of Audit Recommendation:** Risk identification is accurate; the solution should be keeping product positioning honest.
+- **V2 Resolution:** DPIssOff MVP (`v0.1`) is explicitly positioned as a **TCP/TLS (`HTTP/HTTPS/WSS`) stream desync** tool; Discord voice/video/screen share are separated from MVP delivery criteria and no "full Discord support" claim is made ([DISCORD_COMPATIBILITY.md](./DISCORD_COMPATIBILITY.md)). UDP support is left to Phase 7 (`A3`) evaluation.
+- **Affected Requirements & ADRs:** `REQ-V2-F07`; `ADR-V2-004`.
+- **Verification Method:** `POC-02`, `POC-17` — Status: `SPECIFIED IN V2 / PENDING POC` — **Target Version:** `v0.1` (scope clarity) / Phase 7 (UDP).
 
-#### `REL-001` — Fail-Open İddiası ile A1 Fail-Closed & Conntrack Gerçeği
-- **Karar:** `ACCEPT`
-- **Teknik Gerekçe:** A1'de proxy çökerse uygulama bağlantıları kesilir (doğal fail-closed) ve ephemeral portta yeniden başlatma çalışan uygulamayı kurtaramaz; mevcut TCP/conntrack soketleri yeni mekanizmaya taşınamaz.
-- **Mevcut Kanıt:** `VERIFIED BY SOURCE` (`cgroup-v2.html`, `sk_cgrp_data`).
-- **Denetim Önerisinin Yeterliliği:** Yeterli — daemonsuz oturum modeli (`REM-014`) bu çelişkiyi temizler.
-- **V2 Çözümü:** Parser/timeout katmanı **fail-open** (`REQ-V2-F07`), oturum süreci çökmesi ise **doğal fail-closed** olarak dürüstçe tanımlanır; `dpissoff` oturumu sonlandığında yeni başlatılan uygulamalar doğrudan normale döner (`ADR-V2-007`). Global Mode routing loop riski Faz 7'ye ertelendi.
-- **Etkilenen Gereksinimler & ADR'ler:** `REQ-V2-F07`, `REQ-V2-F10`, `REQ-V2-I03`; `ADR-V2-007`.
-- **Doğrulama Yöntemi:** `POC-14`, `POC-15`, `POC-16`, `TEST-V2-R01..R05` — Statü: `SPECIFIED IN V2 / PENDING POC` — **Hedef Sürüm:** `v0.1` (MVP).
+#### `REL-001` — Fail-Open Claim vs A1 Fail-Closed & Conntrack Reality
+- **Decision:** `ACCEPT`
+- **Technical Rationale:** Under A1, if the proxy crashes, application connections drop (natural fail-closed), and restarting a daemon on a new ephemeral port cannot rescue the running app; existing TCP/conntrack sockets cannot be migrated to a new mechanism.
+- **Existing Evidence:** `VERIFIED BY SOURCE` (`cgroup-v2.html`, `sk_cgrp_data`).
+- **Sufficiency of Audit Recommendation:** Sufficient — the daemonless session model (`REM-014`) eliminates this contradiction.
+- **V2 Resolution:** The parser/timeout layer is honestly defined as **fail-open** (`REQ-V2-F07`), and a session process crash as **natural fail-closed**; once a `dpissoff` session ends, newly launched applications revert directly to normal (`ADR-V2-007`). Global Mode routing loop risk is deferred to Phase 7.
+- **Affected Requirements & ADRs:** `REQ-V2-F07`, `REQ-V2-F10`, `REQ-V2-I03`; `ADR-V2-007`.
+- **Verification Method:** `POC-14`, `POC-15`, `POC-16`, `TEST-V2-R01..R05` — Status: `SPECIFIED IN V2 / PENDING POC` — **Target Version:** `v0.1` (MVP).
 
-#### `SEC-003` — User Unit'te `PrivateTmp=yes` (`226/NAMESPACE`) Hatası
-- **Karar:** `ACCEPT`
-- **Teknik Gerekçe:** `systemd --user` birimlerinde `PrivateTmp=yes` mount/user namespace gerektirir ve `unprivileged_userns_clone=0` çekirdeklerde `226/NAMESPACE` ile başarısız olur.
-- **Mevcut Kanıt:** `VERIFIED BY SOURCE` (`systemd.exec(5)`).
-- **Denetim Önerisinin Yeterliliği:** Yeterli.
-- **V2 Çözümü:** V2 MVP'de `dpissoffd.service` user unit'i tamamen kaldırılmıştır; Faz 7'de daemon unit'i eklenirse `PrivateTmp=yes` kesinlikle konulmayacaktır.
-- **Etkilenen Gereksinimler & ADR'ler:** `REQ-V2-S01`; `ADR-V2-002`.
-- **Doğrulama Yöntemi:** Faz 7'de daemon unit testleri (`kernel.unprivileged_userns_clone=0`) — Statü: `SPECIFIED IN V2 (ELIMINATED IN MVP)` — **Hedef Sürüm:** `v0.1` (elimine) / Faz 7.
+#### `SEC-003` — `PrivateTmp=yes` (`226/NAMESPACE`) Failure in User Unit
+- **Decision:** `ACCEPT`
+- **Technical Rationale:** `PrivateTmp=yes` in `systemd --user` units requires mount/user namespaces and fails with `226/NAMESPACE` on kernels with `unprivileged_userns_clone=0`.
+- **Existing Evidence:** `VERIFIED BY SOURCE` (`systemd.exec(5)`).
+- **Sufficiency of Audit Recommendation:** Sufficient.
+- **V2 Resolution:** The `dpissoffd.service` user unit is completely removed from the V2 MVP; if a daemon unit is added in Phase 7, `PrivateTmp=yes` will strictly be omitted.
+- **Affected Requirements & ADRs:** `REQ-V2-S01`; `ADR-V2-002`.
+- **Verification Method:** Daemon unit tests in Phase 7 (`kernel.unprivileged_userns_clone=0`) — Status: `SPECIFIED IN V2 (ELIMINATED IN MVP)` — **Target Version:** `v0.1` (eliminated) / Phase 7.
 
-#### `ARCH-003` — Erken 5 Crate + Always-On Daemon + IPC Aşırı Mühendisliği
-- **Karar:** `ACCEPT`
-- **Teknik Gerekçe:** `v0.1` MVP için always-on daemon, `dpissoff-ipc`, `control.sock`, `sessions.json` reconciliation ve 5 crate erken soyutlamadır; tek geliştiricide teslim süresini ve hata yüzeyini büyütür.
-- **Mevcut Kanıt:** `ASSUMPTION` (Mimarlık efor/karmaşıklık analizi, V1 `DEVELOPMENT_ROADMAP.md` 24–34 tam gün tahmini).
-- **Denetim Önerisinin Yeterliliği:** Çok yerinde — V2 doğrudan 2 crate (`dpissoff-core` + `dpissoff-cli`) daemonsuz modele geçti.
-- **V2 Çözümü:** `dpissoffd`, `dpissoff-ipc`, `dpissoff-helper`, `sessions.json` MVP'den çıkarıldı; her `dpissoff run` kendi oturum dinleyicisi ve yaşam döngüsünü yönetir ([ARCHITECTURE.md](./ARCHITECTURE.md), [REPOSITORY_STRUCTURE.md](./REPOSITORY_STRUCTURE.md)).
-- **Etkilenen Gereksinimler & ADR'ler:** `REQ-V2-F03`, `REQ-V2-F04`, `REQ-V2-F09`; `ADR-V2-002`.
-- **Doğrulama Yöntemi:** `POC-03`, `POC-04`, `TEST-V2-I04` — Statü: `SPECIFIED IN V2` — **Hedef Sürüm:** `v0.1` (MVP).
+#### `ARCH-003` — Early 5 Crates + Always-On Daemon + IPC Over-Engineering
+- **Decision:** `ACCEPT`
+- **Technical Rationale:** An always-on daemon, `dpissoff-ipc`, `control.sock`, `sessions.json` reconciliation, and 5 crates are premature abstractions for a `v0.1` MVP; they inflate delivery time and bug surface for a solo developer.
+- **Existing Evidence:** `ASSUMPTION` (Architectural effort/complexity analysis, V1 `DEVELOPMENT_ROADMAP.md` 24–34 full-day estimate).
+- **Sufficiency of Audit Recommendation:** Very apt — V2 moved directly to the 2-crate (`dpissoff-core` + `dpissoff-cli`) daemonless model.
+- **V2 Resolution:** `dpissoffd`, `dpissoff-ipc`, `dpissoff-helper`, and `sessions.json` were removed from the MVP; each `dpissoff run` manages its own session listener and lifecycle ([ARCHITECTURE.md](./ARCHITECTURE.md), [REPOSITORY_STRUCTURE.md](./REPOSITORY_STRUCTURE.md)).
+- **Affected Requirements & ADRs:** `REQ-V2-F03`, `REQ-V2-F04`, `REQ-V2-F09`; `ADR-V2-002`.
+- **Verification Method:** `POC-03`, `POC-04`, `TEST-V2-I04` — Status: `SPECIFIED IN V2` — **Target Version:** `v0.1` (MVP).
 
-#### `PROTO-001` — `TCP_MAXSEG`, `2s` Server-Speaks-First Donması ve Half-Close
-- **Karar:** `ACCEPT`
-- **Teknik Gerekçe:** `TCP_MAXSEG` kalıcı throughput düşürür; yalnızca istemci okuması beklemek server-speaks-first protokolleri `2 s` dondurur; `half_close_timeout` ve `idle_timeout` olmadan FD sızıntısı oluşur.
-- **Mevcut Kanıt:** `VERIFIED BY SOURCE` (`tcp(7)`), `PARTIALLY VERIFIED` (`EXP-03` yalnızca loopback birleşimi; wire kanıtı `POC-17`'de).
-- **Denetim Önerisinin Yeterliliği:** Yeterli.
-- **V2 Çözümü:** `mss` `MUST` -> `COULD` indirildi; ilk okumada `tokio::select!` ile istemci + upstream eşzamanlı dinleme eklendi; `half_close_timeout = 30 s` ve `idle_timeout = 300 s` zorunlu kılındı (`REQ-V2-F07`, `REQ-V2-S06`).
-- **Etkilenen Gereksinimler & ADR'ler:** `REQ-V2-F07`, `REQ-V2-S06`; `ADR-V2-004`.
-- **Doğrulama Yöntemi:** `POC-10`, `POC-11`, `POC-12`, `POC-17`, `TEST-V2-I02..I03` — Statü: `SPECIFIED IN V2 / PENDING POC` — **Hedef Sürüm:** `v0.1` (MVP).
+#### `PROTO-001` — `TCP_MAXSEG`, `2s` Server-Speaks-First Stall, and Half-Close
+- **Decision:** `ACCEPT`
+- **Technical Rationale:** `TCP_MAXSEG` permanently degrades throughput; waiting only on client reads stalls server-speaks-first protocols for `2 s`; omitting `half_close_timeout` and `idle_timeout` causes FD leaks.
+- **Existing Evidence:** `VERIFIED BY SOURCE` (`tcp(7)`), `PARTIALLY VERIFIED` (`EXP-03` loopback coalescing only; wire evidence in `POC-17`).
+- **Sufficiency of Audit Recommendation:** Sufficient.
+- **V2 Resolution:** `mss` downgraded from `MUST` -> `COULD`; concurrent client + upstream listening via `tokio::select!` added on initial read; `half_close_timeout = 30 s` and `idle_timeout = 300 s` made mandatory (`REQ-V2-F07`, `REQ-V2-S06`).
+- **Affected Requirements & ADRs:** `REQ-V2-F07`, `REQ-V2-S06`; `ADR-V2-004`.
+- **Verification Method:** `POC-10`, `POC-11`, `POC-12`, `POC-17`, `TEST-V2-I02..I03` — Status: `SPECIFIED IN V2 / PENDING POC` — **Target Version:** `v0.1` (MVP).
 
-#### `TEST-001` — MVP Kapısında VM Testleri ve Eksik Güvenlik Testleri
-- **Karar:** `ACCEPT`
-- **Teknik Gerekçe:** MVP kapısında P4'e ait VM testlerinin bulunması (`TEST-E-ISO-06`, `TEST-S-01`, `TEST-S-05`) ve SSRF testlerinin eksikliği teslim kapısını kilitlemekteydi.
-- **Mevcut Kanıt:** `CONTRADICTED` (V1 `MVP_SPECIFICATION.md` vs `TEST_STRATEGY.md` vs `EXP-04` sandbox `unshare` hatası).
-- **Denetim Önerisinin Yeterliliği:** Yeterli.
-- **V2 Çözümü:** MVP test kapısı tamamen rootless (VM'siz) çalışacak biçimde yeniden yapılandırıldı; `TEST-V2-S03` (SSRF + DNS rebinding), `TEST-V2-F04` (`socks5_request` fuzzing) eklendi; çok kullanıcılı VM testleri ayrı ek kapı ve Faz 7 kapsamına alındı ([TEST_STRATEGY.md](./TEST_STRATEGY.md)).
-- **Etkilenen Gereksinimler & ADR'ler:** `REQ-V2-S02`, `REQ-V2-S03`, `REQ-V2-I02`, `REQ-V2-I03`.
-- **Doğrulama Yöntemi:** `TEST_STRATEGY.md` kapı denetimi + CI koşusu — Statü: `SPECIFIED IN V2` — **Hedef Sürüm:** `v0.1` (MVP).
+#### `TEST-001` — VM Tests in MVP Gate and Missing Security Tests
+- **Decision:** `ACCEPT`
+- **Technical Rationale:** Having P4 VM tests (`TEST-E-ISO-06`, `TEST-S-01`, `TEST-S-05`) inside the MVP gate and lacking SSRF tests deadlocked the delivery gate.
+- **Existing Evidence:** `CONTRADICTED` (V1 `MVP_SPECIFICATION.md` vs `TEST_STRATEGY.md` vs `EXP-04` sandbox `unshare` failure).
+- **Sufficiency of Audit Recommendation:** Sufficient.
+- **V2 Resolution:** MVP test gate restructured to run completely rootless (without VMs); `TEST-V2-S03` (SSRF + DNS rebinding) and `TEST-V2-F04` (`socks5_request` fuzzing) added; multi-user VM tests moved to a separate supplemental gate and Phase 7 scope ([TEST_STRATEGY.md](./TEST_STRATEGY.md)).
+- **Affected Requirements & ADRs:** `REQ-V2-S02`, `REQ-V2-S03`, `REQ-V2-I02`, `REQ-V2-I03`.
+- **Verification Method:** `TEST_STRATEGY.md` gate audit + CI run — Status: `SPECIFIED IN V2` — **Target Version:** `v0.1` (MVP).
 
-#### `DOC-001` — Çapraz Doküman Tutarsızlıkları
-- **Karar:** `ACCEPT`
-- **Teknik Gerekçe:** `listen_v4` çelişkisi, var olmayan `doctor --cleanup` komutu, standart dışı kanıt etiketleri ve `zbus` gereksizliği doküman bütünlüğünü bozuyordu.
-- **Mevcut Kanıt:** `CONTRADICTED` (V1 dokümanları arası tutarsızlık).
-- **Denetim Önerisinin Yeterliliği:** Yeterli.
-- **V2 Çözümü:** `docs/` içinde her kavram tek kanonik dosyada tutuldu; `zbus` çıkarıldı; 7 kanıt etiketi sıkılaştırıldı; CLI komutları ve port modeli senkronize edildi.
-- **Etkilenen Gereksinimler & ADR'ler:** `REQ-V2-F11`, `REQ-V2-S07`; tüm V2 dokümanları.
-- **Doğrulama Yöntemi:** Çapraz link ve tutarlılık kontrolü — Statü: `SPECIFIED IN V2` — **Hedef Sürüm:** Faz 0.
+#### `DOC-001` — Cross-Document Inconsistencies
+- **Decision:** `ACCEPT`
+- **Technical Rationale:** The `listen_v4` contradiction, nonexistent `doctor --cleanup` command, non-standard evidence tags, and unnecessary `zbus` undermined document integrity.
+- **Existing Evidence:** `CONTRADICTED` (inconsistencies across V1 documents).
+- **Sufficiency of Audit Recommendation:** Sufficient.
+- **V2 Resolution:** Each concept within `docs/` is kept in a single canonical file; `zbus` removed; 7 evidence tags enforced; CLI commands and port model synchronized.
+- **Affected Requirements & ADRs:** `REQ-V2-F11`, `REQ-V2-S07`; all V2 documents.
+- **Verification Method:** Cross-link and consistency check — Status: `SPECIFIED IN V2` — **Target Version:** Phase 0.
 
 ---
 
-## 3. Tüm `REM-001..REM-014` Düzeltme Görevlerinin Değerlendirmesi
+## 3. Evaluation of All `REM-001..REM-014` Remediation Tasks
 
-| Eski Görev | İlgili Bulgu(lar) | V2 Kararı | V2 Karşılığı / Gerekçe |
+| Old Task | Related Finding(s) | V2 Decision | V2 Equivalent / Rationale |
 | :--- | :--- | :--- | :--- |
-| `REM-001` | `COMPAT-002`, `ISO-01` | **MODIFIED** | Canlı ISP ölçümü zorunlu P0 blokajı olmaktan çıkarıldı; yerine kontrollü yerel/opsiyonel saha PoC'ları (`POC-02`, `POC-17`) ve dürüst TCP-only Discord sözleşmesi konuldu. |
-| `REM-002` | `ARCH-001`, `DOC-001` | **ADOPTED** | Oturum başına ephemeral port (`127.0.0.1:0` / `[::1]:0`) V2 oturum modelinin temeli oldu (`T-V2-3.5`). |
-| `REM-003` | `SEC-001` | **ADOPTED & STRENGTHENED** | `NETLINK_SOCK_DIAG` + pre/post-DNS tek çözümleme + `::ffff:0:0/96` unwrap + port allowlist eklendi; `sock_diag` sınırının yalnız cross-UID olduğu netleştirildi (`T-V2-3.5`, `T-V2-3.6`). |
-| `REM-004` | `ARCH-002`, `SEC-002` | **DEFERRED (Kısmen)** | `libnftables` `GPL-2.0-only` bilgisi `ADR-V2-008`'e işlendi; P0 saf Rust netlink şartı kaldırılıp Faz 7'ye (`T-V2-7.1`) ertelendi. |
-| `REM-005` | `COMPAT-001`, `SEC-002` | **DEFERRED** | MVP'de `nftables` yok; `flags owner` vs `ExecStopPost` kararı Faz 7'ye (`T-V2-7.1`) ertelendi. |
-| `REM-006` | `ISO-001` | **ADOPTED** | `--slice=app.slice`, wrapper/symlink `canonicalize()` single-instance ve dürüst A1 scope tanımı eklendi (`T-V2-4.1`, `T-V2-4.2`). |
-| `REM-007` | `TEST-001` | **ADOPTED** | MVP test kapısı tamamen rootless yapıldı; `TEST-V2-S03` (SSRF) ve `TEST-V2-F04` (`socks5`) eklendi (`T-V2-5.1..5.4`). |
-| `REM-008` | `PROTO-001` | **ADOPTED** | `mss` `COULD` oldu; `tokio::select!` server-speaks-first, `half_close_timeout=30s`, `idle_timeout=300s` eklendi (`T-V2-3.6`). |
-| `REM-009` | `PERF-001` | **ADOPTED & SCALED** | Gerçekçi oturum kotası (`256` varsayılan / `1024` tavan), `RLIMIT_NOFILE` guard, `max_blocking_threads(16)`, DNS `Semaphore(16)` tanımlandı (`T-V2-3.5`, `T-V2-5.5`). |
-| `REM-010` | `SEC-003`, `DOC-001` | **ADOPTED** | Daemon user unit kaldırıldı (`SEC-003` elimine); doküman tutarsızlıkları V2'de giderildi. |
-| `REM-011` | `SEC-002` | **DEFERRED** | Helper `O_NOFOLLOW`/inode koruması Faz 7'ye (`T-V2-7.2`) taşındı. |
-| `REM-012` | `REL-001` | **SPLIT** | Fail-open/fail-closed netliği V2 MVP'ye alındı (`ADR-V2-007`); helper IPC timeout & Global Mode loop koruması Faz 7'ye (`T-V2-7.3`) taşındı. |
-| `REM-013` | `COMPAT-001`, `SEC-002` | **DEFERRED** | VM firewall/systemd uyumluluk paketi Faz 7'ye (`T-V2-7.4`) taşındı. |
-| `REM-014` | `ARCH-003`, `ARCH-001`, `REL-001` | **PROMOTED TO PHASE 0** | Daemonsuz 2-crate mimari `P3` opsiyonundan **Faz 0 ana V2 mimarisine** yükseltildi (`ADR-V2-002`). |
+| `REM-001` | `COMPAT-002`, `ISO-01` | **MODIFIED** | Removed live ISP measurement as a mandatory P0 blocker; replaced with controlled local/optional field PoCs (`POC-02`, `POC-17`) and an honest TCP-only Discord contract. |
+| `REM-002` | `ARCH-001`, `DOC-001` | **ADOPTED** | Per-session ephemeral port (`127.0.0.1:0` / `[::1]:0`) became the foundation of the V2 session model (`T-V2-3.5`). |
+| `REM-003` | `SEC-001` | **ADOPTED & STRENGTHENED** | Added `NETLINK_SOCK_DIAG` + pre/post-DNS single resolution + `::ffff:0:0/96` unwrap + port allowlist; clarified that `sock_diag` boundary is cross-UID only (`T-V2-3.5`, `T-V2-3.6`). |
+| `REM-004` | `ARCH-002`, `SEC-002` | **DEFERRED (Partially)** | `libnftables` `GPL-2.0-only` fact recorded in `ADR-V2-008`; P0 pure Rust netlink requirement dropped and deferred to Phase 7 (`T-V2-7.1`). |
+| `REM-005` | `COMPAT-001`, `SEC-002` | **DEFERRED** | No `nftables` in MVP; `flags owner` vs `ExecStopPost` decision deferred to Phase 7 (`T-V2-7.1`). |
+| `REM-006` | `ISO-001` | **ADOPTED** | Added `--slice=app.slice`, wrapper/symlink `canonicalize()` single-instance, and honest A1 scope definition (`T-V2-4.1`, `T-V2-4.2`). |
+| `REM-007` | `TEST-001` | **ADOPTED** | MVP test gate made 100% rootless; added `TEST-V2-S03` (SSRF) and `TEST-V2-F04` (`socks5`) (`T-V2-5.1..5.4`). |
+| `REM-008` | `PROTO-001` | **ADOPTED** | `mss` became `COULD`; added `tokio::select!` server-speaks-first, `half_close_timeout=30s`, and `idle_timeout=300s` (`T-V2-3.6`). |
+| `REM-009` | `PERF-001` | **ADOPTED & SCALED** | Defined realistic session quota (`256` default / `1024` ceiling), `RLIMIT_NOFILE` guard, `max_blocking_threads(16)`, and DNS `Semaphore(16)` (`T-V2-3.5`, `T-V2-5.5`). |
+| `REM-010` | `SEC-003`, `DOC-001` | **ADOPTED** | Daemon user unit removed (`SEC-003` eliminated); document inconsistencies resolved in V2. |
+| `REM-011` | `SEC-002` | **DEFERRED** | Helper `O_NOFOLLOW`/inode protection moved to Phase 7 (`T-V2-7.2`). |
+| `REM-012` | `REL-001` | **SPLIT** | Fail-open/fail-closed clarity brought into V2 MVP (`ADR-V2-007`); helper IPC timeout & Global Mode loop protection moved to Phase 7 (`T-V2-7.3`). |
+| `REM-013` | `COMPAT-001`, `SEC-002` | **DEFERRED** | VM firewall/systemd compatibility suite moved to Phase 7 (`T-V2-7.4`). |
+| `REM-014` | `ARCH-003`, `ARCH-001`, `REL-001` | **PROMOTED TO PHASE 0** | Daemonless 2-crate architecture promoted from a `P3` option to the **primary Phase 0 V2 architecture** (`ADR-V2-002`). |
 
 ---
 
-## 4. Karşılaştırmalı Mimari Değerlendirme (3 Tasarım)
+## 4. Comparative Architectural Evaluation (3 Designs)
 
-*Uyarı:* Aşağıdaki puanlar deneysel benchmark çıktısı veya objektif ölçüm değildir; yalnızca mimari olgunluk, tutarlılık ve doğrulanabilirlik açısından **gerekçeli mühendislik değerlendirmesidir**.
+*Disclaimer:* The scores below are not experimental benchmark outputs or objective measurements; they are **reasoned engineering evaluations** across architectural maturity, consistency, and verifiability.
 
-| Kategori | Maksimum | 1. İlk Claude Tasarımı | 2. Antigravity Bağımsız Önerisi | 3. DPIssOff Architecture V2 |
+| Category | Maximum | 1. Initial Claude Design | 2. Antigravity Independent Proposal | 3. DPIssOff Architecture V2 |
 | :--- | :---: | :---: | :---: | :---: |
-| **Teknik doğruluk** | 15 | 7 | 12 | **13** |
-| **Güvenlik** | 20 | 10 | 15 | **16** |
-| **Uygulama izolasyonu** | 20 | 10 | 14 | **14** |
-| **Protokol uyumluluğu** | 10 | 5 | 7 | **7** |
+| **Technical accuracy** | 15 | 7 | 12 | **13** |
+| **Security** | 20 | 10 | 15 | **16** |
+| **Application isolation** | 20 | 10 | 14 | **14** |
+| **Protocol compatibility** | 10 | 5 | 7 | **7** |
 | **Reliability** | 10 | 5 | 7 | **8** |
-| **Performans tasarımı** | 5 | 2 | 4 | **4** |
-| **Test edilebilirlik** | 10 | 6 | 7 | **9** |
-| **Sürdürülebilirlik** | 10 | 6 | 8 | **9** |
-| **TOPLAM** | **100** | **51 / 100** | **74 / 100** | **80 / 100** |
+| **Performance design** | 5 | 2 | 4 | **4** |
+| **Testability** | 10 | 6 | 7 | **9** |
+| **Maintainability** | 10 | 6 | 8 | **9** |
+| **TOTAL** | **100** | **51 / 100** | **74 / 100** | **80 / 100** |
 
-*Not:* V1 ve Antigravity puanları bu tabloda aynı sıkı rubrikle (özellikle V1'deki `ARCH-001`/`COMPAT-001` ve Antigravity'deki `EXP-01`/`EXP-03` aşırı genellemeleri ve `P0` saf Rust netlink dayatması düşülerek) yeniden kalibre edilmiştir.
+*Note:* V1 and Antigravity scores in this table are recalibrated under the same strict rubric (specifically deducting for `ARCH-001`/`COMPAT-001` in V1 and the `EXP-01`/`EXP-03` over-generalizations and `P0` pure Rust netlink mandate in Antigravity).
 
-### DPIssOff Architecture V2'nin Kaybettiği 20 Puanın Dürüst Gerekçeleri
+### Honest Rationale for the 20 Deducted Points in DPIssOff Architecture V2
 
-V2 tasarımına 95–100 puan verilmemesinin somut teknik nedenleri:
-1. **Teknik doğruluk (−2):** `POC-01..17` henüz çalıştırılmamıştır; Arch `/usr/bin/discord` wrapper davranışı ve `NETLINK_SOCK_DIAG` çoklu kullanıcı davranışı hâlâ doğrulanmayı beklemektedir.
-2. **Güvenlik (−4):** Aynı Linux UID'si altında çalışan kötü niyetli süreçlerin loopback ephemeral SOCKS5 portunu keşfedip kullanması Linux UID modeli gereği engellenemez (`OUT OF SCOPE`); ayrıca `sock_diag` çoklu kullanıcı reddi VM üzerinde henüz test edilmemiştir.
-3. **Uygulama izolasyonu (−6):** MVP A1 yalnızca `--proxy-server` flag'ini onurlandıran Chromium/Electron TCP akışlarını yakalar; Node.js core modülleri, harici updater'lar, proxy-flag'siz uygulamalar (Firefox) ve `systemd-resolved` DNS sorguları kapsam dışındadır (`A2` Faz 7'ye ertelendiği için).
-4. **Protokol uyumluluğu (−3):** Discord UDP ses/görüntü/ekran paylaşımı desteklenmez; `split` wire segmentasyonu ve gerçek ISP DPI başarısı henüz ölçülmemiştir (`UNKNOWN`).
-5. **Reliability (−2):** MVP oturumu çökerse çalışan uygulama **doğal fail-closed** durumuna düşer (ephemeral port nedeniyle kullanıcı uygulamayı yeniden başlatmalıdır); canlı oturum taşıması yoktur.
-6. **Performans tasarımı (−1):** Matematiksel kaynak modeli tutarlıdır, ancak henüz gerçek kod üzerinde benchmark (`TEST-V2-P01..P05`) ölçümü yapılmamıştır (`THEORETICAL` / `ASSUMPTION`).
-7. **Test edilebilirlik (−1):** Çok kullanıcılı `UID 1000 vs 1001` testi ve `userns` (`unshare`) kapalı ortamlarda E2E lab koşumu ek kurulum gerektirir.
-8. **Sürdürülebilirlik (−1):** Gelecekte daemon/helper/GUI (`Faz 7`) eklenmek istendiğinde oturum yönetim katmanının genişletilmesi gerekecektir (kabul edilmiş YAGNI ödünü).
+Concrete technical reasons why the V2 design is not scored 95–100:
+1. **Technical accuracy (−2):** `POC-01..17` have not been executed yet; Arch `/usr/bin/discord` wrapper behavior and `NETLINK_SOCK_DIAG` multi-user behavior still await verification.
+2. **Security (−4):** Preventing malicious processes running under the same Linux UID from discovering and using the loopback ephemeral SOCKS5 port cannot be solved within the Linux UID model (`OUT OF SCOPE`); additionally, `sock_diag` multi-user rejection has not yet been tested in a VM.
+3. **Application isolation (−6):** MVP A1 only captures Chromium/Electron TCP streams that honor the `--proxy-server` flag; Node.js core modules, external updaters, applications without proxy flags (Firefox), and `systemd-resolved` DNS queries are out of scope (because `A2` is deferred to Phase 7).
+4. **Protocol compatibility (−3):** Discord UDP voice/video/screen share are unsupported; `split` wire segmentation and real ISP DPI effectiveness are unmeasured (`UNKNOWN`).
+5. **Reliability (−2):** If an MVP session crashes, the running application falls into a **natural fail-closed** state (the user must restart the application due to the ephemeral port); there is no live session migration.
+6. **Performance design (−1):** The mathematical resource model is consistent, but benchmarks (`TEST-V2-P01..P05`) have not yet been measured on real code (`THEORETICAL` / `ASSUMPTION`).
+7. **Testability (−1):** Multi-user `UID 1000 vs 1001` testing and running the E2E lab where `userns` (`unshare`) is disabled require additional setup.
+8. **Maintainability (−1):** Adding a daemon/helper/GUI (`Phase 7`) in the future will require extending the session management layer (an accepted YAGNI trade-off).

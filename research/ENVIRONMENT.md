@@ -1,27 +1,27 @@
-# DPIssOff — PoC Test Ortamı ve Kısıtları (`ENVIRONMENT`)
+# DPIssOff — PoC Test Environment and Constraints (`ENVIRONMENT`)
 
-Bu belge Faz 1 & Faz 1B PoC deneylerinin çalıştırıldığı iki ortamın (ilk çevrimdışı sandbox ve gerçek Arch Linux host) doğrulanmış teknik envanterini ve kalan ortam boşluklarını kaydeder.
+This document records the verified technical inventory and remaining environment gaps for the two environments (initial offline sandbox and real Arch Linux host) where Phase 1 & Phase 1B PoC experiments were run.
 
-## 1. Gerçek Arch Linux Host Envanteri (Nihai Phase 1B Koşumu)
+## 1. Real Arch Linux Host Inventory (Final Phase 1B Run)
 
-`research/results/host/*.json` (`environment.kind = "host"`) üzerinden doğrudan doğrulanmıştır:
+Verified directly via `research/results/host/*.json` (`environment.kind = "host"`):
 
-| Bileşen | Gerçek Host Değeri | Durum / Not |
+| Component | Real Host Value | Status / Note |
 | :--- | :--- | :--- |
-| **İşletim Sistemi / Çekirdek** | Arch Linux (`x86_64`), `Linux 7.3.6-zen1-2-zen` | `18` CPU çekirdeği, `cgroup v2` aktif |
-| **Çalışma Kimliği** | Yetkisiz kullanıcı (`UID=1000`) | Root/`sudo` sıfır |
-| **Rust / Cargo** | `rustc 1.100.1 (20ddd0171 2026-11-25)` | `rust_std_bench` + `rust_tokio_bench` (`tokio 1.54.1`) derlenip koşuldu |
-| **Python** | `Python 3.14.10` | Tüm PoC harness ve aggregator script'leri |
-| **`systemd --user` (`app.slice`)** | **Aktif** (`systemd_user_available = true`) | `POC-01` / `POC-03` (`collected` / `2111.28 ms`) doğrulandı |
-| **`unshare --user --net` + `tcpdump`** | **Aktif** (`userns_available = true`) | `POC-05` / `POC-17` (`4` sentetik loopback paketi) doğrulandı |
-| **`Chromium`** | **Kurulu** (`chromium_available = true`, v158) | `POC-02` / `POC-09` (`--proxy-server=socks5://` + `ATYP 0x03`) doğrulandı |
-| **`/usr/bin/discord`** | **Kurulu değil** (`usr_bin_discord_present = false`) | Canlı Discord/Electron testleri Milestone 7'ye ertelendi (`POC-01`, `02`, `09`) |
-| **Çok Kullanıcılı VM (`UID 1001`)** | **Mevcut değil** (`cross_user_multi_uid_vm_tested = false`) | `POC-07` Alpha öncesi zorunlu VM güvenlik kapısına bırakıldı |
+| **OS / Kernel** | Arch Linux (`x86_64`), `Linux 7.3.6-zen1-2-zen` | `18` CPU cores, `cgroup v2` active |
+| **Execution Identity** | Unprivileged user (`UID=1000`) | Zero root/`sudo` |
+| **Rust / Cargo** | `rustc 1.100.1 (20ddd0171 2026-11-25)` | `rust_std_bench` + `rust_tokio_bench` (`tokio 1.54.1`) compiled and run |
+| **Python** | `Python 3.14.10` | All PoC harness and aggregator scripts |
+| **`systemd --user` (`app.slice`)** | **Active** (`systemd_user_available = true`) | `POC-01` / `POC-03` (`collected` / `2111.28 ms`) verified |
+| **`unshare --user --net` + `tcpdump`** | **Active** (`userns_available = true`) | `POC-05` / `POC-17` (`4` synthetic loopback packets) verified |
+| **`Chromium`** | **Installed** (`chromium_available = true`, v158) | `POC-02` / `POC-09` (`--proxy-server=socks5://` + `ATYP 0x03`) verified |
+| **`/usr/bin/discord`** | **Not installed** (`usr_bin_discord_present = false`) | Live Discord/Electron tests deferred to Milestone 7 (`POC-01`, `02`, `09`) |
+| **Multi-User VM (`UID 1001`)** | **Not available** (`cross_user_multi_uid_vm_tested = false`) | Left to mandatory pre-Alpha VM security gate for `POC-07` |
 
-## 2. Çevrimdışı Sandbox vs Host Farkı
+## 2. Offline Sandbox vs Host Differences
 
-Çevrimdışı sandbox ortamında `$DBUS_SESSION_BUS_ADDRESS` yokluğu (`systemd-run --user` `rc=1`), seccomp (`unshare` `Function not implemented`) ve Chromium userns sandbox kısıtı (`rc=-5`) nedeniyle söz konusu deneyler sandbox'ta `BLOCKED` kalmakta; `research/aggregate_results.py` gerçek `host` kanıtlarının sandbox çıktılarıyla ezilmesini engellemektedir.
+Due to the absence of `$DBUS_SESSION_BUS_ADDRESS` (`systemd-run --user` `rc=1`), seccomp (`unshare` `Function not implemented`), and Chromium userns sandbox restrictions (`rc=-5`) in the offline sandbox environment, those experiments remain `BLOCKED` in the sandbox; `research/aggregate_results.py` prevents real `host` evidence from being overwritten by sandbox outputs.
 
-## 3. Orijinal Dosya Bütünlüğü
+## 3. Original File Integrity
 
-`audit/` (7 dosya) üzerindeki salt-okunur tarihsel denetim belgeleri hiçbir fazda değiştirilmez ve SHA-256 doğrulamasına tabidir.
+Read-only historical audit documents under `audit/` (7 files) are never modified in any phase and are subject to SHA-256 verification.

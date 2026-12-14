@@ -1,33 +1,33 @@
-# ADR-V2-009: No-MITM, Sıfır Telemetri ve CLI-First İlkesi
+# ADR-V2-009: No-MITM, Zero Telemetry, and CLI-First Principle
 
 ## Context
-DPI atlatma araçları yerel ağ trafiğine temas ettikleri için kullanıcı gizliliği ve güveni projenin temel varlık koşuludur. Ayrıca erken aşamada GUI geliştirmek tek geliştirici için bakım yükünü artırır.
+Because DPI circumvention tools touch local network traffic, user privacy and trust are foundational requirements of the project. Building a GUI early would also dilute single-developer maintenance bandwidth.
 
 ## Decision
-1. **TLS MITM Yasaktır (`REQ-V2-S04`):** DPIssOff hiçbir zaman yerel CA sertifikası üretmez, sistem/tarayıcı güven deposuna sertifika yüklemez, şifreli TLS trafiğini çözmez ve istemcinin ürettiği kriptografik parametreleri/ECH anahtarlarını değiştirmez. Yalnızca `ClientHello`/HTTP istek çerçevelemesi düzenlenir.
-2. **Sıfır Telemetri ve Dış Sunucu Yok (`REQ-V2-S04`):** Hiçbir kullanım metriği, crash raporu, domain listesi veya trafik bilgisi dış sunucuya gönderilmez; varsayılan dış ağ bağlantısı (otomatik güncelleme, varsayılan DoH) yoktur.
-3. **Gizlilik Odaklı Loglama (`REQ-V2-S07`):** Varsayılan `INFO` loglarında domain ve IP bulunmaz; `TRACE` dahil parola, token, cookie veya payload loglanmaz; `--redact` desteklenir.
-4. **CLI-First (`ADR-0009` Korunur):** `v0.1` MVP yalnızca CLI (`dpissoff`) sunar; `--json` çıktı sözleşmesi korunur, GUI Faz 7'ye (`v1.0` sonrası) bırakılır.
+1. **TLS MITM Prohibited (`REQ-V2-S04`):** DPIssOff never generates a local CA certificate, never installs certificates into system/browser trust stores, never decrypts TLS traffic, and never alters client-generated cryptographic parameters or ECH keys. Only `ClientHello`/HTTP request framing is adjusted.
+2. **Zero Telemetry and No External Servers (`REQ-V2-S04`):** No usage metrics, crash reports, domain lists, or traffic metadata are ever sent to external servers; there are no default outbound network connections (no auto-update checks, no default DoH).
+3. **Privacy-Focused Logging (`REQ-V2-S07`):** Default `INFO` logs omit domains and IP addresses; passwords, tokens, cookies, and payloads are never logged even at `TRACE`; `--redact` is supported.
+4. **CLI-First (`ADR-0009` Preserved):** `v0.1` MVP provides a CLI only (`dpissoff`); the `--json` output contract is preserved, and GUI work is deferred to Phase 7 (post-`v1.0`).
 
 ## Alternatives
-- **Yerel MITM TLS Proxy:** Tam HTTP/2 içerik inceleme sunar ancak gizlilik, sertifika güvenliği ve uyumluluk açısından kabul edilemez.
-- **Erken Masaüstü GUI:** Çekirdek motor ve güvenlik testleri olgunlaşmadan tek geliştirici odağını dağıtır.
+- **Local MITM TLS Proxy:** Enables full HTTP/2 content inspection, but is unacceptable on privacy, certificate-security, and compatibility grounds.
+- **Early Desktop GUI:** Fragments single-developer focus before the core engine and security tests mature.
 
 ## Consequences
-- **Olumlu:** Maksimum kullanıcı gizliliği; MVP ikililerinde TLS kütüphanesi (`rustls`/`openssl`) taşıma ihtiyacı sıfırlanır.
-- **Olumsuz:** ECH enjeksiyonu veya şifreli HTTP/2 başlık manipülasyonu yapılamaz; son kullanıcı `v0.1`'de CLI kullanır.
+- **Positive:** Maximum user privacy; zero need to ship TLS libraries (`rustls`/`openssl`) in MVP binaries.
+- **Negative:** ECH injection or encrypted HTTP/2 header manipulation is not possible; end users use the CLI in `v0.1`.
 
 ## Security implications
-En güçlü gizlilik garantisidir; kullanıcı kimlik bilgileri ve mesaj içerikleri okunamaz (`REQ-V2-S04`, `REQ-V2-S07`).
+Provides the strongest privacy guarantee: user credentials and message payloads remain unreadable (`REQ-V2-S04`, `REQ-V2-S07`).
 
 ## Validation requirements
-- `TEST-V2-S08` (loglarda hassas veri/payload yokluğu) ve `TEST-V2-S09` (`cargo-deny` ile TLS/telemetri crate yasağı).
+- `TEST-V2-S08` (absence of sensitive data/payloads in logs) and `TEST-V2-S09` (`cargo-deny` ban on TLS/telemetry crates).
 
 ## Status
-**ACCEPTED** — Projenin deneysel doğrulamaya bağlı olmayan değişmez temel ilkesidir (`ADR-V2-009`; `TEST-V2-S08` ve `TEST-V2-S09` ile CI'da korunur).
+**ACCEPTED** — Immutable core principle independent of experimental verification (`ADR-V2-009`; enforced in CI via `TEST-V2-S08` and `TEST-V2-S09`).
 
 ## Limitations & Scope
-Yalnızca TLS `ClientHello`/HTTP başlık çerçevelemesi düzenlenir; ECH anahtar değişimi veya şifreli HTTP/2 içerik müdahalesi kapsam dışıdır. İlk arayüz CLI'dır; GUI Faz 7'ye ertelenmiştir.
+Only TLS `ClientHello`/HTTP header framing is modified; ECH key exchange and encrypted HTTP/2 content intervention are out of scope. The initial interface is CLI-only; GUI is deferred to Phase 7.
 
 ## Supersedes
 Keeps archived V1 `ADR-0011` (`0011-no-mitm-no-telemetry.md`) and `ADR-0009` (`0009-gui-deferred.md`).
