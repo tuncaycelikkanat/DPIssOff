@@ -1,32 +1,32 @@
-# ADR-V2-007: Hata ve Çökme Semantiği (`Fail-Open` vs `Fail-Closed`)
+# ADR-V2-007: Failure and Crash Semantics (`Fail-Open` vs `Fail-Closed`)
 
 ## Context
-V1 `ADR-0007` "fail-open default" ilkesini genel bir garanti gibi sunarken, A1'de `dpissoffd` çöktüğünde uygulamanın doğal fail-closed kaldığı ve ephemeral portlu restart'ın çalışan uygulamayı kurtaramadığı gerçeğini net ayırmamıştı (`REL-001`). Ayrıca `dpissoff` oturumu veya hedef uygulama çöktüğünde stale runtime verisi ve PID reuse riski yönetilmelidir.
+V1 `ADR-0007` presented a broad "fail-open default" guarantee without clearly separating the reality that when `dpissoffd` crashes under A1, the application naturally fails closed and an ephemeral-port restart cannot rescue a running app (`REL-001`). Stale runtime data and PID reuse risks after a `dpissoff` session or target app crash must also be managed.
 
 ## Decision
-1. **Veri Yolu / Parser Katmanı — Zorunlu `Fail-Open`:** `dpissoff-core` parse hatasında, TLS/HTTP dışı protokolde, domain eşleşmediğinde veya `2 s` peek timeout'unda (ve `select!` server-speaks-first durumunda) okunan ham byte'lar **değiştirilmeden** upstream'e relay edilir (`REQ-V2-F07`).
-2. **Oturum Süreci Çökmesi — Dürüst `Doğal Fail-Closed`:** `dpissoff` oturum süreci çökerse (veya `SIGKILL` alırsa) `--proxy-server` ile bağlı uygulama yeni bağlantılarda `ECONNREFUSED` alır; canlı oturum taşıması veya arka plan port devri yapılmaz (kullanıcı uygulamayı yeniden başlatır).
-3. **Kapanış ve Stale Temizliği:** `SIGTERM`/`SIGINT`/`stop` `1 s` drain grace sonrası scope'u kapatıp runtime JSON'unu siler; `SIGKILL` sonrası bir sonraki `status`/`stop` komutu PID + `start_time` doğrulamasıyla stale JSON'u budar (`REQ-V2-F10`, `REQ-V2-I03`).
-4. **Ağ Bağlantısı / `sock_diag` Hatası:** Upstream ağ hataları SOCKS5 koduna çevrilir; **`NETLINK_SOCK_DIAG` UID doğrulama hatası güvenlik nedeniyle `Fail-Closed` kalır** (`REQ-V2-S02`).
+1. **Data Path / Parser Layer — Mandatory `Fail-Open`:** On `dpissoff-core` parse errors, non-TLS/HTTP protocols, non-matching domains, or the `2 s` peek timeout (and `select!` server-speaks-first), already-read raw bytes are relayed **unmodified** upstream (`REQ-V2-F07`).
+2. **Session Process Crash — Honest `Natural Fail-Closed`:** If the `dpissoff` session process crashes (or receives `SIGKILL`), the `--proxy-server`-bound application receives `ECONNREFUSED` on new connections; no live session migration or background port handoff occurs (the user restarts the application).
+3. **Shutdown and Stale Cleanup:** `SIGTERM`/`SIGINT`/`stop` closes the scope and removes the runtime JSON after a `1 s` drain grace; after `SIGKILL`, the next `status`/`stop` invocation prunes stale JSON via PID + `start_time` validation (`REQ-V2-F10`, `REQ-V2-I03`).
+4. **Network / `sock_diag` Errors:** Upstream network errors are mapped to SOCKS5 error codes; **`NETLINK_SOCK_DIAG` UID verification failures remain `Fail-Closed` for security** (`REQ-V2-S02`).
 
 ## Alternatives
-- **Parse hatasında bağlantıyı kapatmak (veri yolu fail-closed):** SSH, özel ikili protokoller veya beklenmedik TLS uzantılarında uygulamanın bağlantısını sebepsiz kırar.
-- **V1'deki gibi arka plan daemon restart ile kurtarma iddiası:** Ephemeral port ve kopan `conntrack`/TCP soketleri nedeniyle kullanıcıyı yanıltır.
+- **Closing the connection on parse error (data-path fail-closed):** Needlessly breaks SSH, custom binary protocols, or unexpected TLS extensions.
+- **Claiming recovery via background daemon restart as in V1:** Misleads users due to ephemeral ports and broken `conntrack`/TCP sockets.
 
 ## Consequences
-- **Olumlu:** Veri yolunda TLS dışı protokoller bozulmaz; oturum çökmesinde sahte fail-open vaadi verilmez ve stale state birikmez.
-- **Olumsuz:** `dpissoff` çökerse açık hedef uygulama oturumu yeniden başlatılana kadar ağa çıkamaz.
+- **Positive:** Non-TLS protocols on the data path are not broken; no false fail-open promise is made for session crashes, and stale state does not accumulate.
+- **Negative:** If `dpissoff` crashes, the open target application cannot reach the network until restarted.
 
 ## Security implications
-`NETLINK_SOCK_DIAG` fail-closed politikası (`REQ-V2-S02`) kernel/proc okuma arızasında başka kullanıcıların proxy'ye sızmasını önler; `start_time` kontrolü PID reuse kaynaklı yanlış `SIGTERM`'i engeller.
+The `NETLINK_SOCK_DIAG` fail-closed policy (`REQ-V2-S02`) prevents other users from accessing the proxy during kernel/`/proc` read failures; the `start_time` check prevents spurious `SIGTERM` due to PID reuse.
 
 ## Experimental Evidence, Limitations & Dependencies
-- **Deneysel Kanıt:** `POC-11` (`PASS` — server-first passthrough), `POC-14` (`PASS` — `SIGINT`/`SIGTERM` temizlik), `POC-15` (`PASS` — `SIGKILL` fail-closed + PID reuse sahte sinyal 0), `POC-16` (`PASS` — SHA-256 byte-exact fail-open relay).
-- **Bilinen Sınırlamalar:** Parser `fail-open` davranışı yalnızca veri yolu içindir; `sock_diag` UID hatası ve proxy süreci çökmesi `fail-closed` davranışında kalır.
-- **Bağımlılıklar & Geçerlilik Kapsamı:** `dpissoff-core`, `executor`, `session` modülleri için MVP (`v0.1`) genelinde geçerlidir.
+- **Experimental Evidence:** `POC-11` (`PASS` — server-first passthrough), `POC-14` (`PASS` — `SIGINT`/`SIGTERM` cleanup), `POC-15` (`PASS` — `SIGKILL` fail-closed + 0 spurious PID-reuse signals), and `POC-16` (`PASS` — SHA-256 byte-exact fail-open relay).
+- **Known Limitations:** Parser `fail-open` behavior applies strictly to the data path; `sock_diag` UID failures and proxy process crashes remain `fail-closed`.
+- **Dependencies & Applicability:** Applies across MVP (`v0.1`) for the `dpissoff-core`, `executor`, and `session` modules.
 
 ## Status
-**ACCEPTED** — `POC-11`, `POC-14`, `POC-15` ve `POC-16` ile tam doğrulandı.
+**ACCEPTED** — Fully verified by `POC-11`, `POC-14`, `POC-15`, and `POC-16`.
 
 ## Supersedes
 Supersedes/Revises archived V1 `ADR-0007` (`0007-fail-open-default.md`).

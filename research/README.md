@@ -1,22 +1,22 @@
 # DPIssOff — Phase 1 Proof of Concept (`research/`)
 
-Bu dizin, `docs/POC_PLAN.md` içinde tanımlanan **Faz 1 Proof of Concept (`POC-01`..`POC-17`)** doğrulama deneylerinin tekrar üretilebilir test kodlarını ve temizlenmiş sonuçlarını içerir.
+This directory contains reproducible test code and sanitized results for the **Phase 1 Proof of Concept (`POC-01`..`POC-17`)** verification experiments defined in `docs/POC_PLAN.md`.
 
-## Güvenlik ve Kapsam Sınırları
-- **Üretim kodu değildir:** `research/` altındaki kodlar yalnızca mimari varsayımları sınamak için yazılmış izole PoC testleridir.
-- **Yalnızca yerel ve sentetik trafik:** Tüm deneyler IPv4/IPv6 loopback (`127.0.0.1`, `::1`), Unix soketleri, yerel mock sunucular ve sentetik fixture'lar kullanır.
-- **Sistem değişikliği yoktur:** Root/`sudo`, firewall (`nftables`/`iptables`), routing, sistem DNS veya kalıcı `systemd` servisi değişikliği yapılmaz.
-- **DPI manipülasyonu yoktur:** Bu PoC seti operasyonel DPI atlatma veya sahte paket enjeksiyonu içermez; yalnızca standart TCP/SOCKS5 yönetimi, sınırlı protokol ayrıştırma, güvenlik sınırları, oturum yaşam döngüsü ve kaynak tüketimini doğrular.
-- **Gerçek Discord oturumuna dokunulmaz:** Tüm uygulama testleri sentetik test süreçleriyle yürütülür.
+## Security and Scope Boundaries
+- **Not production code:** Code under `research/` consists solely of isolated PoC tests written to validate architectural assumptions.
+- **Local and synthetic traffic only:** All experiments use IPv4/IPv6 loopback (`127.0.0.1`, `::1`), Unix sockets, local mock servers, and synthetic fixtures.
+- **No system modifications:** No root/`sudo`, firewall (`nftables`/`iptables`), routing, system DNS, or persistent `systemd` service changes are made.
+- **No DPI manipulation:** This PoC suite contains no operational DPI circumvention or fake packet injection; it validates only standard TCP/SOCKS5 handling, bounded protocol parsing, security boundaries, session lifecycle, and resource consumption.
+- **Real Discord sessions untouched:** All application tests are executed using synthetic test processes.
 
-## Çalıştırma
+## Running
 
-Tüm PoC gruplarını bağımsız biçimde çalıştırmak için:
+To run all PoC groups independently:
 ```bash
 python3 research/run_all.py
 ```
 
-Tek bir deney grubunu çalıştırmak için:
+To run a single experiment group:
 ```bash
 python3 research/poc/launcher_lifecycle.py
 python3 research/poc/proxy_isolation.py
@@ -26,8 +26,8 @@ python3 research/poc/tcp_protocol.py
 python3 research/poc/performance_limits.py
 ```
 
-## Dosya Haritası
-- [ENVIRONMENT.md](./ENVIRONMENT.md): Test ortamının donanım/yazılım özellikleri ve sandbox kısıtları.
-- [POC_SUMMARY.md](./POC_SUMMARY.md): `POC-01`..`POC-17` merkezi sonuç tablosu, tutarsızlık analizi ve Architecture Freeze değerlendirmesi.
-- `poc/`: Tekrar üretilebilir Python 3 PoC modülleri ve ortak test yardımcısı (`common.py`).
-- `results/`: Temizlenmiş JSON deney çıktıları (kişisel kullanıcı adı, hostname ve özel yollar arındırılmıştır).
+## File Map
+- [ENVIRONMENT.md](./ENVIRONMENT.md): Hardware/software specs and sandbox constraints of the test environment.
+- [POC_SUMMARY.md](./POC_SUMMARY.md): `POC-01`..`POC-17` central results table, discrepancy analysis, and Architecture Freeze assessment.
+- `poc/`: Reproducible Python 3 PoC modules and shared test helper (`common.py`).
+- `results/`: Sanitized JSON experiment outputs (personal username, hostname, and private paths stripped).
