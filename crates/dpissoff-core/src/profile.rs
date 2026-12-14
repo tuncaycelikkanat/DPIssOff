@@ -7,8 +7,8 @@ use crate::config::CONFIG_SCHEMA_VERSION;
 use crate::error::{CoreError, CoreResult};
 use crate::resource::PEEK_BUFFER_BYTES;
 use crate::toml_util::{
-    has_control_chars, opt_string, opt_string_vec, opt_u16_vec, opt_u32, parse_toml_value,
-    reject_unknown_keys,
+    has_control_chars, opt_bool, opt_string, opt_string_vec, opt_u16_vec, opt_u32,
+    parse_toml_value, reject_unknown_keys,
 };
 
 /// Maximum accepted `profiles/<name>.toml` size in bytes (`64 KiB`).
@@ -36,6 +36,7 @@ const ALLOWED_PROFILE_KEYS: &[&str] = &[
     "strategies",
     "ports",
     "lockfile",
+    "proxy_env",
 ];
 
 const SHELL_METACHARS: &[char] = &[
@@ -272,6 +273,8 @@ pub struct RawProfile {
     pub ports: Option<Vec<u16>>,
     /// Optional Chromium lockfile hint.
     pub lockfile: Option<String>,
+    /// Opt-in loopback HTTP proxy environment variables (`HTTPS_PROXY` / `HTTP_PROXY`).
+    pub proxy_env: Option<bool>,
 }
 
 /// Strictly validated application profile ready for runtime enforcement.
@@ -286,6 +289,7 @@ pub struct ValidatedProfile {
     strategies: Vec<StrategySpec>,
     ports: Vec<u16>,
     lockfile: Option<String>,
+    proxy_env: bool,
 }
 
 impl ValidatedProfile {
@@ -398,6 +402,7 @@ impl ValidatedProfile {
             strategies,
             ports,
             lockfile,
+            proxy_env: raw.proxy_env.unwrap_or(false),
         })
     }
 
@@ -454,6 +459,12 @@ impl ValidatedProfile {
     pub fn lockfile(&self) -> Option<&str> {
         self.lockfile.as_deref()
     }
+
+    /// Opt-in loopback HTTP proxy environment variables (`HTTPS_PROXY` / `HTTP_PROXY`).
+    #[must_use]
+    pub const fn proxy_env(&self) -> bool {
+        self.proxy_env
+    }
 }
 
 /// Parses and validates a `profiles/<name>.toml` document.
@@ -485,6 +496,7 @@ pub fn parse_profile_toml(input: &str) -> CoreResult<ValidatedProfile> {
         )?,
         ports: opt_u16_vec(table, "ports", MAX_PROFILE_PORTS, CoreError::InvalidProfile)?,
         lockfile: opt_string(table, "lockfile", CoreError::InvalidProfile)?,
+        proxy_env: opt_bool(table, "proxy_env", CoreError::InvalidProfile)?,
     };
 
     ValidatedProfile::validate_raw(raw)
@@ -668,5 +680,16 @@ mod tests {
             assert!(!msg.chars().any(char::is_control));
             assert!(!msg.contains("SECRET_PAYLOAD"));
         }
+
+        // Verify optional `proxy_env` defaults to false, parses true, and rejects non-bool values.
+        assert!(parse_profile_toml(SAMPLE_PROFILE).is_ok_and(|p| !p.proxy_env()));
+        assert!(
+            parse_profile_toml(&format!("{SAMPLE_PROFILE}\nproxy_env = true\n"))
+                .is_ok_and(|p| p.proxy_env())
+        );
+        assert!(matches!(
+            parse_profile_toml(&format!("{SAMPLE_PROFILE}\nproxy_env = \"yes\"\n")),
+            Err(CoreError::InvalidProfile(_))
+        ));
     }
 }

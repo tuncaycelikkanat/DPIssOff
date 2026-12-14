@@ -4,7 +4,7 @@
 > *Application-Selective DPI Circumvention for Linux.*
 
 > [!IMPORTANT]
-> **Proje Durumu — Faz 3 Core Implementation (`Milestone 3: Local Protocol Foundation` — Parça 1 `IN PROGRESS`, `feature/local-protocol-foundation`):** Bu repository **Architecture V2** dokümantasyonunu ([docs/](./docs/README.md)), Phase 1/1B host PoC kanıtlarını (`13 PASS`, `4 PARTIAL`, `0 FAIL` — [research/POC_SUMMARY.md](./research/POC_SUMMARY.md)), **`MIT OR Apache-2.0`** çift lisansını ([LICENSE-MIT](./LICENSE-MIT), [LICENSE-APACHE](./LICENSE-APACHE)), `develop` üzerine entegre Milestone 1–2 çekirdeğini (`52` test dahil M2 runtime üst-dizin sertleştirmesi, `serde_json 1.0.157`, `cargo deny` PASS) ve Milestone 3 saf protokol ayrıştırıcı temelini (`dpissoff-core`: `protocol`, `socks5`, `tls`, `http`, sentetik `tests/fixtures/*`, 6 `fuzz/fuzz_targets/*.rs` hedefi) içerir. Architecture Freeze **`GO`**, Production Release **`NO-GO`** durumundadır (SSRF/domain/strateji politikaları, yerel proxy/DNS/`NETLINK_SOCK_DIAG` katmanı ve CLI alt komutları henüz implemente edilmemiştir; `TEST-V2-S02-VM` alpha kapısı `BLOCKED` ve yeni protokol fuzz hedefleri `NOT RUN` durumundadır).
+> **Proje Durumu — `Milestone 1–3 COMPLETE`, `Milestone 4–6 IN PROGRESS` (`feature/tcp-relay-reliability`):** Bu repository **Architecture V2** dokümantasyonunu ([docs/](./docs/README.md)), Phase 1/1B PoC kanıtlarını (`13 PASS`, `4 PARTIAL`, `0 FAIL` — [research/POC_SUMMARY.md](./research/POC_SUMMARY.md)), Kontrollü Loopback Pass-Through Benchmark Kanıtını ([docs/BENCHMARK_EVIDENCE.md](./docs/BENCHMARK_EVIDENCE.md)), **`MIT OR Apache-2.0`** çift lisansını ([LICENSE-MIT](./LICENSE-MIT), [LICENSE-APACHE](./LICENSE-APACHE)), tamamlanmış Milestone 1–3 temelini (`dpissoff-core` I/O'suz parser'lar, SSRF/domain/access/strategy politikaları, `rustix 1.1.6` + `tokio 1.54.1` ile `NETLINK_SOCK_DIAG`/loopback proxy/DNS çözümleme, ana + fuzz `cargo deny check` `PASS`, `M1-005` CI action SHA sabitlemesi) ve kısmen uygulanmış M4–M6 bileşenlerini (pass-through TCP relay, `pidfd`/oturum yöneticisi/startup rollback/`flock(2)` kilitleri, kontrollü yerel süreç için `run`/`stop`, `status`/`doctor`/`config`/`profile` CLI komutları ve yapısal gizlilik loglaması) içerir. Architecture Freeze **`GO`**, **Alpha: `NO-GO`**, **Production Release: `NO-GO`** durumundadır: `launcher.rs` (`systemd-run --user` + `--proxy-server`), `run --detach`, aktif `tlsrec`/`split` trafik manipülasyonu, `testkit/lab`, `packaging/profiles/discord.toml`, `packaging/arch/PKGBUILD` ve zorunlu Alpha güvenlik kapısı **`TEST-V2-S02-VM` (`BLOCKED`)** henüz açık/beklemededir.
 
 ---
 
@@ -36,38 +36,42 @@ flowchart LR
     OTHER["Diğer Uygulamalar"] -->|"Doğrudan (Dokunulmaz)"| NET
 ```
 
-## Geliştirme, Derleme ve Test (Milestone 3 — Parser Temeli)
+## Geliştirme, Derleme ve Test (M1–M3 Tamamlandı; M4–M6 Kısmi)
 
-- **Rust Gereksinimleri:** Edition `2024`, MSRV **`1.85`** ([Cargo.toml](./Cargo.toml), [rust-toolchain.toml](./rust-toolchain.toml); doğrulanan geliştirme ortamı `rustc 1.100.1` `stable` ve `rustc 1.85.0`).
+- **Rust Gereksinimleri:** Edition `2024`, MSRV **`1.85.0`** ([Cargo.toml](./Cargo.toml), [rust-toolchain.toml](./rust-toolchain.toml)); hem `dpissoff-core` hem `dpissoff-cli` üzerinde `#![forbid(unsafe_code)]` korunur.
 - **Sürüm Politikası:** Yayımlanmamış geliştirme ön-sürümü `0.1.0-dev`.
-- **Tamamlanan Çekirdek Bileşenler:** Milestone 1–2 (`resource`, `config`, `profile`, `session`, `runtime` üst-dizin güven zinciri dahil) + Milestone 3 Parça 1 (`dpissoff-core`: `protocol`, `socks5`, `tls`, `http`, sentetik `tests/fixtures/{socks5_connect_synthetic.hex,tls_client_hello_synthetic.hex,http_get_synthetic.http}`, ve izole `fuzz/fuzz_targets/{socks5_request,tls_client_hello,http_request}.rs` hedefleri [`NOT RUN`]).
-- **Ertelenen M3+ Kapsamı:** `ssrf.rs`, `domain.rs`, `strategy.rs`, `proxy.rs`, `resolver.rs`, `sys/sock_diag.rs`, çok kullanıcılı `TEST-V2-S02-VM` (`BLOCKED`), M5 yaşam döngüsü senkronizasyonu ve remote CI öncesi SHA sabitlemesi (`M1-005`).
+- **Tamamlanan Çekirdek Bileşenler (M1–M3 `COMPLETE`):** `dpissoff-core` (sıfır I/O: `resource`, `config`, `profile`, `session`, `protocol`, `socks5`, `tls`, `http`, `ssrf`, `domain`, `access`, `strategy`), `dpissoff-cli` içinde `runtime`, `sys/sock_diag` (`NETLINK_SOCK_DIAG` + `4 MiB` `/proc/net/tcp{,6}` fallback), `resolver` (`SystemDnsBackend` + post-DNS SSRF + `Semaphore(16)`), `proxy` (`LocalLoopbackProxy` + kotalar), sentetik `tests/fixtures/*` ve `fuzz/` hedefleri (`config_toml`, `profile_toml`, `session_metadata_json`, `socks5_request`, `tls_client_hello`, `http_request`).
+- **Kısmi Uygulanan Bileşenler (M4–M6 `IN PROGRESS`):**
+  - **M4:** `executor.rs` ve `sys/sockopt.rs` ile genel amaçlı pass-through TCP relay, backpressure, half-close/idle timeout ve kota temizliği; aktif `tlsrec`/`split` trafik manipülasyonu ve `testkit/lab` **PENDING**.
+  - **M5:** `sys/pidfd.rs` (`ControlledChildGuard`, `LinuxProcessInspector`, `ChildExitOutcome`), `session.rs` (`SessionManager`, `ManagedSession`, `ControlledProcessSession` rollback/iptal) ve çekirdek `flock(2)` oturum/profil kilitleme; `launcher.rs` (`systemd-run --user --scope`, `--proxy-server` enjeksiyonu) **PENDING**.
+  - **M6:** `run <profile> [--json]` / `stop <session-id|profile> [--json]` (yalnız kontrollü yerel süreç yönetimi), `status [--json]`, `doctor [--json] [--redact]`, `profile list|show|new|validate|rm`, `config validate` (`O_NOFOLLOW | O_NONBLOCK` dosya doğrulaması), yapısal `OperationalEvent` gizlilik loglaması ve fallback redaksiyon; `run --detach`, canlı proxy/launcher orkestrasyonu ve `packaging/profiles/discord.toml` **PENDING**.
+- **Açık Kapılar:** Zorunlu çok-kullanıcılı Alpha güvenlik kapısı `TEST-V2-S02-VM` (`BLOCKED`), `packaging/arch/PKGBUILD` + `packaging/profiles/discord.toml` (`M7–M8`) ve M4/M5 bekleyen ağ/launcher entegrasyonları (**Alpha `NO-GO`**, **Production Release `NO-GO`**). *(Not: `.github/workflows/ci.yml` içindeki `M1-005` action SHA sabitlemesi tamamlanmıştır; kullanıcı namespace sandbox ortamlarında `/tmp` ata UID `65534` görüldüğünden `RuntimeStore` üst-dizin doğrulaması fail-closed reddeder, üretim sahiplik denetimi sandbox için gevşetilmez ve gerçek host doğrulaması gerekir.)*
 
 ```bash
-# Derleme ve statik kalite kontrolleri
+# Derleme, statik kalite ve bağımlılık güvenlik kontrolleri
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo +1.85.0 test --workspace --locked
-cargo build --workspace --locked
+cargo build --workspace --release --locked
+cargo deny check
 
-# Mevcut CLI kullanımı (--help ve --version çalışır; alt komutlar henüz implemente edilmemiştir)
+# Mevcut CLI kullanımı (uygulanan alt komutlar)
 cargo run --locked -p dpissoff-cli -- --help
 cargo run --locked -p dpissoff-cli -- --version
+cargo run --locked -p dpissoff-cli -- run demo --json
+cargo run --locked -p dpissoff-cli -- stop demo --json
+cargo run --locked -p dpissoff-cli -- status --json
+cargo run --locked -p dpissoff-cli -- doctor --json --redact
+cargo run --locked -p dpissoff-cli -- profile list --json
+cargo run --locked -p dpissoff-cli -- profile new demo --exec /usr/bin/true
+cargo run --locked -p dpissoff-cli -- profile show demo --json
+cargo run --locked -p dpissoff-cli -- profile validate demo
+cargo run --locked -p dpissoff-cli -- profile rm demo
+cargo run --locked -p dpissoff-cli -- config validate /path/to/config.toml
 ```
 
-*(Planlanan `run`, `stop`, `status`, `profile`, `doctor` alt komutları Milestones 2–6'da geliştirilecektir; şu aşamada açıkça `not implemented` hatası (`exit 1`) verir.)*
-
-### Hedeflenen MVP CLI Deneyimi (Milestones 2–6 Yol Haritası)
-
-```bash
-# Henüz implemente edilmedi — hedeflenen v0.1 kullanıcı arayüzü:
-dpissoff run discord
-dpissoff status
-dpissoff stop discord
-dpissoff profile validate discord
-dpissoff doctor --redact
-```
+*(`run` ve `stop` şu aşamada yalnızca kontrollü yerel süreç başlatma, durum takibi ve temiz sonlandırma yürütür; `--detach` (`exit 1`), ağ yönlendirmesi, `--proxy-server` enjeksiyonu, `systemd-run --user` kapsaması ve DPI atlatma stratejileri henüz desteklenmez.)*
 
 ---
 
@@ -89,7 +93,7 @@ Tek aktif mimari kaynağı **[docs/](./docs/README.md)** dizinidir (`Architectur
 - **Mimari & Yapı:** [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) · [docs/REPOSITORY_STRUCTURE.md](./docs/REPOSITORY_STRUCTURE.md) · [docs/AUDIT_REMEDIATION.md](./docs/AUDIT_REMEDIATION.md)
 - **İzolasyon & Uyumluluk:** [docs/APP_ISOLATION.md](./docs/APP_ISOLATION.md) · [docs/DISCORD_COMPATIBILITY.md](./docs/DISCORD_COMPATIBILITY.md)
 - **Güvenlik:** [docs/SECURITY.md](./docs/SECURITY.md) · [docs/THREAT_MODEL.md](./docs/THREAT_MODEL.md)
-- **PoC, Test, Yol Haritası & Freeze:** [docs/POC_PLAN.md](./docs/POC_PLAN.md) · [docs/TEST_STRATEGY.md](./docs/TEST_STRATEGY.md) · [docs/DEVELOPMENT_ROADMAP.md](./docs/DEVELOPMENT_ROADMAP.md) · [docs/TRACEABILITY_MATRIX.md](./docs/TRACEABILITY_MATRIX.md) · [docs/ARCHITECTURE_FREEZE.md](./docs/ARCHITECTURE_FREEZE.md)
+- **PoC, Test, Yol Haritası, Benchmark & Freeze:** [docs/POC_PLAN.md](./docs/POC_PLAN.md) · [docs/TEST_STRATEGY.md](./docs/TEST_STRATEGY.md) · [docs/BENCHMARK_EVIDENCE.md](./docs/BENCHMARK_EVIDENCE.md) · [docs/DEVELOPMENT_ROADMAP.md](./docs/DEVELOPMENT_ROADMAP.md) · [docs/TRACEABILITY_MATRIX.md](./docs/TRACEABILITY_MATRIX.md) · [docs/ARCHITECTURE_FREEZE.md](./docs/ARCHITECTURE_FREEZE.md)
 - **Kararlar & Katkı:** [docs/adr/README.md](./docs/adr/README.md) · [AGENTS.md](./AGENTS.md) · [CONTRIBUTING.md](./CONTRIBUTING.md)
 - **Tarihsel Denetim Arşivi (Salt-Okunur):** [audit/AUDIT_REPORT.md](./audit/AUDIT_REPORT.md) *(V1 tasarımı üzerine tarihsel denetimdir; aktif mimari talimatı değildir.)*
 
@@ -97,7 +101,7 @@ Tek aktif mimari kaynağı **[docs/](./docs/README.md)** dizinidir (`Architectur
 
 ## English Summary
 
-**DPIssOff** (*"Mind your own packets"*) is a planned open-source, application-selective DPI circumvention tool for Linux (targeting Arch Linux `x86_64`, `systemd`, `cgroup v2`). Under **Architecture V2**, the MVP (`v0.1`) is designed as a **rootless, daemonless, session-based CLI launcher** with per-session ephemeral loopback SOCKS5 listeners, `NETLINK_SOCK_DIAG` cross-user UID verification, SSRF/DNS-rebinding filtering, and stream-level desync (`tlsrec`, `split`) without TLS MITM, external servers, or telemetry. **Milestone 1 and Milestone 2 are complete** (`develop`, `cargo deny check` passing with `serde_json 1.0.157`, `8,392,685` combined M2 fuzz iterations), and **Milestone 3 (Local Protocol Foundation) is in progress** on `feature/local-protocol-foundation` with bounded, I/O-free structural parsers (`protocol`, `socks5`, `tls`, `http`), synthetic protocol fixtures, protocol fuzz targets (`NOT RUN` locally), and hardened M2 ancestor checks. SSRF/domain/strategy policy modules, socket/SOCKS5 listener, DNS resolver, `NETLINK_SOCK_DIAG` (`TEST-V2-S02-VM`), M5 lifecycle sync, and CLI subcommands are not implemented yet, and Production Release remains `NO-GO`.
+**DPIssOff** (*"Mind your own packets"*) is a work-in-progress, open-source, application-selective DPI circumvention tool for Linux (targeting Arch Linux `x86_64`, `systemd`, `cgroup v2`). Under **Architecture V2**, the MVP (`v0.1`) is designed as a **rootless, daemonless, session-based CLI launcher** enforcing `#![forbid(unsafe_code)]`, MSRV `1.85.0`, per-session ephemeral loopback SOCKS5 listeners, `NETLINK_SOCK_DIAG` cross-user UID verification, SSRF/DNS-rebinding filtering, and zero TLS MITM or telemetry. **Milestones 1–3 are complete** (bounded I/O-free parsers, SSRF/domain/access/strategy policy modules, Netlink/`/proc` peer UID verification, DNS resolver, loopback proxy, pinned CI action SHAs, `cargo deny check` passing on both root and `fuzz/`). **Milestones 4–6 are in progress** on `feature/tcp-relay-reliability` with pass-through TCP relay (`executor.rs`, `sys/sockopt.rs`, see `docs/BENCHMARK_EVIDENCE.md`), `pidfd`/kernel-`flock` session lifecycle (`sys/pidfd.rs`, `session.rs`, `runtime.rs`), local `profile_store.rs`, structural privacy logging (`log.rs`), and CLI subcommands (`run`/`stop` for controlled local processes only, `status`, `doctor`, `profile list/show/new/validate/rm`, `config validate`). `run --detach`, active `tlsrec`/`split` desync execution, `testkit/lab`, `launcher.rs` (`systemd-run --user` + `--proxy-server`), `packaging/profiles/discord.toml`, `packaging/arch/PKGBUILD`, and the mandatory multi-user VM Alpha gate (`TEST-V2-S02-VM`) remain open; **Alpha and Production Release stay `NO-GO`**.
 
 ---
 

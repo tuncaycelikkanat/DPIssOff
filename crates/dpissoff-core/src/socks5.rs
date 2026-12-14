@@ -104,8 +104,14 @@ pub enum Socks5ReplyCode {
     GeneralFailure = 0x01,
     /// Connection not allowed by ruleset (`0x02`, SSRF or port policy denial).
     ConnectionNotAllowed = 0x02,
+    /// Network unreachable (`0x03`, upstream connect ENETUNREACH).
+    NetworkUnreachable = 0x03,
     /// Host unreachable / DNS resolution timeout or failure (`0x04`).
     HostUnreachable = 0x04,
+    /// Connection refused (`0x05`, upstream connect ECONNREFUSED).
+    ConnectionRefused = 0x05,
+    /// TTL expired / upstream connect timeout (`0x06`).
+    TtlExpired = 0x06,
     /// Command not supported (`0x07`, e.g. `BIND` or `UDP ASSOCIATE`).
     CommandNotSupported = 0x07,
     /// Address type not supported (`0x08`).
@@ -156,6 +162,33 @@ impl Socks5Request {
     #[must_use]
     pub const fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Constructs a validated `CONNECT` [`Socks5Request`] from an address and non-zero port.
+    pub fn new_connect(addr: Socks5TargetAddr, port: u16) -> Result<Self, ProtocolError> {
+        if port == 0 {
+            return Err(ProtocolError::InvalidFormat {
+                protocol: "socks5",
+                detail: "destination port must be non-zero",
+            });
+        }
+        let validated_addr = match addr {
+            Socks5TargetAddr::Domain(domain) => {
+                if domain.is_empty() || domain.len() > 255 {
+                    return Err(ProtocolError::InvalidLength {
+                        protocol: "socks5",
+                        detail: "domain length must be 1..=255 bytes",
+                    });
+                }
+                Socks5TargetAddr::Domain(validate_ascii_hostname(domain.as_bytes(), "socks5")?)
+            }
+            other => other,
+        };
+        Ok(Self {
+            command: Socks5Command::Connect,
+            addr: validated_addr,
+            port,
+        })
     }
 
     /// Enforces MVP command restriction, returning `ProtocolError::Unsupported`
@@ -648,5 +681,21 @@ mod tests {
                 max: 262
             })
         ));
+
+        // Direct CONNECT construction validates domain and non-zero port.
+        let ok_req = Socks5Request::new_connect(
+            Socks5TargetAddr::Domain("Updates.Discord.COM".to_owned()),
+            443,
+        );
+        assert!(matches!(
+            ok_req,
+            Ok(ref r)
+                if r.port() == 443
+                    && matches!(r.addr(), Socks5TargetAddr::Domain(d) if d == "updates.discord.com")
+        ));
+        assert!(
+            Socks5Request::new_connect(Socks5TargetAddr::Ipv4(Ipv4Addr::LOCALHOST), 0).is_err()
+        );
+        assert!(Socks5Request::new_connect(Socks5TargetAddr::Domain(String::new()), 443).is_err());
     }
 }

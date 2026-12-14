@@ -1,0 +1,18 @@
+version = 1
+name = "discord"
+exec = "/usr/bin/discord"
+kind = "chromium"
+domains = [
+    "discord.com",
+    "*.discord.com",
+    "discord.gg",
+    "*.discord.gg",
+    "discordapp.com",
+    "*.discordapp.com",
+    "discordapp.net",
+    "*.discordapp.net",
+]
+strategies = ["tlsrec:sni", "split:sni"]
+ports = [443]
+lockfile = "SingletonLock"
+proxy_env = true

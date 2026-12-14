@@ -6,19 +6,18 @@
 //! - `RLIMIT_NOFILE`-reconciled connection and pending-handshake RAII permit quotas,
 //! - Fail-closed cross-user peer UID verification before any SOCKS5 bytes are sent,
 //! - Bounded SOCKS5 greeting/request framing (`<= 257` / `<= 262` bytes), handshake timeout,
-//!   SSRF-validated target resolution, and graceful shutdown draining active tasks.
+//!   SSRF-validated target resolution, bidirectional TCP relay, optional `StrategyPolicy`
+//!   desync execution, and graceful shutdown draining active tasks.
 //!
-//! **Implementation status:** Bidirectional relay and desync execution (`executor.rs`) are
-//! **not** wired yet; validated upstream targets reply honestly with RFC 1928 `0x01`
-//! (`GeneralFailure`) without opening external connections. Multi-user cross-UID enforcement
-//! remains subject to the mandatory Alpha gate `TEST-V2-S02-VM`.
+//! Multi-user cross-UID enforcement remains subject to the mandatory Alpha gate `TEST-V2-S02-VM`.
 
 use std::error::Error;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::net::{IpAddr, SocketAddr};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -29,16 +28,22 @@ use dpissoff_core::resource::{
 };
 use dpissoff_core::socks5::{
     AUTH_METHOD_NO_ACCEPTABLE, MAX_SOCKS5_GREETING_BYTES, MAX_SOCKS5_REQUEST_BYTES, SOCKS5_VERSION,
-    Socks5ReplyCode, parse_greeting, parse_request,
+    Socks5ReplyCode, Socks5Request, Socks5TargetAddr, parse_greeting, parse_request,
 };
+use dpissoff_core::strategy::StrategyPolicy;
 use rustix::process::{Resource, getrlimit};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
+use crate::executor::{RelayConfig, UpstreamConnector, relay_with_strategy_at};
 use crate::resolver::{BoundedResolver, DnsLookupBackend, ResolverError};
 use crate::sys::sock_diag::{LocalPeerAuthorizer, PeerUidProvider};
+use crate::sys::sockopt::configure_relay_socket;
+
+/// Default graceful drain window waited before aborting remaining relay tasks on shutdown.
+pub const DEFAULT_SHUTDOWN_DRAIN: Duration = Duration::from_secs(1);
 
 /// Fixed concurrent blocking peer-UID lookup cap matching Tokio's blocking pool (`M3-F07`).
 pub const PEER_AUTH_CONCURRENCY_LIMIT: usize = MAX_BLOCKING_THREADS;
@@ -46,6 +51,7 @@ pub const PEER_AUTH_CONCURRENCY_LIMIT: usize = MAX_BLOCKING_THREADS;
 const PEER_AUTH_TIMEOUT_CAP_MS: u64 = 500;
 const INITIAL_ACCEPT_BACKOFF: Duration = Duration::from_millis(5);
 const MAX_ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_HTTP_CONNECT_BYTES: usize = 4096;
 
 /// Deterministic classification for `TcpListener::accept` errors preventing spin loops (`M3-F03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,6 +408,16 @@ impl<P: PeerUidProvider, B: DnsLookupBackend> ProxyAdmissionController<P, B> {
     /// Evaluates a bounded SOCKS5 request slice (`<= MAX_SOCKS5_REQUEST_BYTES`) and executes
     /// pre-DNS, bounded DNS, and post-DNS SSRF validation before upstream connection setup.
     pub async fn evaluate_socks5_request(&self, raw: &[u8]) -> Result<SocketAddr, ProxyError> {
+        let (addr, _) = self.evaluate_socks5_request_with_host(raw).await?;
+        Ok(addr)
+    }
+
+    /// Evaluates a bounded SOCKS5 request slice (`<= MAX_SOCKS5_REQUEST_BYTES`) and returns both
+    /// the SSRF-validated upstream socket address and any requested SOCKS5 domain hostname.
+    pub async fn evaluate_socks5_request_with_host(
+        &self,
+        raw: &[u8],
+    ) -> Result<(SocketAddr, Option<String>), ProxyError> {
         let req = match parse_request(raw) {
             Ok(ParseStatus::Complete { value, .. }) => value,
             Err(ProtocolError::Unsupported {
@@ -417,10 +433,25 @@ impl<P: PeerUidProvider, B: DnsLookupBackend> ProxyAdmissionController<P, B> {
                 return Err(ProxyError::ProtocolRejected);
             }
         };
-        self.resolver
-            .resolve_socks5_target(&req)
+        self.evaluate_parsed_socks5_request_with_host(&req).await
+    }
+
+    /// Evaluates an already-parsed [`Socks5Request`] (shared by SOCKS5 and HTTP `CONNECT`)
+    /// through SSRF, port allowlist, and bounded DNS resolution checks.
+    pub async fn evaluate_parsed_socks5_request_with_host(
+        &self,
+        req: &Socks5Request,
+    ) -> Result<(SocketAddr, Option<String>), ProxyError> {
+        let requested_host = match req.addr() {
+            Socks5TargetAddr::Domain(domain) => Some(domain.clone()),
+            Socks5TargetAddr::Ipv4(_) | Socks5TargetAddr::Ipv6(_) => None,
+        };
+        let addr = self
+            .resolver
+            .resolve_socks5_target(req)
             .await
-            .map_err(ProxyError::ResolutionFailed)
+            .map_err(ProxyError::ResolutionFailed)?;
+        Ok((addr, requested_host))
     }
 }
 
@@ -475,10 +506,8 @@ where
 }
 
 /// Ephemeral loopback TCP proxy listener enforcing peer UID access control, bounded
-/// connection/handshake/DNS quotas, SOCKS5/SSRF validation, and graceful task shutdown.
-///
-/// Upstream relay (`executor.rs`) is not wired yet; validated requests close honestly with
-/// RFC 1928 `0x01` (`GeneralFailure`) without opening external connections.
+/// connection/handshake/DNS quotas, SOCKS5/SSRF validation, bidirectional relay with optional
+/// `StrategyPolicy` segmentation, and graceful task shutdown.
 pub struct LocalLoopbackProxy<P, B> {
     listener: TcpListener,
     local_addr: SocketAddr,
@@ -524,10 +553,71 @@ where
         &self.controller
     }
 
-    /// Runs the bounded accept loop until `shutdown` resolves, then aborts and drains
-    /// all in-flight connection tasks so every permit is cleanly released.
+    /// Runs the bounded handshake-only accept loop until `shutdown` resolves, then aborts and
+    /// drains all in-flight tasks so every permit is cleanly released (no external dials).
     pub async fn serve_until<F>(self, shutdown: F) -> Result<(), ProxyError>
     where
+        F: Future<Output = ()>,
+    {
+        self.serve_internal::<NoRelayConnector, F>(None, None, Duration::ZERO, shutdown)
+            .await
+    }
+
+    /// Runs the full bounded SOCKS5 `CONNECT` accept + pass-through TCP relay loop until
+    /// `shutdown` resolves, waiting up to `shutdown_drain` for active relays to complete before
+    /// aborting remaining tasks and releasing all quotas.
+    pub async fn serve_with_connector_until<C, F>(
+        self,
+        connector: Arc<C>,
+        relay_config: RelayConfig,
+        shutdown_drain: Duration,
+        shutdown: F,
+    ) -> Result<(), ProxyError>
+    where
+        C: UpstreamConnector,
+        F: Future<Output = ()>,
+    {
+        self.serve_internal(
+            Some((connector, relay_config)),
+            None,
+            shutdown_drain,
+            shutdown,
+        )
+        .await
+    }
+
+    /// Runs the bounded SOCKS5 `CONNECT` accept + strategy-aware TCP relay loop (`tlsrec` / `split`
+    /// with fail-open fallback) until `shutdown` resolves.
+    pub async fn serve_with_strategy_until<C, F>(
+        self,
+        connector: Arc<C>,
+        relay_config: RelayConfig,
+        strategy: Arc<StrategyPolicy>,
+        shutdown_drain: Duration,
+        shutdown: F,
+    ) -> Result<(), ProxyError>
+    where
+        C: UpstreamConnector,
+        F: Future<Output = ()>,
+    {
+        self.serve_internal(
+            Some((connector, relay_config)),
+            Some(strategy),
+            shutdown_drain,
+            shutdown,
+        )
+        .await
+    }
+
+    async fn serve_internal<C, F>(
+        self,
+        relay: Option<(Arc<C>, RelayConfig)>,
+        strategy: Option<Arc<StrategyPolicy>>,
+        shutdown_drain: Duration,
+        shutdown: F,
+    ) -> Result<(), ProxyError>
+    where
+        C: UpstreamConnector,
         F: Future<Output = ()>,
     {
         enum LoopEvent {
@@ -539,6 +629,7 @@ where
         let mut tasks = JoinSet::new();
         let mut accept_backoff = INITIAL_ACCEPT_BACKOFF;
         let mut fatal_accept = false;
+        let strategy_cursor = Arc::new(AtomicUsize::new(0));
 
         loop {
             while tasks.try_join_next().is_some() {}
@@ -571,14 +662,21 @@ where
                     };
                     let controller = Arc::clone(&self.controller);
                     let local_addr = self.local_addr;
+                    let relay_opts = relay.as_ref().map(|(conn, cfg)| RelayOptions {
+                        connector: Arc::clone(conn),
+                        config: *cfg,
+                        strategy: strategy.clone(),
+                        strategy_cursor: Arc::clone(&strategy_cursor),
+                    });
                     tasks.spawn(async move {
-                        handle_socks5_handshake(
+                        handle_socks5_connection(
                             stream,
                             local_addr,
                             remote_addr,
                             controller,
                             conn_permit,
                             hs_permit,
+                            relay_opts,
                         )
                         .await;
                     });
@@ -590,20 +688,7 @@ where
                         break;
                     }
                     AcceptErrorAction::Backoff => {
-                        let slept = {
-                            let mut sleep_fut = pin!(tokio::time::sleep(accept_backoff));
-                            poll_fn(|cx| {
-                                if shutdown.as_mut().poll(cx).is_ready() {
-                                    return Poll::Ready(true);
-                                }
-                                if sleep_fut.as_mut().poll(cx).is_ready() {
-                                    return Poll::Ready(false);
-                                }
-                                Poll::Pending
-                            })
-                            .await
-                        };
-                        if slept {
+                        if wait_accept_backoff_or_shutdown(accept_backoff, &mut shutdown).await {
                             break;
                         }
                         accept_backoff = next_accept_backoff(accept_backoff);
@@ -612,6 +697,12 @@ where
             }
         }
 
+        if !shutdown_drain.is_zero() {
+            let _ = tokio::time::timeout(shutdown_drain, async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await;
+        }
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
         if fatal_accept {
@@ -622,16 +713,222 @@ where
     }
 }
 
-async fn handle_socks5_handshake<P, B>(
+struct NoRelayConnector;
+
+async fn wait_accept_backoff_or_shutdown<F: Future<Output = ()>>(
+    accept_backoff: Duration,
+    shutdown: &mut Pin<&mut F>,
+) -> bool {
+    let mut sleep_fut = pin!(tokio::time::sleep(accept_backoff));
+    poll_fn(|cx| {
+        if shutdown.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(true);
+        }
+        if sleep_fut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(false);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+impl UpstreamConnector for NoRelayConnector {
+    fn connect(
+        &self,
+        _target: SocketAddr,
+        _timeout: Duration,
+    ) -> crate::executor::ConnectFuture<'_> {
+        Box::pin(async { Err(crate::executor::UpstreamConnectError::Other) })
+    }
+}
+
+struct RelayOptions<C> {
+    connector: Arc<C>,
+    config: RelayConfig,
+    strategy: Option<Arc<StrategyPolicy>>,
+    strategy_cursor: Arc<AtomicUsize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyProtocol {
+    Socks5,
+    HttpConnect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpConnectParseError {
+    BadRequest,
+    MethodNotAllowed,
+}
+
+fn find_http_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+fn parse_http_connect_request(header_bytes: &[u8]) -> Result<Socks5Request, HttpConnectParseError> {
+    let header_str =
+        std::str::from_utf8(header_bytes).map_err(|_| HttpConnectParseError::BadRequest)?;
+    if header_str
+        .bytes()
+        .any(|b| b == 0 || (b.is_ascii_control() && b != b'\r' && b != b'\n' && b != b'\t'))
+    {
+        return Err(HttpConnectParseError::BadRequest);
+    }
+    let first_line = header_str.split("\r\n").next().unwrap_or("");
+    let mut parts = first_line.split(' ');
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if parts.next().is_some() || target.is_empty() || version.is_empty() {
+        return Err(HttpConnectParseError::BadRequest);
+    }
+    if method != "CONNECT" {
+        return Err(HttpConnectParseError::MethodNotAllowed);
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(HttpConnectParseError::BadRequest);
+    }
+
+    let (host_str, port_str) = if let Some(rest) = target.strip_prefix('[') {
+        let close = rest.find(']').ok_or(HttpConnectParseError::BadRequest)?;
+        let host = &rest[..close];
+        let after = &rest[close + 1..];
+        let port = after
+            .strip_prefix(':')
+            .ok_or(HttpConnectParseError::BadRequest)?;
+        (host, port)
+    } else {
+        let (host, port) = target
+            .rsplit_once(':')
+            .ok_or(HttpConnectParseError::BadRequest)?;
+        if host.contains(':') {
+            return Err(HttpConnectParseError::BadRequest);
+        }
+        (host, port)
+    };
+
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| HttpConnectParseError::BadRequest)?;
+    if port == 0 {
+        return Err(HttpConnectParseError::BadRequest);
+    }
+
+    let bracketed = target.starts_with('[');
+    let target_addr = if let Ok(v4) = host_str.parse::<std::net::Ipv4Addr>() {
+        if bracketed {
+            return Err(HttpConnectParseError::BadRequest);
+        }
+        Socks5TargetAddr::Ipv4(v4)
+    } else if let Ok(v6) = host_str.parse::<std::net::Ipv6Addr>() {
+        if !bracketed {
+            return Err(HttpConnectParseError::BadRequest);
+        }
+        Socks5TargetAddr::Ipv6(v6)
+    } else {
+        if bracketed {
+            return Err(HttpConnectParseError::BadRequest);
+        }
+        Socks5TargetAddr::Domain(host_str.to_owned())
+    };
+
+    Socks5Request::new_connect(target_addr, port).map_err(|_| HttpConnectParseError::BadRequest)
+}
+
+async fn write_http_error_and_close(stream: &mut TcpStream, response: &[u8]) {
+    let _ = stream.write_all(response).await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+}
+
+async fn handle_http_connect_handshake<P, B>(
+    stream: &mut TcpStream,
+    controller: &ProxyAdmissionController<P, B>,
+    has_relay: bool,
+) -> Option<(ProxyProtocol, SocketAddr, Option<String>, Vec<u8>)>
+where
+    P: PeerUidProvider + Send + Sync + 'static,
+    B: DnsLookupBackend + 'static,
+{
+    let mut buf = vec![0_u8; MAX_HTTP_CONNECT_BYTES];
+    let mut total_len = 0_usize;
+
+    let header_end = loop {
+        if let Some(end) = find_http_header_end(&buf[..total_len]) {
+            break end;
+        }
+        if total_len == MAX_HTTP_CONNECT_BYTES {
+            write_http_error_and_close(stream, b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            return None;
+        }
+        let Ok(n) = stream.read(&mut buf[total_len..]).await else {
+            return None;
+        };
+        if n == 0 {
+            return None;
+        }
+        total_len += n;
+    };
+
+    let req = match parse_http_connect_request(&buf[..header_end]) {
+        Ok(r) => r,
+        Err(HttpConnectParseError::MethodNotAllowed) => {
+            write_http_error_and_close(stream, b"HTTP/1.1 405 Method Not Allowed\r\n\r\n").await;
+            return None;
+        }
+        Err(HttpConnectParseError::BadRequest) => {
+            write_http_error_and_close(stream, b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            return None;
+        }
+    };
+
+    let (verified_target, requested_host) = match controller
+        .evaluate_parsed_socks5_request_with_host(&req)
+        .await
+    {
+        Ok(target) => target,
+        Err(err) => {
+            let msg = if matches!(
+                err.socks5_reply_code(),
+                Some(Socks5ReplyCode::ConnectionNotAllowed)
+            ) {
+                b"HTTP/1.1 403 Forbidden\r\n\r\n".as_slice()
+            } else {
+                b"HTTP/1.1 502 Bad Gateway\r\n\r\n".as_slice()
+            };
+            write_http_error_and_close(stream, msg).await;
+            return None;
+        }
+    };
+
+    if !has_relay {
+        write_http_error_and_close(stream, b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+        return None;
+    }
+
+    let pipelined_app = buf[header_end..total_len].to_vec();
+    Some((
+        ProxyProtocol::HttpConnect,
+        verified_target,
+        requested_host,
+        pipelined_app,
+    ))
+}
+
+async fn handle_socks5_connection<P, B, C>(
     mut stream: TcpStream,
     local_addr: SocketAddr,
     remote_addr: SocketAddr,
     controller: Arc<ProxyAdmissionController<P, B>>,
     _conn_permit: ConnectionPermit,
-    _hs_permit: HandshakePermit,
+    hs_permit: HandshakePermit,
+    relay: Option<RelayOptions<C>>,
 ) where
     P: PeerUidProvider + Send + Sync + 'static,
     B: DnsLookupBackend + 'static,
+    C: UpstreamConnector,
 {
     if controller
         .authorize_peer_async(local_addr, remote_addr)
@@ -641,9 +938,26 @@ async fn handle_socks5_handshake<P, B>(
         drop(stream);
         return;
     }
+
+    if configure_relay_socket(&stream).is_err() {
+        drop(stream);
+        return;
+    }
     let handshake_timeout =
         Duration::from_millis(controller.config().timeouts().socks5_handshake_ms());
-    let _ = tokio::time::timeout(handshake_timeout, async {
+
+    let parsed_request = tokio::time::timeout(handshake_timeout, async {
+        let mut first = [0_u8; 1];
+        let Ok(peeked) = stream.peek(&mut first).await else {
+            return None;
+        };
+        if peeked == 0 {
+            return None;
+        }
+        if first[0] == b'C' {
+            return handle_http_connect_handshake(&mut stream, &controller, relay.is_some()).await;
+        }
+
         // Phase 1: Bounded SOCKS5 greeting (`<= 257` bytes).
         let mut greet_buf = [0_u8; MAX_SOCKS5_GREETING_BYTES];
         let mut greet_len = 0_usize;
@@ -655,17 +969,17 @@ async fn handle_socks5_handshake<P, B>(
                 }
                 Ok(ParseStatus::Incomplete { .. }) => {
                     if greet_len == MAX_SOCKS5_GREETING_BYTES {
-                        return;
+                        return None;
                     }
                     let Ok(n) = stream.read(&mut greet_buf[greet_len..]).await else {
-                        return;
+                        return None;
                     };
                     if n == 0 {
-                        return;
+                        return None;
                     }
                     greet_len += n;
                 }
-                Err(_) => return,
+                Err(_) => return None,
             }
         };
 
@@ -674,38 +988,37 @@ async fn handle_socks5_handshake<P, B>(
             .await
             .is_err()
         {
-            return;
+            return None;
         }
         if selected_method == AUTH_METHOD_NO_ACCEPTABLE {
             let _ = stream.shutdown().await;
-            return;
+            return None;
         }
 
-        // Phase 2: Bounded SOCKS5 request (`<= 262` bytes), preserving pipelined trailing bytes.
+        // Phase 2: Bounded SOCKS5 request (`<= 262` bytes) preserving any trailing app payload.
         let mut req_buf = [0_u8; MAX_SOCKS5_REQUEST_BYTES];
         let mut req_len = greet_len.saturating_sub(pipelined_start);
         if req_len > 0 {
             req_buf[..req_len].copy_from_slice(&greet_buf[pipelined_start..greet_len]);
         }
 
-        loop {
+        let req_consumed = loop {
             match parse_request(&req_buf[..req_len]) {
-                Ok(ParseStatus::Complete { .. }) | Err(ProtocolError::Unsupported { .. }) => {
-                    break;
-                }
+                Ok(ParseStatus::Complete { consumed, .. }) => break consumed,
+                Err(ProtocolError::Unsupported { .. }) => break req_len,
                 Ok(ParseStatus::Incomplete { .. }) => {
                     if req_len == MAX_SOCKS5_REQUEST_BYTES {
                         let reply =
                             encode_socks5_reply(Socks5ReplyCode::GeneralFailure, local_addr);
                         let _ = stream.write_all(&reply).await;
                         let _ = stream.shutdown().await;
-                        return;
+                        return None;
                     }
                     let Ok(n) = stream.read(&mut req_buf[req_len..]).await else {
-                        return;
+                        return None;
                     };
                     if n == 0 {
-                        return;
+                        return None;
                     }
                     req_len += n;
                 }
@@ -713,27 +1026,132 @@ async fn handle_socks5_handshake<P, B>(
                     let reply = encode_socks5_reply(Socks5ReplyCode::GeneralFailure, local_addr);
                     let _ = stream.write_all(&reply).await;
                     let _ = stream.shutdown().await;
-                    return;
+                    return None;
                 }
             }
-        }
+        };
 
-        // Phase 3: Evaluate parsed SOCKS5 request + SSRF/DNS policy; upstream relay (`executor.rs`)
-        // is deferred, so even valid targets reply honestly with `0x01` without dialing out.
-        let reply_code = match controller
-            .evaluate_socks5_request(&req_buf[..req_len])
+        // Phase 3: Evaluate parsed SOCKS5 request + SSRF/DNS policy.
+        let (verified_target, requested_host) = match controller
+            .evaluate_socks5_request_with_host(&req_buf[..req_consumed])
             .await
         {
-            Ok(_verified_target) => Socks5ReplyCode::GeneralFailure,
-            Err(err) => err
-                .socks5_reply_code()
-                .unwrap_or(Socks5ReplyCode::GeneralFailure),
+            Ok(target) => target,
+            Err(err) => {
+                let code = err
+                    .socks5_reply_code()
+                    .unwrap_or(Socks5ReplyCode::GeneralFailure);
+                let reply = encode_socks5_reply(code, local_addr);
+                let _ = stream.write_all(&reply).await;
+                let _ = stream.shutdown().await;
+                return None;
+            }
         };
-        let reply = encode_socks5_reply(reply_code, local_addr);
-        let _ = stream.write_all(&reply).await;
-        let _ = stream.shutdown().await;
+
+        // Handshake-only mode (`serve_until`) avoids outbound connects and returns honest `0x01`.
+        if relay.is_none() {
+            let reply = encode_socks5_reply(Socks5ReplyCode::GeneralFailure, local_addr);
+            let _ = stream.write_all(&reply).await;
+            let _ = stream.shutdown().await;
+            return None;
+        }
+
+        let pipelined_app = req_buf[req_consumed..req_len].to_vec();
+        Some((
+            ProxyProtocol::Socks5,
+            verified_target,
+            requested_host,
+            pipelined_app,
+        ))
     })
     .await;
+
+    let Ok(Some((protocol, verified_target, requested_host, pipelined_app))) = parsed_request
+    else {
+        drop(hs_permit);
+        return;
+    };
+
+    let Some(RelayOptions {
+        connector,
+        config: relay_cfg,
+        strategy,
+        strategy_cursor,
+    }) = relay
+    else {
+        drop(hs_permit);
+        return;
+    };
+
+    // Phase 4: Establish upstream TCP socket under its own `connect_timeout` budget so
+    // `socks5_handshake_ms` does not prematurely truncate legitimate upstream connect timeouts
+    // or suppress RFC 1928 connect error replies (`0x04` / `0x05`).
+    let (upstream, upstream_local) = match connector
+        .connect(verified_target, relay_cfg.connect_timeout)
+        .await
+    {
+        Ok(connected) => connected,
+        Err(err) => {
+            let reply = match protocol {
+                ProxyProtocol::Socks5 => {
+                    encode_socks5_reply(err.socks5_reply_code(), local_addr).to_vec()
+                }
+                ProxyProtocol::HttpConnect => b"HTTP/1.1 502 Bad Gateway\r\n\r\n".to_vec(),
+            };
+            let _ = tokio::time::timeout(handshake_timeout, async {
+                let _ = stream.write_all(&reply).await;
+                let _ = stream.shutdown().await;
+            })
+            .await;
+            drop(hs_permit);
+            return;
+        }
+    };
+
+    let ok_reply = match protocol {
+        ProxyProtocol::Socks5 => {
+            encode_socks5_reply(Socks5ReplyCode::Succeeded, upstream_local).to_vec()
+        }
+        ProxyProtocol::HttpConnect => b"HTTP/1.1 200 Connection Established\r\n\r\n".to_vec(),
+    };
+    let reply_sent = matches!(
+        tokio::time::timeout(handshake_timeout, async {
+            stream.write_all(&ok_reply).await?;
+            stream.flush().await
+        })
+        .await,
+        Ok(Ok(()))
+    );
+
+    // Release handshake-phase quota immediately before long-lived TCP relay starts;
+    // `_conn_permit` remains held until relay completes or task is cancelled.
+    drop(hs_permit);
+
+    if reply_sent {
+        let start_idx = strategy_cursor.load(Ordering::Acquire);
+        let (stats, used_idx) = relay_with_strategy_at(
+            stream,
+            upstream,
+            &pipelined_app,
+            strategy.as_deref(),
+            start_idx,
+            verified_target.port(),
+            requested_host.as_deref(),
+            relay_cfg,
+        )
+        .await;
+        if let (Some(policy), Some(idx)) = (strategy.as_deref(), used_idx) {
+            if policy.strategies().len() > 1 && stats.upstream_to_client_bytes == 0 {
+                let next = (idx + 1) % policy.strategies().len();
+                let _ = strategy_cursor.compare_exchange(
+                    idx,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1278,6 +1696,678 @@ mod tests {
                 PEER_AUTH_CONCURRENCY_LIMIT
             );
 
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn socks5_reply_ipv6_serve_until_and_malformed_wire_framing() -> Result<(), Box<dyn Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        use tokio::sync::oneshot;
+
+        use crate::sys::sock_diag::LinuxPeerUidProvider;
+
+        let v6_reply = encode_socks5_reply(
+            Socks5ReplyCode::Succeeded,
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8443),
+        );
+        assert_eq!(v6_reply.len(), 22);
+        assert_eq!(&v6_reply[..4], &[0x05, 0x00, 0x00, 0x04]);
+
+        let rt = Builder::new_current_thread()
+            .max_blocking_threads(MAX_BLOCKING_THREADS)
+            .enable_io()
+            .enable_time()
+            .build()?;
+
+        rt.block_on(async {
+            let budget = ResourceBudget::default();
+            let cfg = ProxyConfig::from_current_rlimit(IpAddr::V4(Ipv4Addr::LOCALHOST), budget)?;
+            let ssrf = DestinationPolicy::new(false, &[443])?;
+            let controller = ProxyAdmissionController::new(
+                cfg,
+                LocalPeerAuthorizer::from_current_process(LinuxPeerUidProvider)?,
+                BoundedResolver::new(
+                    ssrf,
+                    budget,
+                    Arc::new(MockDns(Ok(vec![IpAddr::V4(Ipv4Addr::new(
+                        93, 184, 216, 34,
+                    ))]))),
+                ),
+            );
+            let proxy = LocalLoopbackProxy::bind_ephemeral(controller).await?;
+            let addr = proxy.local_addr();
+
+            let (tx, rx) = oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                proxy
+                    .serve_until(async {
+                        let _ = rx.await;
+                    })
+                    .await
+            });
+
+            // 1. Oversized greeting (> 257 bytes) -> rejected cleanly.
+            let mut c1 = TcpStream::connect(addr).await?;
+            let mut big_greet = vec![0x05, 0xFF];
+            big_greet.extend(std::iter::repeat_n(0x00, MAX_SOCKS5_GREETING_BYTES));
+            let _ = c1.write_all(&big_greet).await;
+            let mut tmp = [0_u8; 8];
+            let _ = c1.read(&mut tmp).await;
+
+            // 2. Truncated greeting EOF -> closes cleanly.
+            let mut c2 = TcpStream::connect(addr).await?;
+            c2.write_all(&[0x05]).await?;
+            c2.shutdown().await?;
+            let _ = c2.read(&mut tmp).await;
+
+            // 3. Invalid greeting version -> closes cleanly.
+            let mut c3 = TcpStream::connect(addr).await?;
+            c3.write_all(&[0x04, 0x01, 0x00]).await?;
+            let _ = c3.read(&mut tmp).await;
+
+            // 4. Truncated request after valid greeting -> closes cleanly.
+            let mut c4 = TcpStream::connect(addr).await?;
+            c4.write_all(&[0x05, 0x01, 0x00]).await?;
+            let mut g4 = [0_u8; 2];
+            c4.read_exact(&mut g4).await?;
+            c4.write_all(&[0x05, 0x01]).await?;
+            c4.shutdown().await?;
+            let _ = c4.read(&mut tmp).await;
+
+            // 5. Malformed request (bad RSV byte) -> GeneralFailure reply (0x01).
+            let mut c5 = TcpStream::connect(addr).await?;
+            c5.write_all(&[0x05, 0x01, 0x00]).await?;
+            let mut g5 = [0_u8; 2];
+            c5.read_exact(&mut g5).await?;
+            c5.write_all(&[0x05, 0x01, 0x09, 0x01, 93, 184, 216, 34, 0x01, 0xBB])
+                .await?;
+            let mut r5 = [0_u8; 10];
+            c5.read_exact(&mut r5).await?;
+            assert_eq!(r5[1], Socks5ReplyCode::GeneralFailure.as_byte());
+
+            // 6. Oversized incomplete request (262 bytes without ending) -> GeneralFailure reply (0x01).
+            let mut c6 = TcpStream::connect(addr).await?;
+            c6.write_all(&[0x05, 0x01, 0x00]).await?;
+            let mut g6 = [0_u8; 2];
+            c6.read_exact(&mut g6).await?;
+            let mut big_req = vec![0x05, 0x01, 0x00, 0x03, 255];
+            big_req.extend(std::iter::repeat_n(b'a', MAX_SOCKS5_REQUEST_BYTES - 5));
+            c6.write_all(&big_req).await?;
+            let mut r6 = [0_u8; 10];
+            c6.read_exact(&mut r6).await?;
+            assert_eq!(r6[1], Socks5ReplyCode::GeneralFailure.as_byte());
+
+            // 7. Valid request in handshake-only `serve_until` -> honest 0x01 GeneralFailure.
+            let mut c7 = TcpStream::connect(addr).await?;
+            c7.write_all(&[0x05, 0x01, 0x00]).await?;
+            let mut g7 = [0_u8; 2];
+            c7.read_exact(&mut g7).await?;
+            c7.write_all(&make_domain_connect("example.com", 443)?)
+                .await?;
+            let mut r7 = [0_u8; 10];
+            c7.read_exact(&mut r7).await?;
+            assert_eq!(r7[1], Socks5ReplyCode::GeneralFailure.as_byte());
+
+            // 8. Unsupported authentication method (no 0x00) -> 0xFF reply and close.
+            let mut c8 = TcpStream::connect(addr).await?;
+            c8.write_all(&[0x05, 0x01, 0x02]).await?;
+            let mut g8 = [0_u8; 2];
+            c8.read_exact(&mut g8).await?;
+            assert_eq!(g8, [0x05, AUTH_METHOD_NO_ACCEPTABLE]);
+            let _ = c8.read(&mut tmp).await;
+
+            // 9. Unsupported SOCKS5 command (BIND 0x02) -> 0x07 CommandNotSupported,
+            //    and unsupported ATYP (0x09) -> 0x08 AddressTypeNotSupported.
+            let mut c9 = TcpStream::connect(addr).await?;
+            c9.write_all(&[0x05, 0x01, 0x00]).await?;
+            let mut g9 = [0_u8; 2];
+            c9.read_exact(&mut g9).await?;
+            c9.write_all(&[0x05, 0x02, 0x00, 0x01, 93, 184, 216, 34, 0x01, 0xBB])
+                .await?;
+            let mut r9 = [0_u8; 10];
+            c9.read_exact(&mut r9).await?;
+            assert_eq!(r9[1], Socks5ReplyCode::CommandNotSupported.as_byte());
+
+            let mut c9b = TcpStream::connect(addr).await?;
+            c9b.write_all(&[0x05, 0x01, 0x00]).await?;
+            let mut g9b = [0_u8; 2];
+            c9b.read_exact(&mut g9b).await?;
+            c9b.write_all(&[0x05, 0x01, 0x00, 0x09, 1, 2, 3, 4, 0x01, 0xBB])
+                .await?;
+            let mut r9b = [0_u8; 10];
+            c9b.read_exact(&mut r9b).await?;
+            assert_eq!(r9b[1], Socks5ReplyCode::AddressTypeNotSupported.as_byte());
+
+            let _ = tx.send(());
+            assert_eq!(task.await?, Ok(()));
+
+            // 10. Live cross-UID rejection (`handle_socks5_connection` drops pre-SOCKS5) &
+            //     handshake quota exhaustion (`MAX_PENDING_HANDSHAKES = 64`).
+            let deny_ctrl = ProxyAdmissionController::new(
+                cfg,
+                LocalPeerAuthorizer::new(99_999, LinuxPeerUidProvider)?,
+                BoundedResolver::new(
+                    DestinationPolicy::new(false, &[443])?,
+                    budget,
+                    Arc::new(MockDns(Ok(vec![IpAddr::V4(Ipv4Addr::new(
+                        93, 184, 216, 34,
+                    ))]))),
+                ),
+            );
+            let deny_proxy = LocalLoopbackProxy::bind_ephemeral(deny_ctrl).await?;
+            let deny_addr = deny_proxy.local_addr();
+            let (dtx, drx) = oneshot::channel::<()>();
+            let dtask = tokio::spawn(async move {
+                deny_proxy
+                    .serve_until(async {
+                        let _ = drx.await;
+                    })
+                    .await
+            });
+            let mut c_deny = TcpStream::connect(deny_addr).await?;
+            let _ = c_deny.write_all(&[0x05, 0x01, 0x00]).await;
+            let mut deny_buf = [0_u8; 8];
+            let deny_read = c_deny.read(&mut deny_buf).await;
+            assert!(matches!(deny_read, Ok(0)) || deny_read.is_err());
+            let _ = dtx.send(());
+            assert_eq!(dtask.await?, Ok(()));
+
+            // Saturate all 64 pending handshake slots while holding < 128 connection slots.
+            let hs_sat_ctrl = ProxyAdmissionController::new(
+                cfg,
+                LocalPeerAuthorizer::from_current_process(LinuxPeerUidProvider)?,
+                BoundedResolver::new(
+                    DestinationPolicy::new(false, &[443])?,
+                    budget,
+                    Arc::new(MockDns(Ok(vec![IpAddr::V4(Ipv4Addr::new(
+                        93, 184, 216, 34,
+                    ))]))),
+                ),
+            );
+            let hs_sat_proxy = LocalLoopbackProxy::bind_ephemeral(hs_sat_ctrl).await?;
+            let hs_sat_addr = hs_sat_proxy.local_addr();
+            let (htx, hrx) = oneshot::channel::<()>();
+            let htask = tokio::spawn(async move {
+                hs_sat_proxy
+                    .serve_until(async {
+                        let _ = hrx.await;
+                    })
+                    .await
+            });
+            let mut held_hs = Vec::with_capacity(usize::from(MAX_PENDING_HANDSHAKES));
+            for _ in 0..usize::from(MAX_PENDING_HANDSHAKES) {
+                let c = TcpStream::connect(hs_sat_addr).await?;
+                held_hs.push(c);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut c_excess_hs = TcpStream::connect(hs_sat_addr).await?;
+            let mut ebuf = [0_u8; 4];
+            let er = c_excess_hs.read(&mut ebuf).await;
+            assert!(matches!(er, Ok(0)) || er.is_err());
+            drop(held_hs);
+            let _ = htx.send(());
+            assert_eq!(htask.await?, Ok(()));
+
+            // 11. `admit_connection_async` success path + `evaluate_socks5_request` direct call.
+            let ok_ctrl = Arc::new(ProxyAdmissionController::new(
+                cfg,
+                LocalPeerAuthorizer::new(1000, MockUid(PeerUidLookup::Found(1000)))?,
+                BoundedResolver::new(
+                    DestinationPolicy::new(false, &[443])?,
+                    budget,
+                    Arc::new(MockDns(Ok(vec![IpAddr::V4(Ipv4Addr::new(
+                        93, 184, 216, 34,
+                    ))]))),
+                ),
+            ));
+            let local_ok = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41000));
+            let remote_ok = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 51000));
+            let (cp, hp) = ok_ctrl.admit_connection_async(local_ok, remote_ok).await?;
+            drop((cp, hp));
+            let resolved = ok_ctrl
+                .evaluate_socks5_request(&make_domain_connect("example.com", 443)?)
+                .await?;
+            assert_eq!(resolved.port(), 443);
+
+            // 12. `wait_accept_backoff_or_shutdown` (both timeout and early shutdown) + `NoRelayConnector`.
+            let mut never_shut = pin!(std::future::pending::<()>());
+            assert!(
+                !wait_accept_backoff_or_shutdown(Duration::from_millis(5), &mut never_shut).await
+            );
+            let mut ready_shut = pin!(std::future::ready(()));
+            assert!(wait_accept_backoff_or_shutdown(Duration::from_secs(5), &mut ready_shut).await);
+            assert!(
+                NoRelayConnector
+                    .connect(local_ok, Duration::from_millis(10))
+                    .await
+                    .is_err()
+            );
+
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn http_connect_parsing_ssrf_and_live_relay() -> Result<(), Box<dyn Error>> {
+        use super::{HttpConnectParseError, find_http_header_end, parse_http_connect_request};
+
+        assert_eq!(
+            find_http_header_end(b"CONNECT a:443 HTTP/1.1\r\n\r\n"),
+            Some(26)
+        );
+        assert_eq!(find_http_header_end(b"CONNECT a:443 HTTP/1.1\r\n"), None);
+
+        let req_dom =
+            parse_http_connect_request(b"CONNECT Updates.Discord.COM:443 HTTP/1.1\r\n\r\n")
+                .map_err(|_| "domain CONNECT should parse")?;
+        assert_eq!(
+            req_dom.addr(),
+            &Socks5TargetAddr::Domain("updates.discord.com".to_owned())
+        );
+        assert_eq!(req_dom.port(), 443);
+
+        let req_v4 = parse_http_connect_request(b"CONNECT 1.1.1.1:443 HTTP/1.0\r\n\r\n")
+            .map_err(|_| "IPv4 CONNECT should parse")?;
+        assert_eq!(
+            req_v4.addr(),
+            &Socks5TargetAddr::Ipv4(Ipv4Addr::new(1, 1, 1, 1))
+        );
+
+        let req_v6 = parse_http_connect_request(b"CONNECT [2606:4700::1]:443 HTTP/1.1\r\n\r\n")
+            .map_err(|_| "IPv6 CONNECT should parse")?;
+        assert!(matches!(req_v6.addr(), Socks5TargetAddr::Ipv6(_)));
+
+        assert_eq!(
+            parse_http_connect_request(b"COPY example.com:443 HTTP/1.1\r\n\r\n"),
+            Err(HttpConnectParseError::MethodNotAllowed)
+        );
+        for bad in [
+            b"CONNECT example.com:443 HTTP/2.0\r\n\r\n".as_slice(),
+            b"CONNECT example.com HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT example.com:0 HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT [::1 HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT [1.2.3.4]:443 HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT [example.com]:443 HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT [2606:4700::1]443 HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT 2606:4700::1:443 HTTP/1.1\r\n\r\n".as_slice(),
+            b"CONNECT example.com:443 HTTP/1.1\r\nX: \x00\r\n\r\n".as_slice(),
+            b"CONNECT bad\x07.com:443 HTTP/1.1\r\n\r\n".as_slice(),
+            b"\xff\xfe".as_slice(),
+        ] {
+            assert_eq!(
+                parse_http_connect_request(bad),
+                Err(HttpConnectParseError::BadRequest)
+            );
+        }
+
+        struct MockConnectUpstream {
+            target: SocketAddr,
+            fail: bool,
+        }
+        impl UpstreamConnector for MockConnectUpstream {
+            fn connect(
+                &self,
+                _target: SocketAddr,
+                _timeout: Duration,
+            ) -> crate::executor::ConnectFuture<'_> {
+                let target = self.target;
+                let fail = self.fail;
+                Box::pin(async move {
+                    if fail {
+                        return Err(crate::executor::UpstreamConnectError::ConnectionRefused);
+                    }
+                    let stream = TcpStream::connect(target)
+                        .await
+                        .map_err(|e| crate::executor::UpstreamConnectError::from_io_error(&e))?;
+                    let local = stream.local_addr().unwrap_or_else(|_| {
+                        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+                    });
+                    Ok((stream, local))
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()?;
+
+        rt.block_on(async {
+            let upstream_echo = TcpListener::bind("127.0.0.1:0").await?;
+            let upstream_addr = upstream_echo.local_addr()?;
+            let echo_task = tokio::spawn(async move {
+                if let Ok((mut s, _)) = upstream_echo.accept().await {
+                    let mut buf = [0_u8; 4];
+                    if s.read_exact(&mut buf).await.is_ok() {
+                        let _ = s.write_all(&buf).await;
+                    }
+                }
+            });
+
+            let budget = ResourceBudget::try_new(32, TimeoutBudget::default())?;
+            let cfg = ProxyConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), budget, 1024)?;
+            let ctrl = ProxyAdmissionController::new(
+                cfg,
+                LocalPeerAuthorizer::new(1000, MockUid(PeerUidLookup::Found(1000)))?,
+                BoundedResolver::new(
+                    DestinationPolicy::new(false, &[443])?,
+                    budget,
+                    Arc::new(MockDns(Ok(vec![IpAddr::V4(Ipv4Addr::new(
+                        162, 159, 136, 232,
+                    ))]))),
+                ),
+            );
+            let proxy = LocalLoopbackProxy::bind_ephemeral(ctrl).await?;
+            let proxy_addr = proxy.local_addr();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(proxy.serve_with_connector_until(
+                Arc::new(MockConnectUpstream {
+                    target: upstream_addr,
+                    fail: false,
+                }),
+                RelayConfig::default(),
+                Duration::from_millis(50),
+                async move {
+                    let _ = rx.await;
+                },
+            ));
+
+            // 1. SSRF 127.0.0.1 denied -> 403 Forbidden.
+            let mut c_ssrf = TcpStream::connect(proxy_addr).await?;
+            c_ssrf
+                .write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            let mut resp_ssrf = String::new();
+            c_ssrf.read_to_string(&mut resp_ssrf).await?;
+            assert!(resp_ssrf.starts_with("HTTP/1.1 403 Forbidden"));
+
+            // 2. MethodNotAllowed -> 405, BadRequest -> 400, Oversized -> 400.
+            let mut c_405 = TcpStream::connect(proxy_addr).await?;
+            c_405
+                .write_all(b"COPY example.com:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            let mut resp_405 = String::new();
+            c_405.read_to_string(&mut resp_405).await?;
+            assert!(resp_405.starts_with("HTTP/1.1 405 Method Not Allowed"));
+
+            let mut c_400 = TcpStream::connect(proxy_addr).await?;
+            c_400.write_all(b"CONNECT example.com HTTP/1.1\r\n\r\n").await?;
+            let mut resp_400 = String::new();
+            c_400.read_to_string(&mut resp_400).await?;
+            assert!(resp_400.starts_with("HTTP/1.1 400 Bad Request"));
+
+            let mut c_big = TcpStream::connect(proxy_addr).await?;
+            c_big.write_all(&vec![b'C'; super::MAX_HTTP_CONNECT_BYTES]).await?;
+            let mut resp_big = String::new();
+            c_big.read_to_string(&mut resp_big).await?;
+            assert!(resp_big.starts_with("HTTP/1.1 400 Bad Request"));
+
+            // 3. Valid CONNECT with pipelined payload -> 200 Connection Established + relay.
+            let mut c_ok = TcpStream::connect(proxy_addr).await?;
+            c_ok.write_all(
+                b"CONNECT updates.discord.com:443 HTTP/1.1\r\nHost: updates.discord.com:443\r\n\r\nPING",
+            )
+            .await?;
+            let mut ok_head = [0_u8; 39];
+            c_ok.read_exact(&mut ok_head).await?;
+            assert_eq!(&ok_head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let mut pong = [0_u8; 4];
+            c_ok.read_exact(&mut pong).await?;
+            assert_eq!(&pong, b"PING");
+            drop(c_ok);
+
+            let _ = tx.send(());
+            assert_eq!(task.await?, Ok(()));
+            let _ = echo_task.await;
+
+            // 4. Upstream connect error -> 502 Bad Gateway.
+            let cfg_fail = ProxyConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), budget, 1024)?;
+            let ctrl_fail = ProxyAdmissionController::new(
+                cfg_fail,
+                LocalPeerAuthorizer::new(1000, MockUid(PeerUidLookup::Found(1000)))?,
+                BoundedResolver::new(
+                    DestinationPolicy::new(false, &[443])?,
+                    budget,
+                    Arc::new(MockDns(Ok(vec![IpAddr::V4(Ipv4Addr::new(
+                        162, 159, 136, 232,
+                    ))]))),
+                ),
+            );
+            let proxy_fail = LocalLoopbackProxy::bind_ephemeral(ctrl_fail).await?;
+            let fail_addr = proxy_fail.local_addr();
+            let (tx_f, rx_f) = tokio::sync::oneshot::channel::<()>();
+            let task_f = tokio::spawn(proxy_fail.serve_with_connector_until(
+                Arc::new(MockConnectUpstream {
+                    target: upstream_addr,
+                    fail: true,
+                }),
+                RelayConfig::default(),
+                Duration::from_millis(50),
+                async move {
+                    let _ = rx_f.await;
+                },
+            ));
+            let mut c_502 = TcpStream::connect(fail_addr).await?;
+            c_502
+                .write_all(b"CONNECT updates.discord.com:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            let mut resp_502 = String::new();
+            c_502.read_to_string(&mut resp_502).await?;
+            assert!(resp_502.starts_with("HTTP/1.1 502 Bad Gateway"));
+            let _ = tx_f.send(());
+            assert_eq!(task_f.await?, Ok(()));
+
+            // 5. Handshake-only (`serve_until`) and DNS failure -> 502 Bad Gateway.
+            let proxy_no_relay = LocalLoopbackProxy::bind_ephemeral(ProxyAdmissionController::new(
+                ProxyConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), budget, 1024)?,
+                LocalPeerAuthorizer::new(1000, MockUid(PeerUidLookup::Found(1000)))?,
+                BoundedResolver::new(
+                    DestinationPolicy::new(false, &[443])?,
+                    budget,
+                    Arc::new(MockDns(Err(crate::resolver::DnsBackendError::LookupFailed))),
+                ),
+            ))
+            .await?;
+            let no_relay_addr = proxy_no_relay.local_addr();
+            let (tx_nr, rx_nr) = tokio::sync::oneshot::channel::<()>();
+            let task_nr = tokio::spawn(proxy_no_relay.serve_until(async move {
+                let _ = rx_nr.await;
+            }));
+            let mut c_dns_fail = TcpStream::connect(no_relay_addr).await?;
+            c_dns_fail
+                .write_all(b"CONNECT updates.discord.com:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            let mut resp_dns = String::new();
+            c_dns_fail.read_to_string(&mut resp_dns).await?;
+            assert!(resp_dns.starts_with("HTTP/1.1 502 Bad Gateway"));
+
+            let mut c_ip_nr = TcpStream::connect(no_relay_addr).await?;
+            c_ip_nr
+                .write_all(b"CONNECT 93.184.216.34:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            let mut resp_nr = String::new();
+            c_ip_nr.read_to_string(&mut resp_nr).await?;
+            assert!(resp_nr.starts_with("HTTP/1.1 502 Bad Gateway"));
+            let _ = tx_nr.send(());
+            assert_eq!(task_nr.await?, Ok(()));
+
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_strategy_fallback_switches_from_tlsrec_to_split_on_zero_byte_eof()
+    -> Result<(), Box<dyn Error>> {
+        use dpissoff_core::domain::DomainMatcher;
+        use dpissoff_core::profile::{SplitPosition, StrategySpec};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()?;
+
+        rt.block_on(async {
+            // Minimal valid TLS 1.2 ClientHello with SNI `discord.com`.
+            let sni_host = b"discord.com";
+            let server_name_entry_len = 3 + sni_host.len();
+            let sni_ext_len = 2 + server_name_entry_len;
+            let exts_len = 4 + sni_ext_len;
+            let ch_body_len = 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + exts_len;
+            let hs_len = 4 + ch_body_len;
+            let mut ch = Vec::with_capacity(5 + hs_len);
+            ch.extend_from_slice(&[0x16, 0x03, 0x01]);
+            ch.extend_from_slice(&(hs_len as u16).to_be_bytes());
+            ch.push(0x01);
+            ch.extend_from_slice(&[0x00, 0x00, ch_body_len as u8]);
+            ch.extend_from_slice(&[0x03, 0x03]);
+            ch.extend_from_slice(&[0xAA; 32]);
+            ch.push(0); // session id len
+            ch.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suites
+            ch.extend_from_slice(&[0x01, 0x00]); // compression
+            ch.extend_from_slice(&(exts_len as u16).to_be_bytes());
+            ch.extend_from_slice(&[0x00, 0x00]); // SNI ext type
+            ch.extend_from_slice(&(sni_ext_len as u16).to_be_bytes());
+            ch.extend_from_slice(&(server_name_entry_len as u16).to_be_bytes());
+            ch.push(0x00); // host_name
+            ch.extend_from_slice(&(sni_host.len() as u16).to_be_bytes());
+            ch.extend_from_slice(sni_host);
+
+            let upstream_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let upstream_addr = upstream_listener.local_addr()?;
+            let expected_len = ch.len();
+            let up_task = tokio::spawn(async move {
+                // Connection 1 (tlsrec:sni adds a 2nd 5-byte TLS record header -> len == expected_len + 5):
+                // read and close immediately with 0 bytes returned (simulating eduroam EOF).
+                if let Ok((mut s1, _)) = upstream_listener.accept().await {
+                    let mut buf = [0_u8; 256];
+                    let mut total = 0_usize;
+                    while total < expected_len + 5 {
+                        match s1.read(&mut buf[total..]).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => total += n,
+                        }
+                    }
+                    assert_eq!(total, expected_len + 5);
+                    drop(s1);
+                }
+                // Connection 2 (split:sni keeps exact 1 TLS record -> len == expected_len): reply b"OK".
+                if let Ok((mut s2, _)) = upstream_listener.accept().await {
+                    let mut buf = [0_u8; 256];
+                    let mut total = 0_usize;
+                    while total < expected_len {
+                        match s2.read(&mut buf[total..]).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => total += n,
+                        }
+                    }
+                    assert_eq!(total, expected_len);
+                    let _ = s2.write_all(b"OK").await;
+                }
+            });
+
+            struct DirectLocalConnector(SocketAddr);
+            impl UpstreamConnector for DirectLocalConnector {
+                fn connect(
+                    &self,
+                    _target: SocketAddr,
+                    _timeout: Duration,
+                ) -> crate::executor::ConnectFuture<'_> {
+                    let addr = self.0;
+                    Box::pin(async move {
+                        let s = TcpStream::connect(addr).await.map_err(|e| {
+                            crate::executor::UpstreamConnectError::from_io_error(&e)
+                        })?;
+                        let local = s.local_addr().unwrap_or_else(|_| {
+                            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+                        });
+                        Ok((s, local))
+                    })
+                }
+            }
+
+            let budget = ResourceBudget::try_new(16, TimeoutBudget::default())?;
+            let cfg = ProxyConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), budget, 1024)?;
+            let ctrl = ProxyAdmissionController::new(
+                cfg,
+                LocalPeerAuthorizer::new(1000, MockUid(PeerUidLookup::Found(1000)))?,
+                BoundedResolver::new(
+                    DestinationPolicy::new(false, &[443])?,
+                    budget,
+                    Arc::new(MockDns(Ok(vec![IpAddr::V4(Ipv4Addr::new(
+                        162, 159, 136, 232,
+                    ))]))),
+                ),
+            );
+            let prof = dpissoff_core::profile::parse_profile_toml(
+                r#"
+version = 1
+name = "fallback"
+exec = "/usr/bin/true"
+kind = "generic"
+domains = ["discord.com"]
+strategies = ["tlsrec:sni", "split:sni"]
+ports = [443]
+"#,
+            )?;
+            let policy = Arc::new(StrategyPolicy::new(
+                DomainMatcher::from_profile(&prof),
+                vec![443],
+                vec![
+                    StrategySpec::TlsRecord(SplitPosition::Sni),
+                    StrategySpec::Split(SplitPosition::Sni),
+                ],
+            ));
+            let proxy = LocalLoopbackProxy::bind_ephemeral(ctrl).await?;
+            let proxy_addr = proxy.local_addr();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(proxy.serve_with_strategy_until(
+                Arc::new(DirectLocalConnector(upstream_addr)),
+                RelayConfig::default(),
+                policy,
+                Duration::from_millis(50),
+                async move {
+                    let _ = rx.await;
+                },
+            ));
+
+            // Attempt 1: tlsrec:sni gets 0-byte EOF -> triggers fallback cursor 0 -> 1.
+            let mut c1 = TcpStream::connect(proxy_addr).await?;
+            c1.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            let mut head1 = [0_u8; 39];
+            c1.read_exact(&mut head1).await?;
+            assert_eq!(&head1, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            c1.write_all(&ch).await?;
+            let mut resp1 = Vec::new();
+            c1.read_to_end(&mut resp1).await?;
+            assert!(resp1.is_empty());
+            drop(c1);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Attempt 2: automatically uses split:sni -> receives b"OK".
+            let mut c2 = TcpStream::connect(proxy_addr).await?;
+            c2.write_all(b"CONNECT discord.com:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            let mut head2 = [0_u8; 39];
+            c2.read_exact(&mut head2).await?;
+            assert_eq!(&head2, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            c2.write_all(&ch).await?;
+            let mut ok_buf = [0_u8; 2];
+            c2.read_exact(&mut ok_buf).await?;
+            assert_eq!(&ok_buf, b"OK");
+            drop(c2);
+
+            let _ = tx.send(());
+            assert_eq!(task.await?, Ok(()));
+            let _ = up_task.await;
             Ok::<(), Box<dyn Error>>(())
         })?;
 

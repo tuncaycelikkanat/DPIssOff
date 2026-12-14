@@ -11,9 +11,11 @@
 
 use std::error::Error;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::fs::File;
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dpissoff_core::resource::ResourceBudget;
 use dpissoff_core::socks5::{Socks5ReplyCode, Socks5Request, Socks5TargetAddr};
@@ -57,8 +59,218 @@ pub trait DnsLookupBackend: Send + Sync + 'static {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemDnsBackend;
 
-impl DnsLookupBackend for SystemDnsBackend {
-    fn resolve_blocking(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, DnsBackendError> {
+const MAX_RESOLV_CONF_BYTES: u64 = 8192;
+const MAX_RESOLV_SERVERS: usize = 4;
+const FAST_DNS_UDP_TIMEOUT: Duration = Duration::from_millis(1500);
+const MAX_DNS_UDP_PACKET_BYTES: usize = 1500;
+
+fn parse_resolv_conf_ipv4_nameservers(content: &str) -> Vec<Ipv4Addr> {
+    let mut servers = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("nameserver") {
+            if let Some(ip_str) = parts.next() {
+                if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
+                    if !servers.contains(&v4) {
+                        servers.push(v4);
+                        if servers.len() >= MAX_RESOLV_SERVERS {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    servers
+}
+
+fn read_resolv_conf_ipv4_nameservers(path: &str) -> Vec<SocketAddr> {
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut content = String::new();
+    if file
+        .take(MAX_RESOLV_CONF_BYTES)
+        .read_to_string(&mut content)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    parse_resolv_conf_ipv4_nameservers(&content)
+        .into_iter()
+        .map(|ip| SocketAddr::new(IpAddr::V4(ip), 53))
+        .collect()
+}
+
+fn encode_dns_a_query(txid: u16, host: &str) -> Option<Vec<u8>> {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    let mut pkt = Vec::with_capacity(trimmed.len() + 18);
+    pkt.extend_from_slice(&txid.to_be_bytes());
+    pkt.extend_from_slice(&0x0100_u16.to_be_bytes()); // Standard query, RD=1
+    pkt.extend_from_slice(&1_u16.to_be_bytes()); // QDCOUNT=1
+    pkt.extend_from_slice(&0_u16.to_be_bytes()); // ANCOUNT=0
+    pkt.extend_from_slice(&0_u16.to_be_bytes()); // NSCOUNT=0
+    pkt.extend_from_slice(&0_u16.to_be_bytes()); // ARCOUNT=0
+
+    for label in trimmed.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return None;
+        }
+        pkt.push(bytes.len() as u8);
+        pkt.extend_from_slice(bytes);
+    }
+    pkt.push(0); // Root label
+    pkt.extend_from_slice(&1_u16.to_be_bytes()); // QTYPE = A
+    pkt.extend_from_slice(&1_u16.to_be_bytes()); // QCLASS = IN
+    Some(pkt)
+}
+
+fn skip_dns_name(packet: &[u8], start: usize) -> Option<usize> {
+    let mut idx = start;
+    for _ in 0..128 {
+        let len_byte = *packet.get(idx)?;
+        if len_byte == 0 {
+            return Some(idx + 1);
+        }
+        match len_byte & 0xC0 {
+            0xC0 => {
+                // Compression pointer consumes 2 bytes and terminates the name field here.
+                let _second = *packet.get(idx + 1)?;
+                return Some(idx + 2);
+            }
+            0x00 => {
+                let next = idx + 1 + usize::from(len_byte);
+                if next > packet.len() {
+                    return None;
+                }
+                idx = next;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn decode_dns_a_response(packet: &[u8], expected_txid: u16) -> Option<Vec<IpAddr>> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let txid = u16::from_be_bytes([packet[0], packet[1]]);
+    if txid != expected_txid {
+        return None;
+    }
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    let qr = (flags & 0x8000) != 0;
+    let tc = (flags & 0x0200) != 0;
+    let rcode = flags & 0x000F;
+    if !qr || tc || rcode != 0 {
+        return None;
+    }
+
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]);
+
+    let mut offset = 12_usize;
+    for _ in 0..qdcount {
+        offset = skip_dns_name(packet, offset)?;
+        offset = offset.checked_add(4)?;
+        if offset > packet.len() {
+            return None;
+        }
+    }
+
+    let mut ips = Vec::new();
+    for _ in 0..ancount {
+        offset = skip_dns_name(packet, offset)?;
+        let header_end = offset.checked_add(10)?;
+        if header_end > packet.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+        let rclass = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+        let rdlength = usize::from(u16::from_be_bytes([packet[offset + 8], packet[offset + 9]]));
+        let rdata_end = header_end.checked_add(rdlength)?;
+        if rdata_end > packet.len() {
+            return None;
+        }
+        if rtype == 1 && rclass == 1 && rdlength == 4 {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                packet[header_end],
+                packet[header_end + 1],
+                packet[header_end + 2],
+                packet[header_end + 3],
+            ));
+            if !ips.contains(&ip) {
+                ips.push(ip);
+                if ips.len() >= MAX_RESOLVED_IPS {
+                    break;
+                }
+            }
+        }
+        offset = rdata_end;
+    }
+
+    (!ips.is_empty()).then_some(ips)
+}
+
+fn next_dns_txid(seed: u16) -> u16 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u128, |d| d.as_nanos());
+    let mixed = nanos ^ u128::from(std::process::id()) ^ u128::from(seed);
+    ((mixed & 0xFFFF) as u16) ^ 0x53A1
+}
+
+fn resolve_ipv4_udp(
+    host: &str,
+    nameservers: &[SocketAddr],
+    timeout: Duration,
+) -> Option<Vec<IpAddr>> {
+    if !host.trim_end_matches('.').contains('.') || nameservers.is_empty() {
+        return None;
+    }
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.set_read_timeout(Some(timeout)).ok()?;
+    sock.set_write_timeout(Some(timeout)).ok()?;
+
+    let mut recv_buf = [0_u8; MAX_DNS_UDP_PACKET_BYTES];
+    for (idx, &ns) in nameservers.iter().enumerate() {
+        let txid = next_dns_txid(idx as u16);
+        let query = encode_dns_a_query(txid, host)?;
+        if sock.send_to(&query, ns).is_err() {
+            continue;
+        }
+        for _ in 0..4 {
+            let Ok((n, src)) = sock.recv_from(&mut recv_buf) else {
+                break;
+            };
+            if src != ns {
+                continue;
+            }
+            if let Some(ips) = decode_dns_a_response(&recv_buf[..n], txid) {
+                return Some(ips);
+            }
+            break;
+        }
+    }
+    None
+}
+
+impl SystemDnsBackend {
+    fn resolve_with_nameservers(
+        &self,
+        host: &str,
+        port: u16,
+        nameservers: &[SocketAddr],
+    ) -> Result<Vec<IpAddr>, DnsBackendError> {
+        if let Some(ips) = resolve_ipv4_udp(host, nameservers, FAST_DNS_UDP_TIMEOUT) {
+            return Ok(ips);
+        }
         let addrs = (host, port)
             .to_socket_addrs()
             .map_err(|_| DnsBackendError::LookupFailed)?;
@@ -73,6 +285,17 @@ impl DnsLookupBackend for SystemDnsBackend {
             }
         }
         Ok(unique)
+    }
+}
+
+impl DnsLookupBackend for SystemDnsBackend {
+    fn resolve_blocking(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, DnsBackendError> {
+        let nameservers = if host.trim_end_matches('.').contains('.') {
+            read_resolv_conf_ipv4_nameservers("/etc/resolv.conf")
+        } else {
+            Vec::new()
+        };
+        self.resolve_with_nameservers(host, port, &nameservers)
     }
 }
 
@@ -517,6 +740,207 @@ mod tests {
             assert_eq!(resolver.available_dns_permits(), DNS_CONCURRENCY_LIMIT);
             Ok::<(), Box<dyn Error>>(())
         })?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn fast_ipv4_udp_dns_parses_resolv_conf_wire_format_and_mock_server()
+    -> Result<(), Box<dyn Error>> {
+        use super::{
+            decode_dns_a_response, encode_dns_a_query, parse_resolv_conf_ipv4_nameservers,
+            resolve_ipv4_udp,
+        };
+
+        let parsed = parse_resolv_conf_ipv4_nameservers(
+            "# comment\nnameserver ::1\nnameserver 8.8.8.8 # inline\nnameserver 8.8.8.8\nnameserver 1.1.1.1\nsearch local\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(1, 1, 1, 1)]
+        );
+
+        let query = encode_dns_a_query(0x1234, "discord.com.").ok_or("valid host encodes")?;
+        assert_eq!(&query[0..2], &[0x12, 0x34]);
+        assert!(encode_dns_a_query(1, "").is_none());
+        assert!(encode_dns_a_query(1, "bad..label").is_none());
+        assert!(encode_dns_a_query(1, &"a".repeat(64)).is_none());
+
+        // Construct RFC 1035 compressed response for `discord.com` -> `162.159.136.232`.
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&0x1234_u16.to_be_bytes());
+        resp.extend_from_slice(&0x8180_u16.to_be_bytes()); // QR=1, RD=1, RA=1, RCODE=0
+        resp.extend_from_slice(&1_u16.to_be_bytes()); // QDCOUNT=1
+        resp.extend_from_slice(&2_u16.to_be_bytes()); // ANCOUNT=2 (one CNAME/other + one A)
+        resp.extend_from_slice(&0_u16.to_be_bytes());
+        resp.extend_from_slice(&0_u16.to_be_bytes());
+        // Question: 7discord3com0 TYPE=A CLASS=IN
+        resp.extend_from_slice(&query[12..]);
+        // Answer 1: compressed name 0xC00C, TYPE=TXT (16), CLASS=IN, TTL=60, RDLENGTH=1, data=0
+        resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x10, 0x00, 0x01, 0, 0, 0, 60, 0, 1, 0]);
+        // Answer 2: compressed name 0xC00C, TYPE=A (1), CLASS=IN, TTL=60, RDLENGTH=4, 162.159.136.232
+        resp.extend_from_slice(&[
+            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 162, 159, 136, 232,
+        ]);
+        assert_eq!(
+            decode_dns_a_response(&resp, 0x1234),
+            Some(vec![IpAddr::V4(Ipv4Addr::new(162, 159, 136, 232))])
+        );
+
+        // Reject wrong txid, RCODE != 0, TC=1, short header, and bad label flags.
+        assert!(decode_dns_a_response(&resp, 0x9999).is_none());
+        assert!(decode_dns_a_response(&resp[..8], 0x1234).is_none());
+        let mut rcode_fail = resp.clone();
+        rcode_fail[3] = 0x83;
+        assert!(decode_dns_a_response(&rcode_fail, 0x1234).is_none());
+        let mut tc_fail = resp.clone();
+        tc_fail[2] |= 0x02;
+        assert!(decode_dns_a_response(&tc_fail, 0x1234).is_none());
+
+        // Mock UDP DNS responder on loopback verifying end-to-end `resolve_ipv4_udp`.
+        let server = UdpSocket::bind("127.0.0.1:0")?;
+        let srv_addr = server.local_addr()?;
+        let srv_thread = std::thread::spawn(move || {
+            let mut buf = [0_u8; 512];
+            if let Ok((n, peer)) = server.recv_from(&mut buf) {
+                if n >= 12 {
+                    let mut reply = Vec::new();
+                    reply.extend_from_slice(&buf[0..2]); // echo txid
+                    reply.extend_from_slice(&0x8180_u16.to_be_bytes());
+                    reply.extend_from_slice(&1_u16.to_be_bytes());
+                    reply.extend_from_slice(&1_u16.to_be_bytes());
+                    reply.extend_from_slice(&0_u32.to_be_bytes());
+                    reply.extend_from_slice(&buf[12..n]); // echo question
+                    reply.extend_from_slice(&[
+                        0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34,
+                    ]);
+                    let _ = server.send_to(&reply, peer);
+                }
+            }
+        });
+
+        // Single-label hosts must bypass UDP DNS so /etc/hosts handles `localhost`.
+        assert!(resolve_ipv4_udp("localhost", &[srv_addr], Duration::from_millis(50)).is_none());
+        let resolved = resolve_ipv4_udp("example.com", &[srv_addr], Duration::from_millis(500));
+        assert_eq!(
+            resolved,
+            Some(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+        );
+        let _ = srv_thread.join();
+
+        // Exercise `read_resolv_conf_ipv4_nameservers` (present & missing), `DnsBackendError`
+        // Display, `BoundedResolver` getters, and edge error paths in UDP/wire parsing.
+        assert!(
+            super::read_resolv_conf_ipv4_nameservers("/nonexistent/dpissoff-resolv").is_empty()
+        );
+        let tmp_resolv =
+            std::env::temp_dir().join(format!("dpissoff-resolv-test-{}.conf", std::process::id()));
+        std::fs::write(&tmp_resolv, "nameserver 8.8.8.8\nnameserver 1.1.1.1\n")?;
+        if let Some(p_str) = tmp_resolv.to_str() {
+            assert_eq!(super::read_resolv_conf_ipv4_nameservers(p_str).len(), 2);
+        }
+        let _ = std::fs::remove_file(&tmp_resolv);
+
+        assert!(!DnsBackendError::LookupFailed.to_string().is_empty());
+        let getter_res = BoundedResolver::with_system_dns(
+            DestinationPolicy::new(false, &[443])?,
+            ResourceBudget::default(),
+        );
+        assert!(!getter_res.policy().allowed_ports().is_empty());
+        assert!(getter_res.dns_timeout() >= Duration::from_millis(500));
+
+        // Reserved label flag `0x40`, overlong label, and truncated headers must decode to `None`.
+        let mut bad_label = resp.clone();
+        bad_label[12] = 0x40;
+        assert!(decode_dns_a_response(&bad_label, 0x1234).is_none());
+        let mut overlong_label = resp.clone();
+        overlong_label[12] = 63;
+        assert!(decode_dns_a_response(&overlong_label[..20], 0x1234).is_none());
+        assert!(decode_dns_a_response(&resp[..12 + 12], 0x1234).is_none());
+        assert!(decode_dns_a_response(&resp[..resp.len() - 12], 0x1234).is_none());
+        assert!(decode_dns_a_response(&resp[..resp.len() - 2], 0x1234).is_none());
+
+        // Mock server fallback across a dead/non-responding nameserver then valid nameserver.
+        let dead_sock = UdpSocket::bind("127.0.0.1:0")?;
+        let dead_addr = dead_sock.local_addr()?;
+        drop(dead_sock);
+        let srv2 = UdpSocket::bind("127.0.0.1:0")?;
+        let srv2_addr = srv2.local_addr()?;
+        let srv2_thread = std::thread::spawn(move || {
+            let mut buf = [0_u8; 512];
+            if let Ok((n, peer)) = srv2.recv_from(&mut buf) {
+                if n >= 12 {
+                    let mut reply = Vec::new();
+                    reply.extend_from_slice(&buf[0..2]);
+                    reply.extend_from_slice(&0x8180_u16.to_be_bytes());
+                    reply.extend_from_slice(&1_u16.to_be_bytes());
+                    reply.extend_from_slice(&1_u16.to_be_bytes());
+                    reply.extend_from_slice(&0_u32.to_be_bytes());
+                    reply.extend_from_slice(&buf[12..n]);
+                    reply.extend_from_slice(&[
+                        0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 162, 159, 136, 232,
+                    ]);
+                    let _ = srv2.send_to(&reply, peer);
+                }
+            }
+        });
+        assert_eq!(
+            resolve_ipv4_udp(
+                "example.com",
+                &[dead_addr, srv2_addr],
+                Duration::from_millis(50)
+            ),
+            Some(vec![IpAddr::V4(Ipv4Addr::new(162, 159, 136, 232))])
+        );
+        let _ = srv2_thread.join();
+
+        // Mock server returning an RCODE=3 failure followed by timeout tests fallback `None`.
+        let fail_srv = UdpSocket::bind("127.0.0.1:0")?;
+        let fail_addr = fail_srv.local_addr()?;
+        let fail_thread = std::thread::spawn(move || {
+            let mut buf = [0_u8; 64];
+            if let Ok((n, peer)) = fail_srv.recv_from(&mut buf) {
+                if n >= 12 {
+                    let mut reply = vec![buf[0], buf[1], 0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0];
+                    reply.extend_from_slice(&buf[12..n]);
+                    let _ = fail_srv.send_to(&reply, peer);
+                }
+            }
+        });
+        assert!(resolve_ipv4_udp("example.com", &[fail_addr], Duration::from_millis(50)).is_none());
+        let _ = fail_thread.join();
+
+        let srv3 = UdpSocket::bind("127.0.0.1:0")?;
+        let srv3_addr = srv3.local_addr()?;
+        let srv3_thread = std::thread::spawn(move || {
+            let mut buf = [0_u8; 512];
+            if let Ok((n, peer)) = srv3.recv_from(&mut buf) {
+                if n >= 12 {
+                    let mut reply = Vec::new();
+                    reply.extend_from_slice(&buf[0..2]);
+                    reply.extend_from_slice(&0x8180_u16.to_be_bytes());
+                    reply.extend_from_slice(&1_u16.to_be_bytes());
+                    reply.extend_from_slice(&1_u16.to_be_bytes());
+                    reply.extend_from_slice(&0_u32.to_be_bytes());
+                    reply.extend_from_slice(&buf[12..n]);
+                    reply.extend_from_slice(&[
+                        0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34,
+                    ]);
+                    let _ = srv3.send_to(&reply, peer);
+                }
+            }
+        });
+        assert_eq!(
+            SystemDnsBackend.resolve_with_nameservers("example.com", 443, &[srv3_addr])?,
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+        );
+        let _ = srv3_thread.join();
+
+        assert!(
+            SystemDnsBackend
+                .resolve_with_nameservers("invalidhost_nonexistent_dpissoff", 443, &[])
+                .is_err()
+        );
 
         Ok(())
     }
