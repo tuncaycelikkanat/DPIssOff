@@ -155,22 +155,23 @@ impl StrategyPolicy {
                 reason: PassThroughReason::PayloadExceedsPeekBuffer,
             };
         }
-        if ctx.has_ech {
-            return StrategyOutcome::PassThrough {
-                reason: PassThroughReason::EchDetected,
-            };
-        }
         if !self.is_port_targeted(ctx.destination_port) {
             return StrategyOutcome::PassThrough {
                 reason: PassThroughReason::PortNotTargeted,
             };
         }
-        let Some(host) = ctx.destination_host else {
+        let targeted_host = ctx
+            .destination_host
+            .is_some_and(|host| self.domains.matches(host));
+        // Real outer ECH uses an un-targeted public cover SNI (e.g. cloudflare-ech.com) or no
+        // matching SNI; Chromium/BoringSSL ECH GREASE (0xFE0D) still exposes the targeted plaintext
+        // SNI and must still be segmented to bypass SNI DPI.
+        if ctx.has_ech && !targeted_host {
             return StrategyOutcome::PassThrough {
-                reason: PassThroughReason::DomainNotTargeted,
+                reason: PassThroughReason::EchDetected,
             };
-        };
-        if !self.domains.matches(host) {
+        }
+        if !targeted_host {
             return StrategyOutcome::PassThrough {
                 reason: PassThroughReason::DomainNotTargeted,
             };
@@ -478,7 +479,7 @@ ports = [443, 80]
 
         assert_eq!(
             policy.evaluate(&StrategyContext {
-                destination_host: Some("example.com"),
+                destination_host: Some("cloudflare-ech.com"),
                 destination_port: 443,
                 initial_payload_len: PEEK_BUFFER_BYTES,
                 is_tls_client_hello: true,
@@ -486,6 +487,18 @@ ports = [443, 80]
             }),
             StrategyOutcome::PassThrough {
                 reason: PassThroughReason::EchDetected,
+            }
+        );
+        assert_eq!(
+            policy.evaluate(&StrategyContext {
+                destination_host: Some("example.com"),
+                destination_port: 443,
+                initial_payload_len: PEEK_BUFFER_BYTES,
+                is_tls_client_hello: true,
+                has_ech: true,
+            }),
+            StrategyOutcome::DeferredStrategy {
+                spec: StrategySpec::TlsRecord(SplitPosition::Sni),
             }
         );
 
@@ -779,14 +792,22 @@ ports = [443, 80]
             );
         }
 
-        // ECH -> PassThrough(EchDetected)
-        let ch_ech = build_synthetic_client_hello(Some("example.com"), true);
+        // Real ECH (cover SNI) -> PassThrough(EchDetected); ECH GREASE on targeted SNI -> Segmented.
+        let ch_ech_cover = build_synthetic_client_hello(Some("cloudflare-ech.com"), true);
         assert_eq!(
-            policy.plan_initial_payload(&ch_ech, 443, None),
+            policy.plan_initial_payload(&ch_ech_cover, 443, None),
             WritePlan::PassThrough {
                 reason: PassThroughReason::EchDetected,
             }
         );
+        let ch_ech_grease = build_synthetic_client_hello(Some("example.com"), true);
+        assert!(matches!(
+            policy.plan_initial_payload(&ch_ech_grease, 443, None),
+            WritePlan::Segmented {
+                spec: StrategySpec::TlsRecord(SplitPosition::Sni),
+                ..
+            }
+        ));
 
         // Untargeted domain / port -> PassThrough
         assert_eq!(

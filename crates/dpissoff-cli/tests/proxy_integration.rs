@@ -796,7 +796,7 @@ fn pass_through_data_integrity_with_synthetic_tls_http_and_strategy_policy()
         (
             &ech_tls_bytes,
             strategy_policy.evaluate(&StrategyContext {
-                destination_host: ech_sni.as_deref(),
+                destination_host: Some("cloudflare-ech.com"),
                 destination_port: 443,
                 initial_payload_len: ech_tls_bytes.len(),
                 is_tls_client_hello: true,

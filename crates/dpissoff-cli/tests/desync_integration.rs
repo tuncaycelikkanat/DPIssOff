@@ -486,7 +486,7 @@ fn ech_and_malformed_payload_fail_open_unmodified() -> Result<(), Box<dyn Error>
     let rt = build_rt()?;
 
     rt.block_on(async {
-        let ech_payload = build_synthetic_client_hello("example.com", true);
+        let ech_payload = build_synthetic_client_hello("cloudflare-ech.com", true);
         let malformed_payload = b"\x16\x03\x01\x00\x05hello".to_vec();
         let expected_inputs = vec![ech_payload.clone(), malformed_payload.clone()];
 
