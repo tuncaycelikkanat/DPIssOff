@@ -230,9 +230,8 @@ fn check_xdg_runtime_dir(redact: bool) -> DiagnosticCheck {
     }
 }
 
-fn check_rlimit_nofile() -> DiagnosticCheck {
+fn evaluate_rlimit_nofile(soft: u64) -> DiagnosticCheck {
     let budget = ResourceBudget::default();
-    let soft = getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX);
     let required = u64::from(budget.required_fds().unwrap_or(576));
 
     match budget.adjust_for_nofile(soft) {
@@ -258,6 +257,11 @@ fn check_rlimit_nofile() -> DiagnosticCheck {
             detail: format!("RLIMIT_NOFILE soft limit too low ({soft})"),
         },
     }
+}
+
+fn check_rlimit_nofile() -> DiagnosticCheck {
+    let soft = getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX);
+    evaluate_rlimit_nofile(soft)
 }
 
 fn check_pidfd_support() -> DiagnosticCheck {
@@ -293,9 +297,8 @@ fn check_pidfd_support() -> DiagnosticCheck {
     }
 }
 
-fn check_cgroup_v2() -> DiagnosticCheck {
-    let path = Path::new(CGROUP_CONTROLLERS_PATH);
-    match fs::read_to_string(path) {
+fn evaluate_cgroup_v2(result: Result<String, std::io::Error>) -> DiagnosticCheck {
+    match result {
         Ok(content) if !content.trim().is_empty() => DiagnosticCheck {
             name: "cgroup_v2",
             required: true,
@@ -315,6 +318,10 @@ fn check_cgroup_v2() -> DiagnosticCheck {
             detail: "cgroup v2 controller file is unreadable or missing".to_owned(),
         },
     }
+}
+
+fn check_cgroup_v2() -> DiagnosticCheck {
+    evaluate_cgroup_v2(fs::read_to_string(Path::new(CGROUP_CONTROLLERS_PATH)))
 }
 
 fn check_systemd_run_binary(redact: bool) -> DiagnosticCheck {
@@ -345,6 +352,26 @@ fn check_systemd_run_binary(redact: bool) -> DiagnosticCheck {
     }
 }
 
+fn evaluate_systemd_resolved_content(content: &str) -> DiagnosticCheck {
+    if resolv_conf_uses_systemd_resolved(content) {
+        DiagnosticCheck {
+            name: "systemd_resolved_notice",
+            required: false,
+            status: CheckStatus::Warn,
+            detail: "local DNS stub 127.0.0.53 detected (application SOCKS5 uses remote DNS; direct UDP/53 remains host-managed)"
+                .to_owned(),
+        }
+    } else {
+        DiagnosticCheck {
+            name: "systemd_resolved_notice",
+            required: false,
+            status: CheckStatus::Pass,
+            detail: "no local 127.0.0.53 systemd-resolved stub detected in /etc/resolv.conf"
+                .to_owned(),
+        }
+    }
+}
+
 fn check_systemd_resolved_notice() -> DiagnosticCheck {
     let Ok(file) = fs::File::open("/etc/resolv.conf") else {
         return DiagnosticCheck {
@@ -369,23 +396,7 @@ fn check_systemd_resolved_notice() -> DiagnosticCheck {
         };
     }
 
-    if resolv_conf_uses_systemd_resolved(&content) {
-        DiagnosticCheck {
-            name: "systemd_resolved_notice",
-            required: false,
-            status: CheckStatus::Warn,
-            detail: "local DNS stub 127.0.0.53 detected (application SOCKS5 uses remote DNS; direct UDP/53 remains host-managed)"
-                .to_owned(),
-        }
-    } else {
-        DiagnosticCheck {
-            name: "systemd_resolved_notice",
-            required: false,
-            status: CheckStatus::Pass,
-            detail: "no local 127.0.0.53 systemd-resolved stub detected in /etc/resolv.conf"
-                .to_owned(),
-        }
-    }
+    evaluate_systemd_resolved_content(&content)
 }
 
 fn resolv_conf_uses_systemd_resolved(raw: &str) -> bool {
@@ -434,6 +445,78 @@ mod tests {
         assert!(!resolv_conf_uses_systemd_resolved(
             "# nameserver 127.0.0.53\nnameserver 1.1.1.1\n"
         ));
+
+        let unredacted = run_doctor(false);
+        assert!(!unredacted.redacted);
+        assert_eq!(unredacted.checks.len(), 7);
+        assert!(unredacted.to_human_text().contains("euid="));
+
         Ok(())
+    }
+
+    #[test]
+    fn evaluates_rlimit_cgroup_resolv_and_failure_report_formatting() {
+        assert_eq!(evaluate_rlimit_nofile(65_536).status, CheckStatus::Pass);
+        let clamped = evaluate_rlimit_nofile(200);
+        assert_eq!(clamped.status, CheckStatus::Pass);
+        assert!(clamped.detail.contains("clamps default max_connections"));
+        assert_eq!(evaluate_rlimit_nofile(16).status, CheckStatus::Fail);
+
+        assert_eq!(
+            evaluate_cgroup_v2(Ok("cpu io memory\n".to_owned())).status,
+            CheckStatus::Pass
+        );
+        assert_eq!(
+            evaluate_cgroup_v2(Ok("   \n".to_owned())).status,
+            CheckStatus::Fail
+        );
+        assert_eq!(
+            evaluate_cgroup_v2(Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing"
+            )))
+            .status,
+            CheckStatus::Fail
+        );
+
+        assert_eq!(
+            evaluate_systemd_resolved_content("nameserver 127.0.0.53\n").status,
+            CheckStatus::Warn
+        );
+        assert_eq!(
+            evaluate_systemd_resolved_content("nameserver 8.8.8.8\n").status,
+            CheckStatus::Pass
+        );
+
+        let fail_report = DoctorReport {
+            redacted: false,
+            all_required_passed: false,
+            checks: vec![
+                DiagnosticCheck {
+                    name: "req_fail",
+                    required: true,
+                    status: CheckStatus::Fail,
+                    detail: "failed detail".to_owned(),
+                },
+                DiagnosticCheck {
+                    name: "opt_warn",
+                    required: false,
+                    status: CheckStatus::Warn,
+                    detail: "warn detail".to_owned(),
+                },
+            ],
+        };
+        assert_eq!(CheckStatus::Pass.label(), "PASS");
+        assert_eq!(CheckStatus::Warn.label(), "WARN");
+        assert_eq!(CheckStatus::Fail.label(), "FAIL");
+        assert_eq!(CheckStatus::Warn.as_str(), "warn");
+        assert_eq!(CheckStatus::Fail.as_str(), "fail");
+        let human = fail_report.to_human_text();
+        assert!(human.contains("[FAIL] req_fail (required)"));
+        assert!(human.contains("[WARN] opt_warn (optional)"));
+        assert!(human.contains("overall: environment unavailable"));
+        let json = fail_report.to_json_pretty();
+        assert!(json.contains("\"all_required_passed\": false"));
+        assert!(json.contains("\"status\": \"fail\""));
     }
 }
