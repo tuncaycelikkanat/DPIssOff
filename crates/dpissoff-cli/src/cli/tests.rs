@@ -9,9 +9,13 @@ use dpissoff_core::session::SessionId;
 use dpissoff_core::{CoreError, ExitCode};
 
 use super::{
-    Command, NewProfileSpec, StopTarget, execute_command, format_profiles_json, format_status_json,
-    help_text, parse_args, version_text,
+    Command, NewProfileSpec, StopTarget, execute_command, format_profile_show_human,
+    format_profile_show_json, format_profiles_human, format_profiles_json, format_run_json,
+    format_status_human, format_status_json, format_stop_human, format_stop_json, help_text,
+    parse_args, version_text,
 };
+use crate::profile_store::ProfileEntry;
+use crate::session::TerminateOutcome;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -819,6 +823,179 @@ ports = [443]
     assert!(res.stdout.contains("supervisor_pid=4002"));
     assert!(res.stdout.contains("listen=127.0.0.1:41002"));
     assert!(res.stdout.contains("status=detached"));
+
+    Ok(())
+}
+
+#[test]
+fn parses_all_error_branches_and_formats_human_and_json_outputs() -> Result<(), Box<dyn Error>> {
+    // Trailing args / missing / duplicate / unknown across all subcommands.
+    let bad_invocations: &[&[&str]] = &[
+        &["--help", "extra"],
+        &["--version", "extra"],
+        &["run"],
+        &["run", "demo", "extra"],
+        &["run", "demo", "--json", "--json"],
+        &["run", "demo", "--detach", "--detach"],
+        &["run", "demo", "--bogus"],
+        &["stop"],
+        &["stop", "demo", "extra"],
+        &["stop", "demo", "--json", "--json"],
+        &["stop", "demo", "--bogus"],
+        &["status", "--json", "--json"],
+        &["status", "--bogus"],
+        &["doctor", "--json", "--json"],
+        &["doctor", "--redact", "--redact"],
+        &["doctor", "--bogus"],
+        &["profile"],
+        &["profile", "unknown"],
+        &["profile", "list", "--json", "--json"],
+        &["profile", "list", "--bogus"],
+        &["profile", "show"],
+        &["profile", "show", "demo", "extra"],
+        &["profile", "show", "demo", "--json", "--json"],
+        &["profile", "show", "demo", "--bogus"],
+        &["profile", "rm"],
+        &["profile", "rm", "demo", "extra"],
+        &["profile", "validate"],
+        &["profile", "validate", "a", "b"],
+        &["profile", "new"],
+        &["profile", "new", "demo"],
+        &["profile", "new", "demo", "--exec"],
+        &[
+            "profile",
+            "new",
+            "demo",
+            "--exec",
+            "/usr/bin/true",
+            "--kind",
+        ],
+        &[
+            "profile",
+            "new",
+            "demo",
+            "--exec",
+            "/usr/bin/true",
+            "--port",
+        ],
+        &[
+            "profile",
+            "new",
+            "demo",
+            "--exec",
+            "/usr/bin/true",
+            "--port",
+            "notanumber",
+        ],
+        &[
+            "profile",
+            "new",
+            "demo",
+            "--exec",
+            "/usr/bin/true",
+            "--domain",
+        ],
+        &[
+            "profile",
+            "new",
+            "demo",
+            "--exec",
+            "/usr/bin/true",
+            "--strategy",
+        ],
+        &["profile", "new", "demo", "--exec", "/usr/bin/true", "--arg"],
+        &[
+            "profile",
+            "new",
+            "demo",
+            "--exec",
+            "/usr/bin/true",
+            "--lockfile",
+        ],
+        &[
+            "profile",
+            "new",
+            "demo",
+            "--exec",
+            "/usr/bin/true",
+            "--unknown-flag",
+        ],
+        &["config"],
+        &["config", "unknown"],
+        &["config", "validate"],
+        &["config", "validate", "a", "b"],
+    ];
+    for args in bad_invocations {
+        assert!(
+            parse_args(*args).is_err(),
+            "expected parse error for {args:?}"
+        );
+    }
+
+    // Formatters (human + JSON) across empty, valid, invalid, and mixed outcomes.
+    let sid = SessionId::parse("1234abcd")?;
+    let run_json = format_run_json(sid.as_str(), "demo", 42, "completed", false, true, true);
+    assert!(run_json.contains("\"session_id\": \"1234abcd\""));
+    assert!(run_json.contains("\"succeeded\": true"));
+
+    let stop_outcomes = vec![
+        (sid.clone(), TerminateOutcome::TerminatedGracefully),
+        (
+            SessionId::parse("deadbeef")?,
+            TerminateOutcome::Unverifiable,
+        ),
+    ];
+    let stop_human = format_stop_human(&stop_outcomes);
+    assert!(stop_human.contains("1234abcd"));
+    let stop_json = format_stop_json(&stop_outcomes, false);
+    assert!(stop_json.contains("\"all_succeeded\": false"));
+
+    assert!(format_status_human(&[]).contains("no active"));
+    assert!(format_status_json(&[]).contains("\"sessions\": []"));
+
+    assert!(format_profiles_human(&[]).contains("no profiles"));
+    let good_prof = dpissoff_core::profile::parse_profile_toml(
+        r#"
+version = 1
+name = "goodprof"
+exec = "/usr/bin/true"
+kind = "chromium"
+domains = ["example.com"]
+strategies = ["tlsrec:sni"]
+ports = [443]
+"#,
+    )?;
+    let entries = vec![
+        ProfileEntry {
+            name: "badprof".to_owned(),
+            valid: false,
+            kind: None,
+            exec: None,
+            ports: Vec::new(),
+            domains: Vec::new(),
+            strategies: Vec::new(),
+            error: Some("schema error".to_owned()),
+        },
+        ProfileEntry {
+            name: "goodprof".to_owned(),
+            valid: true,
+            kind: Some("chromium".to_owned()),
+            exec: Some("/usr/bin/true".to_owned()),
+            ports: vec![443],
+            domains: vec!["example.com".to_owned()],
+            strategies: vec!["tlsrec:sni".to_owned()],
+            error: None,
+        },
+    ];
+    let prof_human = format_profiles_human(&entries);
+    assert!(prof_human.contains("badprof"));
+    assert!(prof_human.contains("goodprof"));
+    let prof_json = format_profiles_json(&entries);
+    assert!(prof_json.contains("\"valid\": false"));
+    assert!(prof_json.contains("\"valid\": true"));
+
+    assert!(format_profile_show_human(&good_prof).contains("goodprof"));
+    assert!(format_profile_show_json(&good_prof).contains("\"kind\": \"chromium\""));
 
     Ok(())
 }
