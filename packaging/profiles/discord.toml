@@ -15,6 +15,6 @@ domains = [
     "*.discord.media",
 ]
 strategies = ["tlsrec:sni", "split:sni"]
-ports = [443, 2053]
+ports = [443, 2053, 2083, 2087, 2096, 8443]
 lockfile = "SingletonLock"
 proxy_env = true
