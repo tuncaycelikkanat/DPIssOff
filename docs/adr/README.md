@@ -40,3 +40,4 @@ This directory contains the Architecture V2 decision records (`ADR-V2-001`..`009
 | `ADR-V2-007` | Failure and Crash Semantics (`Fail-Open` vs `Fail-Closed`) | **`ACCEPTED`** | [0007-failure-semantics.md](./0007-failure-semantics.md) |
 | `ADR-V2-008` | Dependency and Open-Source Licensing Strategy (`MIT OR Apache-2.0`) | **`ACCEPTED`** | [0008-dependency-and-licensing-strategy.md](./0008-dependency-and-licensing-strategy.md) |
 | `ADR-V2-009` | No-MITM, Zero Telemetry, and CLI-First Principle | **`ACCEPTED`** | [0009-no-mitm-zero-telemetry.md](./0009-no-mitm-zero-telemetry.md) |
+| `ADR-V2-010` | Desktop GUI Architecture (`DPIssOff Desktop` — GTK4 + `libadwaita`) | **`ACCEPTED`** | [0010-desktop-gui-architecture.md](./0010-desktop-gui-architecture.md) |
