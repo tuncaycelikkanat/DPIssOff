@@ -768,4 +768,57 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         Ok(())
     }
+
+    #[test]
+    fn covers_missing_dir_stem_mismatch_perm_warning_and_chromium_roundtrip()
+    -> Result<(), Box<dyn Error>> {
+        let base = temp_config_base("edges")?;
+        let uid = current_non_root_euid()?;
+        let store = ProfileStore::with_base_dir(base.clone(), uid);
+
+        // Nonexistent profiles dir yields empty list and missing `show_profile` error.
+        assert!(store.list_profiles()?.is_empty());
+        assert!(matches!(
+            store.show_profile(&ProfileName::parse("absent")?),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        // Round-trip a chromium profile with extra args and lockfile hint.
+        let spec = NewProfileSpec {
+            name: ProfileName::parse("browser")?,
+            exec: "/usr/bin/true".to_owned(),
+            kind: "chromium".to_owned(),
+            ports: vec![443, 8443],
+            domains: vec!["example.com".to_owned()],
+            strategies: vec!["tlsrec:sni".to_owned()],
+            args: vec!["--flag=1".to_owned()],
+            lockfile: Some("SingletonLock".to_owned()),
+        };
+        let (_, path) = store.create_profile(&spec)?;
+        let (loaded, warn) = store.show_profile(&spec.name)?;
+        assert!(!warn);
+        assert_eq!(loaded.kind(), dpissoff_core::profile::AppKind::Chromium);
+        assert_eq!(loaded.ports(), &[443, 8443]);
+
+        // Group-writable profile emits permission warning on `show_profile`.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
+        let (_, perm_warn) = store.show_profile(&spec.name)?;
+        assert!(perm_warn);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+
+        // Non-.toml file and subdirectory are ignored; stem mismatch is flagged invalid.
+        fs::write(store.profiles_dir().join("notes.txt"), b"ignore me")?;
+        fs::create_dir(store.profiles_dir().join("nested.toml"))?;
+        fs::write(
+            store.profiles_dir().join("wrong.toml"),
+            b"version = 1\nname = \"right\"\nexec = \"/usr/bin/true\"\nkind = \"generic\"\ndomains = [\"example.com\"]\nstrategies = [\"split:2\"]\nports = [443]\n",
+        )?;
+        let listed = store.list_profiles()?;
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().any(|e| e.name == "wrong" && !e.valid));
+        assert!(listed.iter().any(|e| e.name == "nested" && !e.valid));
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
 }
