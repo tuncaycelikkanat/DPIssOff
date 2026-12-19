@@ -1,5 +1,8 @@
 //! Shell-free CLI bridge invoking the installed `dpissoff` binary with `--json`.
 //! Zero daemon, zero IPC, zero root privileges (`ADR-V2-010`).
+//!
+//! Uses a [`CliRunner`] trait for dependency injection so all command orchestration
+//! and JSON decoding paths can be unit-tested without spawning external processes.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -71,6 +74,39 @@ pub struct NewProfileRequest {
     pub strategies: Vec<String>,
 }
 
+/// Dependency-injection seam for invoking `dpissoff` CLI subcommands via `argv`.
+pub trait CliRunner {
+    fn run(&self, args: &[&str]) -> Result<String, String>;
+}
+
+/// Production [`CliRunner`] invoking `/usr/bin/dpissoff` (or `DPISSOFF_BIN`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemCliRunner;
+
+impl CliRunner for SystemCliRunner {
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        let bin = resolve_dpissoff_bin();
+        let output = Command::new(&bin)
+            .args(args)
+            .output()
+            .map_err(|err| format!("Failed to invoke {}: {err}", bin.display()))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if !output.status.success() {
+            let detail = if !stderr.is_empty() {
+                stderr
+            } else if !stdout.trim().is_empty() {
+                stdout.trim().to_owned()
+            } else {
+                format!("exit code {:?}", output.status.code())
+            };
+            return Err(detail);
+        }
+        Ok(stdout)
+    }
+}
+
 pub fn resolve_dpissoff_bin() -> PathBuf {
     if let Ok(override_path) = std::env::var("DPISSOFF_BIN") {
         let path = PathBuf::from(override_path);
@@ -85,61 +121,66 @@ pub fn resolve_dpissoff_bin() -> PathBuf {
     PathBuf::from("dpissoff")
 }
 
-fn run_cli(args: &[&str]) -> Result<String, String> {
-    let bin = resolve_dpissoff_bin();
-    let output = Command::new(&bin)
-        .args(args)
-        .output()
-        .map_err(|err| format!("Failed to invoke {}: {err}", bin.display()))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    if !output.status.success() {
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.trim().is_empty() {
-            stdout.trim().to_owned()
-        } else {
-            format!("exit code {:?}", output.status.code())
-        };
-        return Err(detail);
-    }
-    Ok(stdout)
-}
-
-pub fn list_profiles() -> Result<Vec<ProfileSummary>, String> {
-    let stdout = run_cli(&["profile", "list", "--json"])?;
+pub fn list_profiles_with(runner: &dyn CliRunner) -> Result<Vec<ProfileSummary>, String> {
+    let stdout = runner.run(&["profile", "list", "--json"])?;
     let parsed: ProfileListResponse =
         serde_json::from_str(&stdout).map_err(|err| format!("Invalid profile JSON: {err}"))?;
     Ok(parsed.profiles)
 }
 
-pub fn list_sessions() -> Result<Vec<SessionSummary>, String> {
-    let stdout = run_cli(&["status", "--json"])?;
+pub fn list_profiles() -> Result<Vec<ProfileSummary>, String> {
+    list_profiles_with(&SystemCliRunner)
+}
+
+pub fn list_sessions_with(runner: &dyn CliRunner) -> Result<Vec<SessionSummary>, String> {
+    let stdout = runner.run(&["status", "--json"])?;
     let parsed: StatusResponse =
         serde_json::from_str(&stdout).map_err(|err| format!("Invalid status JSON: {err}"))?;
     Ok(parsed.sessions)
 }
 
-pub fn run_doctor() -> Result<DoctorResponse, String> {
-    let stdout = run_cli(&["doctor", "--json"])?;
+pub fn list_sessions() -> Result<Vec<SessionSummary>, String> {
+    list_sessions_with(&SystemCliRunner)
+}
+
+pub fn run_doctor_with(runner: &dyn CliRunner) -> Result<DoctorResponse, String> {
+    let stdout = runner.run(&["doctor", "--json"])?;
     serde_json::from_str(&stdout).map_err(|err| format!("Invalid doctor JSON: {err}"))
 }
 
+pub fn run_doctor() -> Result<DoctorResponse, String> {
+    run_doctor_with(&SystemCliRunner)
+}
+
+pub fn start_profile_detached_with(
+    runner: &dyn CliRunner,
+    profile_name: &str,
+) -> Result<String, String> {
+    runner.run(&["run", profile_name, "--detach", "--json"])
+}
+
 pub fn start_profile_detached(profile_name: &str) -> Result<String, String> {
-    run_cli(&["run", profile_name, "--detach", "--json"])
+    start_profile_detached_with(&SystemCliRunner, profile_name)
+}
+
+pub fn stop_target_with(runner: &dyn CliRunner, target: &str) -> Result<String, String> {
+    runner.run(&["stop", target, "--json"])
 }
 
 pub fn stop_target(target: &str) -> Result<String, String> {
-    run_cli(&["stop", target, "--json"])
+    stop_target_with(&SystemCliRunner, target)
 }
 
-pub fn remove_profile(profile_name: &str) -> Result<(), String> {
-    let _ = run_cli(&["profile", "rm", profile_name])?;
+pub fn remove_profile_with(runner: &dyn CliRunner, profile_name: &str) -> Result<(), String> {
+    let _ = runner.run(&["profile", "rm", profile_name])?;
     Ok(())
 }
 
-pub fn create_profile(req: &NewProfileRequest) -> Result<(), String> {
+pub fn remove_profile(profile_name: &str) -> Result<(), String> {
+    remove_profile_with(&SystemCliRunner, profile_name)
+}
+
+pub fn create_profile_with(runner: &dyn CliRunner, req: &NewProfileRequest) -> Result<(), String> {
     let mut args = vec![
         "profile".to_owned(),
         "new".to_owned(),
@@ -168,8 +209,12 @@ pub fn create_profile(req: &NewProfileRequest) -> Result<(), String> {
         }
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let _ = run_cli(&refs)?;
+    let _ = runner.run(&refs)?;
     Ok(())
+}
+
+pub fn create_profile(req: &NewProfileRequest) -> Result<(), String> {
+    create_profile_with(&SystemCliRunner, req)
 }
 
 fn slugify_profile_name(name: &str) -> String {
@@ -290,38 +335,156 @@ pub fn scan_desktop_apps() -> Vec<DesktopAppEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    struct MockCliRunner {
+        response: Result<String, String>,
+        recorded: RefCell<Vec<Vec<String>>>,
+    }
+
+    impl MockCliRunner {
+        fn ok(body: &str) -> Self {
+            Self {
+                response: Ok(body.to_owned()),
+                recorded: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn err(msg: &str) -> Self {
+            Self {
+                response: Err(msg.to_owned()),
+                recorded: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn last_args(&self) -> Vec<String> {
+            self.recorded.borrow().last().cloned().unwrap_or_default()
+        }
+    }
+
+    impl CliRunner for MockCliRunner {
+        fn run(&self, args: &[&str]) -> Result<String, String> {
+            self.recorded
+                .borrow_mut()
+                .push(args.iter().map(|s| (*s).to_owned()).collect());
+            self.response.clone()
+        }
+    }
 
     #[test]
-    fn parses_cli_json_responses() {
-        let profiles: ProfileListResponse = serde_json::from_str(
+    fn di_bridge_invokes_expected_argv_and_parses_json() {
+        let runner = MockCliRunner::ok(
             r#"{"profiles":[{"name":"discord","valid":true,"kind":"chromium","ports":[443,2053],"error":null}]}"#,
-        )
-        .expect("profiles json");
-        assert_eq!(profiles.profiles.len(), 1);
-        assert_eq!(profiles.profiles[0].ports, vec![443, 2053]);
+        );
+        let profiles = list_profiles_with(&runner).expect("profiles");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].ports, vec![443, 2053]);
+        assert_eq!(runner.last_args(), vec!["profile", "list", "--json"]);
 
-        let status: StatusResponse = serde_json::from_str(
+        let runner = MockCliRunner::ok(
             r#"{"sessions":[{"session_id":"abc12345","health":"active","profile_name":"discord","dpissoff_pid":10,"app_pid":11,"scope_unit":"dpissoff-discord-abc12345.scope"}]}"#,
-        )
-        .expect("status json");
-        assert_eq!(status.sessions[0].health, "active");
+        );
+        let sessions = list_sessions_with(&runner).expect("sessions");
+        assert_eq!(sessions[0].health, "active");
+        assert_eq!(runner.last_args(), vec!["status", "--json"]);
 
-        let doctor: DoctorResponse = serde_json::from_str(
+        let runner = MockCliRunner::ok(
             r#"{"redacted":false,"all_required_passed":true,"checks":[{"name":"non_root_euid","required":true,"status":"pass","detail":"ok"}]}"#,
-        )
-        .expect("doctor json");
+        );
+        let doctor = run_doctor_with(&runner).expect("doctor");
         assert!(doctor.all_required_passed);
+        assert_eq!(runner.last_args(), vec!["doctor", "--json"]);
+    }
+
+    #[test]
+    fn di_bridge_start_stop_create_remove_and_error_paths() {
+        let runner = MockCliRunner::ok(r#"{"status":"detached"}"#);
+        let _ = start_profile_detached_with(&runner, "discord").expect("start");
+        assert_eq!(
+            runner.last_args(),
+            vec!["run", "discord", "--detach", "--json"]
+        );
+
+        let _ = stop_target_with(&runner, "discord").expect("stop");
+        assert_eq!(runner.last_args(), vec!["stop", "discord", "--json"]);
+
+        remove_profile_with(&runner, "demo").expect("remove");
+        assert_eq!(runner.last_args(), vec!["profile", "rm", "demo"]);
+
+        let req = NewProfileRequest {
+            name: "  demo  ".to_owned(),
+            exec_path: " /usr/bin/true ".to_owned(),
+            kind: " generic ".to_owned(),
+            domains: vec!["example.com".to_owned(), "   ".to_owned()],
+            ports: vec![443, 2053],
+            strategies: vec!["tlsrec:sni".to_owned(), "".to_owned()],
+        };
+        create_profile_with(&runner, &req).expect("create");
+        assert_eq!(
+            runner.last_args(),
+            vec![
+                "profile",
+                "new",
+                "demo",
+                "--exec",
+                "/usr/bin/true",
+                "--kind",
+                "generic",
+                "--port",
+                "443",
+                "--port",
+                "2053",
+                "--domain",
+                "example.com",
+                "--strategy",
+                "tlsrec:sni",
+            ]
+        );
+
+        let bad_json = MockCliRunner::ok("not-json");
+        assert!(list_profiles_with(&bad_json).is_err());
+        assert!(list_sessions_with(&bad_json).is_err());
+        assert!(run_doctor_with(&bad_json).is_err());
+
+        let failing = MockCliRunner::err("boom");
+        assert_eq!(remove_profile_with(&failing, "x"), Err("boom".to_owned()));
+        assert_eq!(
+            start_profile_detached_with(&failing, "x"),
+            Err("boom".to_owned())
+        );
     }
 
     #[test]
     fn parses_desktop_entry_and_slugifies() {
-        let raw = "[Desktop Entry]\nType=Application\nName=Test App!\nExec=/usr/bin/true %U\nIcon=test-app\nNoDisplay=false\n";
+        let raw = "[Desktop Entry]\n# comment\n\nType=Application\nName=Test App!\nExec=/usr/bin/true %U\nIcon=test-app\nNoDisplay=false\nTerminal=false\n[Desktop Action New]\nName=Ignored\n";
         let entry = parse_desktop_entry(raw).expect("valid desktop entry");
         assert_eq!(entry.display_name, "Test App!");
         assert_eq!(entry.profile_slug, "test-app");
         assert_eq!(entry.exec_path, "/usr/bin/true");
         assert_eq!(entry.icon_name.as_deref(), Some("test-app"));
 
-        assert!(parse_desktop_entry("[Desktop Entry]\nType=Application\nName=Hidden\nExec=/usr/bin/true\nNoDisplay=true\n").is_none());
+        let rel = "[Desktop Entry]\nType=Application\nName=True_App---\nExec=true\n";
+        let rel_entry = parse_desktop_entry(rel).expect("relative exec in /usr/bin");
+        assert_eq!(rel_entry.profile_slug, "true-app");
+        assert_eq!(rel_entry.exec_path, "/usr/bin/true");
+
+        assert!(
+            parse_desktop_entry(
+                "[Desktop Entry]\nType=Application\nName=Hidden\nExec=/usr/bin/true\nNoDisplay=true\n"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_desktop_entry(
+                "[Desktop Entry]\nType=Application\nName=Cli\nExec=/usr/bin/true\nTerminal=true\n"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_desktop_entry(
+                "[Desktop Entry]\nType=Application\nName=Missing\nExec=/nonexistent/bin/foo\n"
+            )
+            .is_none()
+        );
     }
 }
