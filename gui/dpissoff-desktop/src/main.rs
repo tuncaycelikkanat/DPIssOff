@@ -115,8 +115,9 @@ impl AppState {
                             let target = target.clone();
                             glib::spawn_future_local(async move {
                                 let t_bg = target.clone();
-                                let res = gio::spawn_blocking(move || cli_bridge::stop_target(&t_bg))
-                                    .await;
+                                let res =
+                                    gio::spawn_blocking(move || cli_bridge::stop_target(&t_bg))
+                                        .await;
                                 match res {
                                     Ok(Ok(_)) => state.toast(&format!("Stopped session {target}")),
                                     Ok(Err(e)) => state.toast(&format!("Stop failed: {e}")),
@@ -151,8 +152,11 @@ impl AppState {
                             .is_some_and(|s| s.health == "active")
                     })
                     .count();
-                self.status_label
-                    .set_text(&format!("{} profiles · {} running", list.len(), active_count));
+                self.status_label.set_text(&format!(
+                    "{} profiles · {} running",
+                    list.len(),
+                    active_count
+                ));
 
                 if list.is_empty() {
                     let row = adw::ActionRow::builder()
@@ -263,6 +267,15 @@ impl AppState {
                             });
                         });
 
+                        let icon_name = if active.is_some() {
+                            "emblem-ok-symbolic"
+                        } else if !profile.valid {
+                            "dialog-warning-symbolic"
+                        } else {
+                            "application-x-executable-symbolic"
+                        };
+                        let icon = gtk4::Image::from_icon_name(icon_name);
+                        row.add_prefix(&icon);
                         row.add_suffix(&action_btn);
                         row.add_suffix(&remove_btn);
                         self.apps_group.add(&row);
@@ -561,6 +574,11 @@ fn build_ui(app: &adw::Application) {
     add_btn.connect_clicked(move |_| show_add_app_dialog(&win_add, &state_add));
 
     state.refresh();
+    let state_timer = state.clone();
+    glib::timeout_add_seconds_local(5, move || {
+        state_timer.refresh();
+        glib::ControlFlow::Continue
+    });
     window.present();
 }
 
