@@ -692,4 +692,30 @@ mod tests {
             Err(CoreError::InvalidProfile(_))
         ));
     }
+
+    #[test]
+    fn covers_missing_required_fields_and_limit_errors() {
+        assert!(ValidatedProfile::from_toml_str(SAMPLE_PROFILE).is_ok());
+
+        let missing_cases = [
+            "name = \"a\"\nexec = \"/usr/bin/true\"\nkind = \"generic\"\nstrategies = [\"split:2\"]\nports = [443]\n",
+            "version = 1\nexec = \"/usr/bin/true\"\nkind = \"generic\"\nstrategies = [\"split:2\"]\nports = [443]\n",
+            "version = 1\nname = \"a\"\nkind = \"generic\"\nstrategies = [\"split:2\"]\nports = [443]\n",
+            "version = 1\nname = \"a\"\nexec = \"/usr/bin/true\"\nstrategies = [\"split:2\"]\nports = [443]\n",
+            "version = 1\nname = \"a\"\nexec = \"/usr/bin/true\"\nkind = \"generic\"\nports = [443]\n",
+            "version = 1\nname = \"a\"\nexec = \"/usr/bin/true\"\nkind = \"generic\"\nstrategies = [\"split:2\"]\n",
+        ];
+        for doc in missing_cases {
+            assert!(matches!(
+                parse_profile_toml(doc),
+                Err(CoreError::InvalidProfile(_))
+            ));
+        }
+
+        // Empty strategies / empty ports / port 0 / bad args count
+        assert!(parse_profile_toml("version = 1\nname = \"a\"\nexec = \"/usr/bin/true\"\nkind = \"generic\"\nstrategies = []\nports = [443]\n").is_err());
+        assert!(parse_profile_toml("version = 1\nname = \"a\"\nexec = \"/usr/bin/true\"\nkind = \"generic\"\nstrategies = [\"split:2\"]\nports = []\n").is_err());
+        assert!(parse_profile_toml("version = 1\nname = \"a\"\nexec = \"/usr/bin/true\"\nkind = \"generic\"\nstrategies = [\"split:2\"]\nports = [0]\n").is_err());
+        assert!(parse_profile_toml("version = 1\nname = \"a\"\nexec = \"/usr/bin/true\"\nkind = \"generic\"\nstrategies = [\"split:2\"]\nports = [443]\nargs = [\"ok\\n\"]\n").is_err());
+    }
 }
