@@ -21,6 +21,25 @@ fn unique_temp_path(label: &str) -> Result<std::path::PathBuf, Box<dyn Error>> {
     )))
 }
 
+fn wait_for_environ(
+    pid: u32,
+    expected_comm: &str,
+    expected_entry: Option<&[u8]>,
+) -> std::io::Result<Vec<u8>> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        let raw = fs::read(format!("/proc/{pid}/environ"))?;
+        let comm_ok = comm.trim() == expected_comm;
+        let entry_ok =
+            expected_entry.is_none_or(|needle| raw.split(|&b| b == 0).any(|entry| entry == needle));
+        if (comm_ok && entry_ok) || std::time::Instant::now() >= deadline {
+            return Ok(raw);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn launch_direct_profile_runs_and_strips_proxy_env_vars() -> Result<(), Box<dyn Error>> {
     let uid = current_non_root_euid()?;
@@ -74,7 +93,7 @@ ports = [443]
         LaunchMode::Direct,
     )?;
     let child_pid = launched_sleep.identity().pid();
-    let environ_bytes = fs::read(format!("/proc/{child_pid}/environ"))?;
+    let environ_bytes = wait_for_environ(child_pid, "sleep", None)?;
     for entry in environ_bytes.split(|&b| b == 0) {
         let Ok(kv) = std::str::from_utf8(entry) else {
             continue;
@@ -186,7 +205,11 @@ proxy_env = true
         uid,
         LaunchMode::Direct,
     )?;
-    let environ = fs::read(format!("/proc/{}/environ", launched_env.identity().pid()))?;
+    let environ = wait_for_environ(
+        launched_env.identity().pid(),
+        "sleep",
+        Some(b"HTTPS_PROXY=http://127.0.0.1:44101"),
+    )?;
     let vars: Vec<&str> = environ
         .split(|&b| b == 0)
         .filter_map(|raw| std::str::from_utf8(raw).ok())
