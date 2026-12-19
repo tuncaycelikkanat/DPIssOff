@@ -228,3 +228,73 @@ pub(crate) fn opt_u16_vec(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_err(msg: String) -> CoreError {
+        CoreError::InvalidConfig(msg)
+    }
+
+    #[test]
+    fn sanitize_and_parse_helpers_cover_all_error_branches() {
+        assert_eq!(sanitize_label(""), "<empty>");
+        assert_eq!(sanitize_label("safe_key-1.a"), "safe_key-1.a");
+        assert_eq!(sanitize_label("bad\x1bkey"), "bad?key");
+        assert!(sanitize_label(&"a".repeat(40)).ends_with("..."));
+
+        assert!(parse_toml_value("a = 1", 2, mk_err).is_err());
+        assert!(parse_toml_value("a = \"x\0y\"", 64, mk_err).is_err());
+        assert!(parse_toml_value("=bad", 64, mk_err).is_err());
+
+        let parsed = parse_toml_value(
+            r#"
+flag = "nope"
+u32_bad_type = "x"
+u32_neg = -1
+u16_bad_type = "x"
+u16_big = 70000
+u64_bad_type = "x"
+u64_neg = -1
+str_bad_type = 42
+str_ctrl = "hi\n"
+svec_bad_type = 1
+svec_too_many = ["a", "b", "c"]
+svec_item_type = [1]
+svec_item_ctrl = ["a\tb"]
+uvec_bad_type = 1
+uvec_too_many = [1, 2, 3]
+uvec_item_type = ["a"]
+uvec_item_big = [70000]
+extra = true
+"#,
+            4096,
+            mk_err,
+        );
+        assert!(parsed.is_ok());
+        if let Ok(root) = parsed {
+            if let Some(t) = root.as_table() {
+                assert!(reject_unknown_keys(t, &["flag"], mk_err).is_err());
+                assert!(opt_bool(t, "missing", mk_err).ok() == Some(None));
+                assert!(opt_bool(t, "flag", mk_err).is_err());
+                assert!(opt_u32(t, "u32_bad_type", mk_err).is_err());
+                assert!(opt_u32(t, "u32_neg", mk_err).is_err());
+                assert!(opt_u16(t, "u16_bad_type", mk_err).is_err());
+                assert!(opt_u16(t, "u16_big", mk_err).is_err());
+                assert!(opt_u64(t, "u64_bad_type", mk_err).is_err());
+                assert!(opt_u64(t, "u64_neg", mk_err).is_err());
+                assert!(opt_string(t, "str_bad_type", mk_err).is_err());
+                assert!(opt_string(t, "str_ctrl", mk_err).is_err());
+                assert!(opt_string_vec(t, "svec_bad_type", 2, mk_err).is_err());
+                assert!(opt_string_vec(t, "svec_too_many", 2, mk_err).is_err());
+                assert!(opt_string_vec(t, "svec_item_type", 2, mk_err).is_err());
+                assert!(opt_string_vec(t, "svec_item_ctrl", 2, mk_err).is_err());
+                assert!(opt_u16_vec(t, "uvec_bad_type", 2, mk_err).is_err());
+                assert!(opt_u16_vec(t, "uvec_too_many", 2, mk_err).is_err());
+                assert!(opt_u16_vec(t, "uvec_item_type", 2, mk_err).is_err());
+                assert!(opt_u16_vec(t, "uvec_item_big", 2, mk_err).is_err());
+            }
+        }
+    }
+}
