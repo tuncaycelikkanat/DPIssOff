@@ -550,6 +550,7 @@ fn build_ui(app: &adw::Application) {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("DPIssOff Desktop")
+        .icon_name("io.github.dpissoff.Desktop")
         .default_width(680)
         .default_height(520)
         .content(&toast_overlay)
