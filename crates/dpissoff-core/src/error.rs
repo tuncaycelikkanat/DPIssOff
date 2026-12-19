@@ -121,3 +121,88 @@ impl Error for CoreError {}
 
 /// Convenience result alias for pure core operations.
 pub type CoreResult<T> = Result<T, CoreError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_error_exit_codes_and_display_cover_all_variants() {
+        let cases = [
+            (
+                CoreError::InvalidArgument("bad".to_owned()),
+                ExitCode::UsageError,
+                "invalid argument: bad",
+            ),
+            (
+                CoreError::InvalidConfig("cfg".to_owned()),
+                ExitCode::ConfigError,
+                "invalid configuration: cfg",
+            ),
+            (
+                CoreError::NotImplemented("feat"),
+                ExitCode::RuntimeError,
+                "'feat' is not implemented in this development milestone",
+            ),
+            (
+                CoreError::RootForbidden,
+                ExitCode::RuntimeError,
+                "running dpissoff as root (euid == 0) is forbidden",
+            ),
+            (
+                CoreError::PrivilegeCheckFailed,
+                ExitCode::RuntimeError,
+                "failed to verify effective user id (fail-closed)",
+            ),
+            (
+                CoreError::UnsupportedConfigVersion {
+                    found: 9,
+                    expected: 1,
+                },
+                ExitCode::ConfigError,
+                "unsupported schema version 9 (expected version 1)",
+            ),
+            (
+                CoreError::InvalidProfile("prof".to_owned()),
+                ExitCode::ConfigError,
+                "invalid profile: prof",
+            ),
+            (
+                CoreError::InvalidSessionId("sid".to_owned()),
+                ExitCode::ConfigError,
+                "invalid session id: sid",
+            ),
+            (
+                CoreError::InvalidResourceBudget("mem".to_owned()),
+                ExitCode::ConfigError,
+                "invalid resource budget: mem",
+            ),
+            (
+                CoreError::InvalidMetadata("meta".to_owned()),
+                ExitCode::ConfigError,
+                "invalid session metadata: meta",
+            ),
+            (
+                CoreError::RuntimeDirectory("dir".to_owned()),
+                ExitCode::EnvironmentUnavailable,
+                "runtime directory error: dir",
+            ),
+            (
+                CoreError::FilesystemSecurity("mode".to_owned()),
+                ExitCode::RuntimeError,
+                "filesystem security error: mode",
+            ),
+            (
+                CoreError::SessionAlreadyExists("abcd1234".to_owned()),
+                ExitCode::Conflict,
+                "session already exists: abcd1234",
+            ),
+        ];
+
+        for (err, expected_code, expected_msg) in cases {
+            assert_eq!(err.exit_code(), expected_code);
+            assert_eq!(err.to_string(), expected_msg);
+        }
+        assert_eq!(ExitCode::ReservedHelper.code(), 4);
+    }
+}
