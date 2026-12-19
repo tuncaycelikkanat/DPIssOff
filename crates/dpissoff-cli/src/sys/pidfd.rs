@@ -841,7 +841,23 @@ mod tests {
             &["5"],
             Some("http://127.0.0.1:44475"),
         )?;
-        let environ = std::fs::read(format!("/proc/{}/environ", injected.identity().pid()))?;
+        let pid = injected.identity().pid();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let environ = loop {
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            let raw = std::fs::read(format!("/proc/{pid}/environ"))?;
+            if comm.trim() == "sleep"
+                && raw
+                    .split(|&b| b == 0)
+                    .any(|entry| entry == b"HTTPS_PROXY=http://127.0.0.1:44475")
+            {
+                break raw;
+            }
+            if std::time::Instant::now() >= deadline {
+                break raw;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let entries: Vec<&str> = environ
             .split(|&b| b == 0)
             .filter_map(|raw| std::str::from_utf8(raw).ok())
