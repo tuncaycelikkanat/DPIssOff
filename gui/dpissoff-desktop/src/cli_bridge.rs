@@ -58,6 +58,7 @@ pub struct DesktopAppEntry {
     pub display_name: String,
     pub profile_slug: String,
     pub exec_path: String,
+    pub icon_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +191,7 @@ fn parse_desktop_entry(contents: &str) -> Option<DesktopAppEntry> {
     let mut in_main = false;
     let mut name: Option<String> = None;
     let mut exec_raw: Option<String> = None;
+    let mut icon_name: Option<String> = None;
     let mut no_display = false;
     let mut terminal = false;
     let mut is_application = false;
@@ -210,6 +212,11 @@ fn parse_desktop_entry(contents: &str) -> Option<DesktopAppEntry> {
             name = Some(val.trim().to_owned());
         } else if let Some(val) = line.strip_prefix("Exec=") {
             exec_raw = Some(val.trim().to_owned());
+        } else if let Some(val) = line.strip_prefix("Icon=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                icon_name = Some(trimmed.to_owned());
+            }
         } else if let Some(val) = line.strip_prefix("Type=") {
             is_application = val.trim() == "Application";
         } else if let Some(val) = line.strip_prefix("NoDisplay=") {
@@ -247,6 +254,7 @@ fn parse_desktop_entry(contents: &str) -> Option<DesktopAppEntry> {
         display_name,
         profile_slug,
         exec_path,
+        icon_name,
     })
 }
 
@@ -307,11 +315,12 @@ mod tests {
 
     #[test]
     fn parses_desktop_entry_and_slugifies() {
-        let raw = "[Desktop Entry]\nType=Application\nName=Test App!\nExec=/usr/bin/true %U\nNoDisplay=false\n";
+        let raw = "[Desktop Entry]\nType=Application\nName=Test App!\nExec=/usr/bin/true %U\nIcon=test-app\nNoDisplay=false\n";
         let entry = parse_desktop_entry(raw).expect("valid desktop entry");
         assert_eq!(entry.display_name, "Test App!");
         assert_eq!(entry.profile_slug, "test-app");
         assert_eq!(entry.exec_path, "/usr/bin/true");
+        assert_eq!(entry.icon_name.as_deref(), Some("test-app"));
 
         assert!(parse_desktop_entry("[Desktop Entry]\nType=Application\nName=Hidden\nExec=/usr/bin/true\nNoDisplay=true\n").is_none());
     }
