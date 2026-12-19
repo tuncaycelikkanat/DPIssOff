@@ -1,84 +1,109 @@
 # DPIssOff
 
 > **Mind your own packets.**  
-> *Application-Selective DPI Circumvention for Linux.*
+> *Application-selective, rootless DPI circumvention for Linux.*
 
-> [!IMPORTANT]
-> **Proje Durumu — Proof of Concept Hazırlığı (Architecture V2):** Bu repository şu anda **Architecture V2** tasarım dokümantasyonunu ([docs/](./docs/README.md)) ve tarihsel denetim arşivini ([audit/](./audit/AUDIT_REPORT.md)) içermektedir. **Architecture Freeze henüz tamamlanmamıştır** ve henüz üretim kodu yazılmamıştır.
-
----
-
-## DPIssOff Nedir?
-
-DPIssOff, Arch Linux (`x86_64`, `systemd`, `cgroup v2`) başta olmak üzere Linux sistemler için tasarlanan, **uygulama seçimine dayalı** ve açık kaynaklı bir DPI (Deep Packet Inspection) atlatma aracıdır.
-
-Architecture V2 MVP (`v0.1`) **rootless, daemonsuz ve oturum tabanlı** olarak tasarlanmıştır:
-- **Seçici Başlatma:** Seçilmeyen uygulamaların (Firefox, Steam, sistem servisleri vb.) ağ ayarlarına, DNS'ine veya trafiğine dokunulmaz.
-- **Oturum Başına İzole Proxy:** Her `dpissoff run <application>` çalıştırması kendi sürecinde ephemeral loopback SOCKS5 dinleyicisi (`127.0.0.1:0`, opsiyonel `[::1]:0`) açar, `systemd-run --user --scope --slice=app.slice` içinde uygulamayı başlatır ve oturum bitince kaynaklarını temizler.
-- **Stream Düzeyi Desync:** Yalnızca profilin `domains` listesiyle eşleşen `ClientHello` / HTTP istek çerçevelerine `tlsrec` ve `split` uygular; eşleşmeyen veya bilinmeyen protokolleri değiştirmeden relay eder (fail-open).
-
-### Ne Yapmaz?
-- **VPN veya anonimlik aracı değildir:** IP adresinizi gizlemez, dış sunucuya trafik yönlendirmez.
-- **TLS MITM yapmaz:** Sertifika üretmez/değiştirmez, şifreli içeriği çözmez veya okumaz.
-- **Telemetri içermez:** Parola, token, cookie, mesaj veya trafik verisi toplamaz/göndermez.
-- **MVP'de sistem değişikliği yapmaz:** Kalıcı daemon, privileged helper, `nftables`/firewall kuralı, routing veya sistem DNS değişikliği yoktur.
+> [!NOTE]
+> **Status (`0.1.0-alpha.1` on `main`):** Milestones 1–7 are complete, rootless `netns` lab checks (`TEST-V2-E01`/`E02`/`E04`, shaped `100 Mbit/s` `dpi-sim` baseline) pass, and the mandatory multi-user VM security gate (**`TEST-V2-S02-VM`**) has **`PASS`**ed under QEMU/KVM ([VM_SECURITY_EVIDENCE.md](./docs/VM_SECURITY_EVIDENCE.md)).  
+> **Alpha:** `GO` (`v0.1.0-alpha.1`) · **Production Release (`v0.1.0`):** `NO-GO` (awaits M8 tagged source archive, SHA-256 checksums, and release tarball `PKGBUILD` update).
 
 ---
 
-## Planlanan Mimari Özeti (Architecture V2 MVP)
+## Overview
+
+**DPIssOff** is a Linux-native, **application-selective** DPI (Deep Packet Inspection) circumvention tool built in Rust (targeting Arch Linux `x86_64`, `systemd`, `cgroup v2`).
+
+Under **Architecture V2**, the MVP (`v0.1`) is **rootless, daemonless, and session-scoped**:
+
+- **Application-Selective:** Unselected applications, system services, and system-wide DNS/firewall settings are left untouched.
+- **Per-Session Ephemeral Proxy:** Each `dpissoff run <profile>` session binds an isolated loopback listener (`127.0.0.1:0`) supporting both SOCKS5 and HTTP `CONNECT`, launches the target application via `systemd-run --user`, and cleans up all resources on exit or `stop`.
+- **Stream-Level Desync:** Applies `tlsrec` and `split` segmentation (with lock-free automatic fallback across configured strategies) only to destinations matching the profile's `domains` and `ports` allowlists. Non-matching or unrecognized traffic is relayed untouched (fail-open).
+- **Safe Rust & Strict Boundaries:** `#![forbid(unsafe_code)]` across both `dpissoff-core` (zero I/O) and `dpissoff-cli`, `NETLINK_SOCK_DIAG` peer UID verification (fail-closed), SSRF/DNS-rebinding protection, and bounded resource quotas.
+
+### Non-Goals
+
+- **Not a VPN or anonymity tool:** Does not mask your IP address or route traffic through external servers.
+- **No TLS MITM:** Never generates, installs, or modifies certificates or decrypts TLS payloads.
+- **Zero telemetry:** Collects and transmits nothing; operational logs redact secrets and suppress destination details by default.
+- **No privileged changes in MVP:** No persistent daemon, SUID helpers, `nftables`/firewall rules, or system DNS edits.
+
+---
+
+## Architecture Summary
 
 ```mermaid
 flowchart LR
-    CLI["dpissoff run discord"] -->|"argv + --proxy-server"| SCOPE["systemd --user scope (app.slice)"]
-    SCOPE -->|"Loopback Ephemeral SOCKS5 :0"| PROXY["dpissoff Oturum Proxy (Rootless)"]
-    PROXY -->|"NETLINK_SOCK_DIAG UID + SSRF Filtresi"| CORE["dpissoff-core (Parser + Desync Planı)"]
-    CORE -->|"tlsrec / split veya Fail-Open"| NET["İnternet"]
-    OTHER["Diğer Uygulamalar"] -->|"Doğrudan (Dokunulmaz)"| NET
+    CLI["dpissoff run &lt;profile&gt;"] -->|"argv + --proxy-server"| SCOPE["systemd --user scope/service (app.slice)"]
+    SCOPE -->|"Loopback Ephemeral SOCKS5 / HTTP CONNECT :0"| PROXY["dpissoff Session Proxy (Rootless)"]
+    PROXY -->|"NETLINK_SOCK_DIAG UID + SSRF Filter"| CORE["dpissoff-core (Parsers + Strategy Plan)"]
+    CORE -->|"tlsrec / split or Fail-Open"| NET["Upstream"]
+    OTHER["Other Applications"] -->|"Direct (Untouched)"| NET
 ```
 
-## Planlanan CLI Deneyimi (Örnek)
+---
+
+## Quick Start
+
+### Build & Verify
+
+- **Rust:** Edition `2024`, MSRV **`1.85.0`** ([Cargo.toml](./Cargo.toml), [rust-toolchain.toml](./rust-toolchain.toml))
 
 ```bash
-dpissoff run discord          # Discord'u scope içinde ve oturum SOCKS5 proxy'siyle başlatır
-dpissoff status               # Aktif oturumları listeler (ölü kayıtları budar)
-dpissoff stop discord         # Oturumu ve scope'u düzenli sonlandırır
-dpissoff profile validate discord
-dpissoff doctor --redact      # Salt-okunur ortam tanılaması (maskeli)
+# Quality & security gates
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo +1.85.0 test --workspace --locked
+cargo deny check
+
+# Release build
+cargo build --workspace --release --locked
 ```
 
----
+### CLI Usage
 
-## Bilinen Sınırlamalar (Architecture V2 MVP)
+```bash
+# Check environment readiness (read-only)
+./target/release/dpissoff doctor
 
-- **Launcher-first:** Çalışmakta olan bir uygulamaya sonradan bağlanma (`attach`) desteklenmez; uygulama `dpissoff run` ile başlatılmalıdır.
-- **Proxy Flag Sınırı (`--proxy-server`):** MVP'de yalnızca `--proxy-server` bayrağını onurlandıran Chromium/Electron TCP akışları yakalanır; Node.js çekirdek modülleri, harici updater'lar veya proxy flag'i olmayan uygulamalar (örn. Firefox) kapsam dışındadır.
-- **UDP / Ses ve Görüntü:** MVP yalnızca TCP (`HTTP`/`HTTPS`/`WSS`) akışlarını işler; Discord sesli/görüntülü görüşme ve ekran paylaşımı (UDP) trafiğine dokunulmaz (hedef ağda UDP engelliyse MVP çözemez).
-- **Aynı-UID Güven Sınırı:** `NETLINK_SOCK_DIAG` yalnızca farklı Linux kullanıcılarının (`UID != owner`) erişimini engeller; aynı kullanıcı altındaki başka yerel süreçlere karşı uygulama kimliği doğrulaması sağlamaz.
-- **DNS:** MVP sistem resolver'ını (`getaddrinfo`) kullanır; sistem DNS ayarlarını değiştirmez.
+# Install or create a profile (example: packaging/profiles/discord.toml)
+./target/release/dpissoff profile list
+./target/release/dpissoff profile show discord
+./target/release/dpissoff profile validate discord
 
----
+# Launch an application in a detached session and manage it
+./target/release/dpissoff run discord --detach
+./target/release/dpissoff status
+./target/release/dpissoff stop discord
+```
 
-## Doküman Haritası
-
-Tek aktif mimari kaynağı **[docs/](./docs/README.md)** dizinidir (`Architecture V2`):
-
-- **Giriş & Kapsam:** [docs/README.md](./docs/README.md) · [docs/PROJECT_SPECIFICATION.md](./docs/PROJECT_SPECIFICATION.md) · [docs/MVP_SPECIFICATION.md](./docs/MVP_SPECIFICATION.md) · [docs/OPEN_QUESTIONS.md](./docs/OPEN_QUESTIONS.md)
-- **Mimari & Yapı:** [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) · [docs/REPOSITORY_STRUCTURE.md](./docs/REPOSITORY_STRUCTURE.md) · [docs/AUDIT_REMEDIATION.md](./docs/AUDIT_REMEDIATION.md)
-- **İzolasyon & Uyumluluk:** [docs/APP_ISOLATION.md](./docs/APP_ISOLATION.md) · [docs/DISCORD_COMPATIBILITY.md](./docs/DISCORD_COMPATIBILITY.md)
-- **Güvenlik:** [docs/SECURITY.md](./docs/SECURITY.md) · [docs/THREAT_MODEL.md](./docs/THREAT_MODEL.md)
-- **PoC, Test, Yol Haritası & Freeze:** [docs/POC_PLAN.md](./docs/POC_PLAN.md) · [docs/TEST_STRATEGY.md](./docs/TEST_STRATEGY.md) · [docs/DEVELOPMENT_ROADMAP.md](./docs/DEVELOPMENT_ROADMAP.md) · [docs/TRACEABILITY_MATRIX.md](./docs/TRACEABILITY_MATRIX.md) · [docs/ARCHITECTURE_FREEZE.md](./docs/ARCHITECTURE_FREEZE.md)
-- **Kararlar & Katkı:** [docs/adr/README.md](./docs/adr/README.md) · [AGENTS.md](./AGENTS.md) · [CONTRIBUTING.md](./CONTRIBUTING.md)
-- **Tarihsel Denetim Arşivi (Salt-Okunur):** [audit/AUDIT_REPORT.md](./audit/AUDIT_REPORT.md) *(V1 tasarımı üzerine tarihsel denetimdir; aktif mimari talimatı değildir.)*
+Available subcommands: `run [--detach] [--json]`, `stop [--json]`, `status [--json]`, `doctor [--json] [--redact]`, `config validate`, and `profile {list, show, new, validate, rm}`.
 
 ---
 
-## English Summary
+## Known Limitations (MVP)
 
-**DPIssOff** (*"Mind your own packets"*) is a planned open-source, application-selective DPI circumvention tool for Linux (targeting Arch Linux `x86_64`, `systemd`, `cgroup v2`). Under **Architecture V2**, the MVP (`v0.1`) is designed as a **rootless, daemonless, session-based CLI launcher** with per-session ephemeral loopback SOCKS5 listeners, `NETLINK_SOCK_DIAG` cross-user UID verification, SSRF/DNS-rebinding filtering, and stream-level desync (`tlsrec`, `split`) without TLS MITM, external servers, or telemetry. Currently in the **Proof of Concept preparation phase**; Architecture Freeze is not yet complete and no production code exists yet.
+- **Launcher-first:** Attaching to an already-running process is not supported; launch the target through `dpissoff run`.
+- **Proxy-aware TCP clients:** MVP intercepts TCP flows from applications honoring `--proxy-server` (or opt-in `proxy_env` for `HTTPS_PROXY`/`HTTP_PROXY`). Unproxied subprocesses or non-proxy-aware apps are outside MVP scope.
+- **TCP only:** UDP traffic (such as Discord voice/video/screen share) is not proxied in MVP.
+- **Same-UID trust boundary:** `NETLINK_SOCK_DIAG` blocks connections from other Linux users (`UID != euid`), but does not isolate processes running under the same UID.
 
 ---
 
-## Yasal Uyarı ve Lisans
+## Documentation
 
-- **Yasal Sorumluluk:** Ağ filtreleme atlatma araçlarının kullanımı ve dağıtımı yerel mevzuata tabi olabilir; bu yazılımın kullanımından doğan hukuki sorumluluk tamamen kullanıcıya aittir (`OQ-15`).
-- **Lisans:** Henüz kesinleştirilmedi (`OQ-08` — bkz. [docs/adr/0008-dependency-and-licensing-strategy.md](./docs/adr/0008-dependency-and-licensing-strategy.md)).
+The canonical architecture reference is **[docs/](./docs/README.md)** (`Architecture V2`):
+
+- **Specifications:** [docs/README.md](./docs/README.md) · [docs/PROJECT_SPECIFICATION.md](./docs/PROJECT_SPECIFICATION.md) · [docs/MVP_SPECIFICATION.md](./docs/MVP_SPECIFICATION.md)
+- **Architecture & Layout:** [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) · [docs/REPOSITORY_STRUCTURE.md](./docs/REPOSITORY_STRUCTURE.md) · [docs/adr/README.md](./docs/adr/README.md)
+- **Security & Isolation:** [docs/SECURITY.md](./docs/SECURITY.md) · [docs/THREAT_MODEL.md](./docs/THREAT_MODEL.md) · [docs/APP_ISOLATION.md](./docs/APP_ISOLATION.md)
+- **Testing, Benchmarks & Roadmap:** [docs/TEST_STRATEGY.md](./docs/TEST_STRATEGY.md) · [docs/BENCHMARK_EVIDENCE.md](./docs/BENCHMARK_EVIDENCE.md) · [docs/DEVELOPMENT_ROADMAP.md](./docs/DEVELOPMENT_ROADMAP.md) · [docs/ARCHITECTURE_FREEZE.md](./docs/ARCHITECTURE_FREEZE.md)
+- **Contributing & Rules:** [CONTRIBUTING.md](./CONTRIBUTING.md) · [AGENTS.md](./AGENTS.md)
+- **Historical Audit Archive (Read-Only):** [audit/AUDIT_REPORT.md](./audit/AUDIT_REPORT.md) *(V1 audit archive; not active architecture guidance.)*
+
+---
+
+## Legal & License
+
+- **Responsibility:** Using network filtering circumvention tools may be subject to local regulations; the user assumes all legal responsibility (`OQ-15`).
+- **License:** Dual-licensed under **`MIT OR Apache-2.0`** ([LICENSE-MIT](./LICENSE-MIT), [LICENSE-APACHE](./LICENSE-APACHE)). Contributions are accepted under the same terms unless explicitly stated otherwise ([CONTRIBUTING.md](./CONTRIBUTING.md)).

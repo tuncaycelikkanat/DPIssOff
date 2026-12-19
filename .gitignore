@@ -29,7 +29,7 @@
 config.local.toml
 *.local.toml
 
-# === Kimlik Bilgileri ve Özel Anahtarlar ===
+# === Kimlik Bilgileri, Anahtarlar ve İmzalar ===
 *.pem
 *.key
 *.crt
@@ -37,9 +37,12 @@ config.local.toml
 *.pfx
 *.asc
 *.minisig
-*secrets*
-!docs/SECURITY.md
-!docs/THREAT_MODEL.md
+!SHA256SUMS.asc
+!SHA256SUMS.minisig
+.secrets
+*.secret
+*.secrets.*
+secrets.toml
 
 # === Ağ Yakalamaları (Gerçek trafik asla repoya girmez) ===
 *.pcap
@@ -69,3 +72,8 @@ packaging/arch/src/
 *.src.tar.gz
 /dist/
 /out/
+
+# === Fuzzing Çıktıları ===
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/target/

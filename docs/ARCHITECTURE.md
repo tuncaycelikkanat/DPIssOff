@@ -1,104 +1,104 @@
-# DPIssOff — Sistem Mimarisi ve Performans Modeli (`ARCHITECTURE`)
+# DPIssOff — System Architecture and Performance Model (`ARCHITECTURE`)
 
-Bu belge DPIssOff Architecture V2'nin daemonsuz, rootless, oturum tabanlı sistem mimarisini, V1'den çıkarılan bileşenleri, TCP/TLS katman modelini ve matematiksel kaynak/performans bütçesini tanımlar.
+This document defines the daemonless, rootless, session-based system architecture of DPIssOff Architecture V2, the components removed from V1, the TCP/TLS layer model, and the mathematical resource/performance budget.
 
 ---
 
-## 1. Mimari Genel Bakış (Daemonsuz, Rootless, Oturum Tabanlı)
+## 1. Architectural Overview (Daemonless, Rootless, Session-Based)
 
-DPIssOff V2 MVP (`v0.1`), her çalıştırmada kendi kendini yöneten izole bir oturum modeli kullanır (`ADR-V2-002`):
-- **`dpissoff run <profile>`** komutu kendi sürecinde (`tokio` `current_thread`) profili doğrular, ephemeral loopback SOCKS5 dinleyicisini (`127.0.0.1:0` ve opsiyonel `[::1]:0`) açar, `systemd-run --user --scope --slice=app.slice` içinde uygulamayı başlatır ve `pidfd` + `cgroup.events` üzerinden yaşam döngüsünü izler.
-- Oturum bittiğinde (`SIGTERM`, `SIGINT`, `dpissoff stop` veya uygulama çıkışı) dinleyici, soketler, `systemd` scope'u ve `$XDG_RUNTIME_DIR/dpissoff/sessions/<id>.json` dosyası doğrudan aynı oturum tarafından kapatılıp temizlenir.
+DPIssOff V2 MVP (`v0.1`) uses an isolated, self-managing session model per invocation (`ADR-V2-002`):
+- The **`dpissoff run <profile>`** command validates the profile in its own process (`tokio` `current_thread`), opens an ephemeral loopback SOCKS5 listener (`127.0.0.1:0` and optional `[::1]:0`), starts the application inside `systemd-run --user --scope --slice=app.slice`, and monitors its lifecycle via `pidfd` + `cgroup.events`.
+- When the session ends (`SIGTERM`, `SIGINT`, `dpissoff stop`, or application exit), the listener, sockets, `systemd` scope, and `$XDG_RUNTIME_DIR/dpissoff/sessions/<id>.json` file are closed and cleaned up directly by the same session.
 
 ```mermaid
 flowchart LR
     U["dpissoff run discord"] -->|"argv + --proxy-server"| SD["systemd-run --user --scope (--slice=app.slice)"]
-    SD --> APP["Uygulama Scope (Chromium / Electron)"]
-    APP -->|"Loopback Ephemeral SOCKS5 :0"| PROXY["dpissoff Oturum Proxy (Aynı Süreç)"]
-    PROXY -->|"NETLINK_SOCK_DIAG UID + SSRF Filtresi"| CORE["dpissoff-core (Parser + Strateji Planı)"]
-    CORE -->|"tlsrec / split veya Fail-Open"| UP["Upstream TCP (İnternet)"]
-    OTHER["Diğer Uygulamalar (Firefox, Steam)"] -->|"Doğrudan (Dokunulmaz)"| UP
+    SD --> APP["Application Scope (Chromium / Electron)"]
+    APP -->|"Loopback Ephemeral SOCKS5 :0"| PROXY["dpissoff Session Proxy (Same Process)"]
+    PROXY -->|"NETLINK_SOCK_DIAG UID + SSRF Filter"| CORE["dpissoff-core (Parser + Strategy Plan)"]
+    CORE -->|"tlsrec / split or Fail-Open"| UP["Upstream TCP (Internet)"]
+    OTHER["Other Applications (Firefox, Steam)"] -->|"Direct (Untouched)"| UP
 ```
 
-### V1'den Çıkarılan Bileşenler ve YAGNI Gerekçesi
+### Components Removed from V1 and YAGNI Rationale
 
-| V1 Bileşeni | V2 MVP Durumu | Neden Çıkarıldı? |
+| V1 Component | V2 MVP Status | Why Removed? |
 | :--- | :---: | :--- |
-| **`dpissoffd` (always-on daemon)** | **Çıkarıldı** (Faz 7'ye ertelendi) | Oturum başına süreç modeli aynı işi sıfır idle RSS ve sıfır IPC ile yapar (`ARCH-003`). |
-| **`dpissoff-ipc` (`control.sock`)** | **Çıkarıldı** (Faz 7'ye ertelendi) | CLI ile daemon arası özel JSON framing protokolü gereksiz saldırı ve bakım yüzeyi ekliyordu. |
-| **`sessions.json` crash reconciliation** | **Çıkarıldı** | Yerine basit `$XDG_RUNTIME_DIR/dpissoff/sessions/<id>.json` pid+start-time doğrulaması geldi (`REL-001`). |
-| **Sabit portlar (`47010`/`47011`/`47012`)** | **Çıkarıldı** | Çoklu profil çakışmasına (`ARCH-001`) ve stale port sorununa yol açıyordu; yerine `:0` ephemeral port geldi. |
-| **`dpissoff-helper` & `nftables`** | **Faz 7'ye ertelendi** | MVP rootless ve sıfır firewall değişikliği ile sınırlandırıldı (`REQ-V2-S01`). |
-| **`zbus` (D-Bus crate ağacı)** | **Çıkarıldı** | `systemd-run --user --scope` doğrudan `argv` ile çalıştığı için onlarca D-Bus crate'i gereksizdir. |
+| **`dpissoffd` (always-on daemon)** | **Removed** (Deferred to Phase 7) | Per-session process model achieves the same result with zero idle RSS and zero IPC (`ARCH-003`). |
+| **`dpissoff-ipc` (`control.sock`)** | **Removed** (Deferred to Phase 7) | Custom JSON framing protocol between CLI and daemon added unnecessary attack and maintenance surface. |
+| **`sessions.json` crash reconciliation** | **Removed** | Replaced by simple `$XDG_RUNTIME_DIR/dpissoff/sessions/<id>.json` PID+start-time validation (`REL-001`). |
+| **Fixed ports (`47010`/`47011`/`47012`)** | **Removed** | Caused multi-profile collisions (`ARCH-001`) and stale-port issues; replaced with `:0` ephemeral ports. |
+| **`dpissoff-helper` & `nftables`** | **Deferred to Phase 7** | MVP is strictly bounded to rootless operation and zero firewall changes (`REQ-V2-S01`). |
+| **`zbus` (D-Bus crate tree)** | **Removed** | Dozens of D-Bus crates are unnecessary since `systemd-run --user --scope` runs directly via `argv`. |
 
-*Mühendislik Kanıtı:* Bu sadeleştirme `REQ-V2-F01..F11` gereksinimlerinin tamamını karşılar. Always-on daemon veya helper yalnızca (a) `POC-02` sonrası proxy-flag'siz uygulamaların (`A2` transparent) zorunlu tutulması veya (b) GUI (`DPIssOff Desktop`) eklenmesi gerektiğinde (`Faz 7`) haklı çıkar.
+*Engineering Evidence:* This simplification aligns with the `REQ-V2-F01..F11` design framework and was verified in experiments `POC-03`/`04`/`05`/`13`/`14`/`15` (`13 PASS`, `4 PARTIAL`, `0 FAIL`). An always-on daemon or helper is justified only if (a) post-Milestone 7 live Discord testing (`POC-02`) mandates transparent capture (`A2`) for non-proxy-flag applications, or (b) GUI (`DPIssOff Desktop`) support is added (`Phase 7`).
 
 ---
 
-## 2. Oturum Veri Akışı ve Yürütme Sırası
+## 2. Session Data Flow and Execution Order
 
 ```mermaid
 flowchart TD
-    A["SOCKS5 İsteği (Loopback :0)"] --> B{"NETLINK_SOCK_DIAG: idiag_uid == geteuid()?"}
-    B -->|"Hayır / Hata (Fail-Closed)"| DROP["Bağlantıyı Kapat"]
-    B -->|"Evet"| C{"Port in profile.ports & Hedef IP SSRF Dışı?"}
-    C -->|"Hayır"| REJ["SOCKS5 0x02 Reddi"]
-    C -->|"Evet (ATYP 0x03 ise Tek-Çözümleme + Post-DNS SSRF)"| D["Upstream TCP Connect (10s Timeout)"]
+    A["SOCKS5 Request (Loopback :0)"] --> B{"NETLINK_SOCK_DIAG: idiag_uid == geteuid()?"}
+    B -->|"No / Error (Fail-Closed)"| DROP["Close Connection"]
+    B -->|"Yes"| C{"Port in profile.ports & Target IP Not SSRF?"}
+    C -->|"No"| REJ["SOCKS5 0x02 Rejection"]
+    C -->|"Yes (If ATYP 0x03: Single-Resolution + Post-DNS SSRF)"| D["Upstream TCP Connect (10s Timeout)"]
     D --> E{"tokio::select! (2s Peek Timeout)"}
-    E -->|"Upstream Önce Konuştu (Server-Speaks-First)"| FO["16 KiB Tamponu Drop Et -> Doğrudan Relay"]
-    E -->|"İstemci Verisi Geldi <= 16 KiB"| P["dpissoff-core Parser (SNI / Host)"]
-    P -->|"Parse Hatası / Timeout / Domain Dışı"| FO
-    P -->|"Domain Eşleşti"| DES["Yazma Planı (tlsrec / split)"]
-    DES --> REL["Tampon Drop -> copy_bidirectional (half_close=30s, idle=300s)"]
+    E -->|"Upstream Spoke First (Server-Speaks-First)"| FO["Drop 16 KiB Buffer -> Direct Relay"]
+    E -->|"Client Data Arrived <= 16 KiB"| P["dpissoff-core Parser (SNI / Host)"]
+    P -->|"Parse Error / Timeout / Domain Mismatch"| FO
+    P -->|"Domain Matched"| DES["Write Plan (tlsrec / split)"]
+    DES --> REL["Drop Buffer -> copy_bidirectional (half_close=30s, idle=300s)"]
     FO --> REL
 ```
 
 ---
 
-## 3. TCP Stream ve Protokol Katmanları Ayrımı
+## 3. TCP Stream and Protocol Layer Separation
 
-`AUDIT_REMEDIATION.md` §1.2 gereği DPI bypass davranışını yorumlarken şu 6 kavram birbirinden kesin olarak ayrılır:
+Per `AUDIT_REMEDIATION.md` §1.2, interpreting DPI bypass behavior strictly separates the following 6 concepts:
 
-1. **Application Write Boundaries (`write()`):** Userspace'ten sokete yapılan her `write()` çağrısı yalnızca kernel gönderme tamponuna bayt bırakır; wire üzerinde paket sınırı garanti etmez (`VERIFIED BY SOURCE` — `tcp(7)`).
-2. **TCP Stream Semantics:** TCP mesaj sınırlarını korumayan sürekli bir bayt akışıdır.
-3. **TCP Segment Boundaries (Wire-Level):** Ağ kartından çıkan gerçek IP/TCP paket sınırları `tcp_write_xmit()`, Nagle, tail coalescing, MSS/PMTU ve zamanlamaya bağlıdır (`VERIFIED BY SOURCE`); yalnızca `veth`/`NIC` üzerinde `tcpdump` ile (`POC-17`) gözlemlenebilir.
-4. **TLS Record Boundaries (`RFC 8446` §5.1):** `tlsrec` tekniği, tek bir `ClientHello` el sıkışma mesajını bayt akışı içinde birden fazla `TLSPlaintext` (`0x16`) kaydına böler (`VERIFIED BY SOURCE`). Kernel TCP segmentlerini birleştirse bile TLS record sınırları bayt düzeyinde **deterministik** kalır.
-5. **Receiver Buffering:** Alıcı uygulamanın `recv()` zamanlaması (örn. `EXP-03`'teki gecikmeli okuma) gelen ayrı segmentleri tek userspace okumada birleştirir; bu nedenle alıcı `recv()` çıktısı wire segment sayısını gösteremez.
-6. **Kernel Offload (`TSO`/`GSO`/`GRO`):** Donanım veya kernel offload mekanizmaları küçük yazmaları birleştirebilir veya büyük yazmaları MSS'e bölebilir (`VERIFIED BY SOURCE`).
+1. **Application Write Boundaries (`write()`):** Each `write()` call from userspace to a socket merely places bytes into the kernel send buffer; it does not guarantee packet boundaries on the wire (`VERIFIED BY SOURCE` — `tcp(7)`).
+2. **TCP Stream Semantics:** TCP is a continuous byte stream that does not preserve message boundaries.
+3. **TCP Segment Boundaries (Wire-Level):** Actual IP/TCP packet boundaries leaving the NIC depend on `tcp_write_xmit()`, Nagle, tail coalescing, MSS/PMTU, and timing (`VERIFIED BY SOURCE`); observable only via `tcpdump` on a `veth`/`NIC` (`POC-17`).
+4. **TLS Record Boundaries (`RFC 8446` §5.1):** The `tlsrec` technique splits a single `ClientHello` handshake message into multiple `TLSPlaintext` (`0x16`) records within the byte stream (`VERIFIED BY SOURCE`). Even if the kernel coalesces TCP segments, TLS record boundaries remain **deterministic** at the byte level.
+5. **Receiver Buffering:** The receiving application's `recv()` timing (e.g., delayed reads in `EXP-03`) merges separately arriving segments into a single userspace read; thus receiver `recv()` output cannot indicate wire segment counts.
+6. **Kernel Offload (`TSO`/`GSO`/`GRO`):** Hardware or kernel offload mechanisms may coalesce small writes or segment large writes to MSS (`VERIFIED BY SOURCE`).
 
-**Tasarım Sonucu:** `tlsrec` V2 MVP'nin birincil deterministik tekniğidir; `split` ise `TCP_NODELAY=1` ile tamamlayıcı tekniktir (`POC-17` ile wire davranışı doğrulanacaktır). `TCP_MAXSEG` (`mss`) tüm bağlantı ömründe hız düşürdüğü için `MUST` değil `COULD` olarak tutulur.
+**Design Consequence:** `tlsrec` is the primary deterministic technique of the V2 MVP; `split` with `TCP_NODELAY=1` is a complementary technique (`POC-17` observed 4 synthetic loopback packets in an isolated `netns` + `tcpdump` environment, while real ISP/DPI wire effectiveness has not yet been measured). `TCP_MAXSEG` (`mss`) is kept as `COULD` rather than `MUST` because it degrades throughput for the entire connection lifetime.
 
 ---
 
-## 4. Performans ve Kaynak Bütçesi (Matematiksel Model)
+## 4. Performance and Resource Budget (Mathematical Model)
 
-İlk tasarımdaki `4096` bağlantı hedefi tek bir masaüstü uygulama oturumu için gerçekçi değildir (`PERF-001`). V2, her oturum için gerçek masaüstü ölçeğine göre bütçelenmiştir:
-- **Varsayılan `max_connections`:** $C_{\text{def}} = 256$ (tek bir Discord/Chromium oturumu tipik olarak $10\text{--}60$ eşzamanlı TCP akışı açar `[ASSUMPTION]`).
-- **Sert Üst Sınır:** $C_{\max} = 1024$.
+The initial design's `4096`-connection target is unrealistic for a single desktop application session (`PERF-001`). V2 is budgeted to realistic desktop scale per session:
+- **Default `max_connections`:** $C_{\text{def}} = 256$ (a single Discord/Chromium session typically opens $10\text{--}60$ concurrent TCP streams `[ASSUMPTION]`).
+- **Hard Upper Bound:** $C_{\max} = 1024$.
 
-### 4.1 Matematiksel Bağıntılar
+### 4.1 Mathematical Equations
 
 1. **File Descriptors (FD):**
    $$FD_{\text{total}} = FD_{\text{base}} + 2 \cdot C + FD_{\text{dns}}$$
-   - $FD_{\text{base}} \le 24$ (`stdin/stdout/stderr`, `epoll`, `eventfd`, v4/v6 dinleyiciler, `pidfd`, `cgroup.events`, `NETLINK_SOCK_DIAG` soketi).
-   - Her aktif proxy bağlantısı $2$ FD (istemci soketi + upstream soketi) tüketir.
-   - $FD_{\text{dns}} \le 16$ (eşzamanlı DNS `Semaphore(16)`).
+   - $FD_{\text{base}} \le 24$ (`stdin/stdout/stderr`, `epoll`, `eventfd`, v4/v6 listeners, `pidfd`, `cgroup.events`, `NETLINK_SOCK_DIAG` socket).
+   - Each active proxy connection consumes $2$ FDs (client socket + upstream socket).
+   - $FD_{\text{dns}} \le 16$ (concurrent DNS `Semaphore(16)`).
    - $C = 256 \implies FD_{\text{total}} \le 24 + 512 + 16 = 552$; $C = 1024 \implies FD_{\text{total}} \le 24 + 2048 + 16 = 2088$.
-   - **Başlangıç Koruması:** `dpissoff` açılışta `getrlimit(RLIMIT_NOFILE)` yumuşak limitini okur; etkin tavan $(RLIMIT_{\text{soft}} - 64) / 2$ değerini $max\_connections$ üstüne çıkarmaz (`EMFILE` önlemi).
-2. **Userspace Bellek (RSS) & Handshake Tampon Havuzu:**
+   - **Startup Guard:** At launch, `dpissoff` reads the `getrlimit(RLIMIT_NOFILE)` soft limit; it caps the effective ceiling at $(RLIMIT_{\text{soft}} - 64) / 2$ so it does not exceed `max_connections` (`EMFILE` prevention).
+2. **Userspace Memory (RSS) & Handshake Buffer Pool:**
    $$M_{\text{userspace}} \approx M_{\text{base}} + H_{\max} \cdot B_{\text{peek}} + C \cdot (2 \cdot B_{\text{relay}} + M_{\text{task}})$$
-   - $M_{\text{base}} \approx 8\text{--}15\text{ MiB}$ (Rust + `tokio` `current_thread` tabanı, `[ASSUMPTION]`).
-   - Handshake aşamasındaki $16\text{ KiB}$ (`B_peek`) tamponları ayrı bir `Semaphore(max_handshakes = 64)` ile sınırlandırılır ($64 \times 16\text{ KiB} = 1\text{ MiB}$ tepe) ve handshake biter bitmez **relay başlamadan `drop()` edilir**.
-   - Relay aşamasında `tokio::io::copy_bidirectional` varsayılan $2 \times 8\text{ KiB} = 16\text{ KiB}$ tampon kullanır (`VERIFIED BY SOURCE`) + task/soket state $M_{\text{task}} \approx 4\text{ KiB} \implies \sim 20\text{ KiB}$/bağlantı.
+   - $M_{\text{base}} \approx 8\text{--}15\text{ MiB}$ (Rust + `tokio` `current_thread` baseline, `[ASSUMPTION]`).
+   - Handshake-phase $16\text{ KiB}$ (`B_peek`) buffers are bounded by a separate `Semaphore(max_handshakes = 64)` ($64 \times 16\text{ KiB} = 1\text{ MiB}$ peak) and are **`drop()`ped before relay starts** as soon as the handshake finishes.
+   - During relay, `tokio::io::copy_bidirectional` uses $2 \times 8\text{ KiB} = 16\text{ KiB}$ buffers by default (`VERIFIED BY SOURCE`) + task/socket state $M_{\text{task}} \approx 4\text{ KiB} \implies \sim 20\text{ KiB}$/connection.
    - $C = 256 \implies M_{\text{userspace}} \approx 15 + 1 + (256 \times 20\text{ KiB}) \approx 21\text{ MiB}$.
    - $C = 1024 \implies M_{\text{userspace}} \approx 15 + 1 + (1024 \times 20\text{ KiB}) \approx 36\text{ MiB}$.
 3. **Kernel Socket Buffers & Backpressure:**
-   - Kernel `sk_rmem` / `sk_wmem` tamponları process RSS'inden ayrıdır (`rmem_default`/`tcp_rmem`).
-   - `copy_bidirectional` her akışta tek yönlü okuduğunu karşı tarafa yazmadan sonraki `read()`'i çağırmadığı için yavaş upstream/istemci durumunda TCP penceresi doğal olarak dolar ve kullanıcı alanı tamponu büyümeden **backpressure** uygular (`VERIFIED BY SOURCE`).
-4. **Tokio Runtime & Blocking Thread Havuzu:**
-   - `tokio::runtime::Builder::new_current_thread()` kullanılır (1 async worker thread).
-   - `getaddrinfo` ve `systemd-run` beklemeleri için Tokio'nun varsayılan `512` thread limiti (`VERIFIED BY SOURCE`) açıkça **`.max_blocking_threads(16)`** ile sınırlandırılır; ek olarak DNS çözümlemeleri `Semaphore(16)` arkasındadır.
-5. **Bağlantı Zaman Aşımları (6 Sabit Sınır):**
+   - Kernel `sk_rmem` / `sk_wmem` buffers are separate from process RSS (`rmem_default`/`tcp_rmem`).
+   - Because `copy_bidirectional` does not issue the next `read()` in a given direction until the previously read bytes are written to the peer, a slow upstream/client naturally fills the TCP window and applies **backpressure** without growing userspace buffers (`VERIFIED BY SOURCE`).
+4. **Tokio Runtime & Blocking Thread Pool:**
+   - Uses `tokio::runtime::Builder::new_current_thread()` (1 async worker thread).
+   - Tokio's default `512`-thread limit (`VERIFIED BY SOURCE`) for `getaddrinfo` and `systemd-run` waits is explicitly capped via **`.max_blocking_threads(16)`**; DNS resolutions are additionally gated behind `Semaphore(16)`.
+5. **Connection Timeouts (6 Fixed Bounds):**
    - `socks5_handshake_timeout`: `5 s`
    - `dns_timeout`: `5 s`
    - `upstream_connect_timeout`: `10 s`
@@ -106,16 +106,20 @@ flowchart TD
    - `half_close_timeout`: `30 s`
    - `idle_timeout`: `300 s`
 
-### 4.2 Performans Hedefleri Tablosu
+### 4.2 PoC Benchmark Measurements vs. Production Acceptance Targets
 
-*Uyarı:* Aşağıdaki hedeflerin tamamı **henüz ölçülmemiştir**; hiçbir değer benchmark sonucu olarak sunulmaz.
+> [!IMPORTANT]
+> The PoC measurements below come from a bare Rust/Tokio prototype (`dpissoff-poc-tokio-bench`, `tokio 1.54.1` `current_thread + max_blocking_threads(16)`) (`POC-13`, Run 1 & Run 2). **PoC prototype results do not substitute for full production binary (`dpissoff-cli`) acceptance tests (`TEST-V2-P01..P05`);** the production binary will consume additional FDs (`FD_base`) and memory due to `NETLINK_SOCK_DIAG`, profile loading, `pidfd`/`cgroup.events`, and the parser layer. Peak throughput (`7503 Mbps`) or lowest latency (`0.063 ms`) numbers are not product guarantees.
 
-| Hedef | Hedef Değer | Hesaplama Gerekçesi | Test Ortamı | Ölçüm Yöntemi | Kabul Eşiği | Doğrulama Durumu |
-| :--- | :--- | :--- | :--- | :--- | :--- | :---: |
-| **Idle RAM (oturum boşta)** | `≤ 15 MiB` (`VmRSS`) | `current_thread` Tokio + daemon/zbus/TLS crate yok | `testkit/lab` (yerel host/netns) | `/proc/<pid>/status` `VmRSS` | `≤ 20 MiB` (MVP) | `ASSUMPTION` |
-| **Aktif RAM (256 bağlantı)** | `≤ 25 MiB` (`VmHWM`) | `15 + 1 + 256 × 20 KiB ≈ 21 MiB` | `testkit/lab` mock yük | `/proc/<pid>/status` `VmHWM` | `≤ 35 MiB` | `THEORETICAL` |
-| **Aktif RAM (1024 bağlantı)** | `≤ 45 MiB` (`VmHWM`) | `15 + 1 + 1024 × 20 KiB ≈ 36 MiB` | `testkit/lab` stres testi | `VmHWM` + `/proc/<pid>/fd` | `≤ 64 MiB` ve FD `≤ 2150` | `THEORETICAL` |
-| **CPU (100 Mbit/s TCP relay)** | `≤ %10` (1 çekirdek) | 12.5 MB/s userspace `read/write` kopyası | `testkit/lab` (`veth` + `iperf3`/HTTP) | `perf stat` / `/proc/<pid>/stat` | `≤ %15` (MVP) | `ASSUMPTION` |
-| **Ek bağlantı gecikmesi (p95)** | `≤ 2 ms` (desync hariç) | Loopback accept + `sock_diag` + passthrough | `testkit/lab` | Özel zamanlayıcı istemci (`100` örnek p95) | `≤ 3 ms` | `ASSUMPTION` |
-| **Tek akış throughput oranı** | Baseline'ın `≥ %80`'i | `tlsrec`+`split` yalnız ilk pakette; sonra relay (`mss` kapalı) | `testkit/lab` büyük HTTP transfer | Baseline vs proxy oran medyanı | `≥ %80` | `ASSUMPTION` |
-| **Thread / Blocking tavanı** | `≤ 20` OS thread | 1 runtime + 16 blocking + birkaç sistem thread'i | `testkit/lab` yoğun DNS yükü | `/proc/<pid>/status` `Threads` | Asla `> 24` | `THEORETICAL` |
+1. **Verified Prototype FD Formula:** $FD_{\text{total}} = FD_{\text{base}} + 2 \times \text{concurrent\_connections}$ (`10 + 2×256 = 522` FDs, `10` FDs after cleanup; Run 1 & Run 2). *Note:* In the production binary, `systemd` scope / `pidfd` / `NETLINK_SOCK_DIAG` FDs will be added to $FD_{\text{base}}$.
+2. **Thread-per-Connection Rejection (`rust_std_bench`):** The `std::net` prototype reached only `169` of the `256`-connection target, spawning `508` OS threads and `1018` FDs; the necessity of `Tokio current_thread` is experimentally proven (`OQ-11` → `RESOLVED`).
+
+| Metric | PoC Measurement (Tokio Run 1 / Run 2) | Production Acceptance Target (`TEST-V2-P*`) | Test / Measurement Method | Verification Status |
+| :--- | :---: | :---: | :--- | :---: |
+| **Idle RAM (`VmRSS`)** | `2.83 MiB` / `2.82 MiB` | **`≤ 15 MiB`** (gate: `≤ 20 MiB`) | `/proc/<pid>/status` `VmRSS` | `PARTIALLY VERIFIED` *(PoC passed; awaiting production code)* |
+| **Active RAM (`256` connections)** | `7.18 MiB` / `7.17 MiB` (`256/256`) | **`≤ 25 MiB`** (gate: `≤ 35 MiB`) | `VmHWM` + `/proc/<pid>/fd` (`522` FD PoC) | `PARTIALLY VERIFIED` *(PoC passed; awaiting production code)* |
+| **Active RAM (`1024` connections)** | Not run in PoC (up to `256`) | **`≤ 45 MiB`** (gate: `≤ 64 MiB`, FD `≤ 2150`) | `testkit/lab` stress test | `THEORETICAL` *(Milestone 7 stress test)* |
+| **Startup / Shutdown (median)** | `0.73 / 0.65 ms` (R1) · `0.66 / 0.85 ms` (R2) | `< 50 ms` / `< 1000 ms` | Multi-run median | `PARTIALLY VERIFIED` *(PoC passed)* |
+| **Added connection latency (`p95`)** | `0.063 ms` (R1) · `0.385 ms` (R2) | **`≤ 2 ms`** (gate: `≤ 3 ms`, excluding desync) | Loopback accept + passthrough p95 | `PARTIALLY VERIFIED` *(Variance observed; production adds `sock_diag`)* |
+| **Local 16 MiB throughput / CPU** | `7503.0 Mbps` / `3292.8 Mbps` (`3` / `7` ticks) | **`≥ 80%`** of baseline, **`≤ 10%`** (`≤ 15%`) CPU @100M | `testkit/lab` (`veth` + HTTP/iperf3) | `PARTIALLY VERIFIED` *(Production HTTP/TCP tests in Milestone 7)* |
+| **OS Thread / Blocking Ceiling** | `1` normal / **`17`** peak (`32` blocking tasks) | **`≤ 20` OS threads** (never `> 24`) | `/proc/<pid>/status` `Threads` | `VERIFIED BY EXPERIMENT` *(Prototype `max_blocking_threads(16)`)* |

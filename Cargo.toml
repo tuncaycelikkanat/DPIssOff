@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/dpissoff-core",
+    "crates/dpissoff-cli",
+]
+exclude = [
+    "fuzz",
+    "research",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Application-selective DPI circumvention for Linux"
+publish = false
+
+[workspace.dependencies]
+dpissoff-core = { path = "crates/dpissoff-core" }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "net", "process", "fs"] }
+serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "time", "sync", "io-util"] }
+toml-span = { version = "0.7.2", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

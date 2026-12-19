@@ -1,0 +1,43 @@
+# Maintainer: Tuncay Çelikkanat
+# Alpha Arch Linux packaging recipe for DPIssOff (`0.1.0-alpha.1`; Alpha GO / Release NO-GO).
+# Architecture V2 mandates strictly rootless execution (`euid != 0`), zero automatic
+# systemd service installation/activation, and offline `--frozen` Cargo builds.
+
+pkgname=dpissoff
+pkgver=0.1.0alpha1
+pkgrel=1
+pkgdesc='Rootless, daemonless application-selective DPI circumvention CLI for Linux (alpha)'
+arch=('x86_64')
+url='https://github.com/tuncaycelikkanat/DPIssOff'
+license=('MIT OR Apache-2.0')
+depends=('glibc' 'gcc-libs')
+makedepends=('cargo')
+optdepends=('systemd: user scope isolation for application launcher scopes')
+# Source tarball and SHA-256 checksums will be populated when an official tagged release
+# (`v0.1.0`) is approved. Local development builds default to the workspace parent of `$startdir`.
+source=()
+sha256sums=()
+
+build() {
+    local _srcroot="${DPISSOFF_SRC_DIR:-$startdir/../..}"
+    if [[ ! -f "$_srcroot/Cargo.toml" || ! -f "$_srcroot/Cargo.lock" ]]; then
+        echo "error: DPIssOff Cargo.toml / Cargo.lock not found under '$_srcroot'" >&2
+        return 1
+    fi
+
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo build \
+        --manifest-path "$_srcroot/Cargo.toml" \
+        --package dpissoff-cli \
+        --release \
+        --frozen
+}
+
+package() {
+    local _srcroot="${DPISSOFF_SRC_DIR:-$startdir/../..}"
+    install -Dm755 "$srcdir/target/release/dpissoff" "$pkgdir/usr/bin/dpissoff"
+    install -Dm644 "$_srcroot/LICENSE-MIT" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+    install -Dm644 "$_srcroot/LICENSE-APACHE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+    install -Dm644 "$_srcroot/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 "$_srcroot/packaging/profiles/discord.toml" "$pkgdir/usr/share/doc/$pkgname/examples/discord.toml"
+}

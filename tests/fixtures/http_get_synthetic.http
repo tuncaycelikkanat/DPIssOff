@@ -1,0 +1,5 @@
+GET /api/synthetic HTTP/1.1
+Host: example.com:443
+User-Agent: dpissoff-synthetic-test/0.1
+Accept: application/json
+

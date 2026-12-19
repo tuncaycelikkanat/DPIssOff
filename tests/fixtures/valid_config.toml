@@ -1,0 +1,14 @@
+# Synthetic DPIssOff global configuration fixture for schema & parser tests.
+version = 1
+bind_v4 = "127.0.0.1"
+enable_ipv6 = true
+bind_v6 = "::1"
+max_connections = 256
+socks5_handshake_timeout_ms = 5000
+dns_timeout_ms = 5000
+upstream_connect_timeout_ms = 10000
+initial_peek_timeout_ms = 2000
+half_close_timeout_ms = 30000
+idle_timeout_ms = 300000
+allow_private_destinations = false
+log_level = "info"

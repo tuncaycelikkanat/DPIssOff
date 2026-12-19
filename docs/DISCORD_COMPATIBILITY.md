@@ -1,52 +1,52 @@
-# DPIssOff — Discord Uyumluluk Sözleşmesi (`DISCORD_COMPATIBILITY`)
+# DPIssOff — Discord Compatibility Contract (`DISCORD_COMPATIBILITY`)
 
-Bu belge Discord Linux masaüstü istemcisini birincil kullanım senaryosu olarak değerlendirir; ancak TCP/SOCKS5 desteğini tam Discord uyumluluğuyla eşitlemez ve doğrulanmamış hiçbir özelliği desteklenmiş gibi sunmaz (`COMPAT-002`).
+This document evaluates the Discord Linux desktop client as the primary initial use case, without equating TCP/SOCKS5 support with full Discord compatibility or presenting any unverified feature as supported (`COMPAT-002`).
 
 ---
 
-## 1. İzin Verilen Uyumluluk Statüleri
+## 1. Permitted Compatibility Statuses
 
-| Statü | Anlam |
+| Status | Meaning |
 | :--- | :--- |
-| **`VERIFIED SUPPORTED`** | Yalnızca kontrollü deney/PoC çıktısıyla kanıtlanmış özellikler *(bu aşamada **hiçbir özellik** bu statüde değildir)*. |
-| **`EXPECTED SUPPORTED`** | Chromium/Electron resmi belgelerine dayanarak MVP `--proxy-server` ile çalışması beklenen TCP bileşeni. |
-| **`PARTIALLY SUPPORTED`** | Yalnızca belirli alt bileşeni veya koşulu (ör. ISP UDP engeli yoksa) çalışır; tam garanti verilmez. |
-| **`NOT SUPPORTED`** | Mimari olarak MVP (`v0.1`) tarafından ele alınmaz veya engelli ağda çalışmaz. |
-| **`UNKNOWN`** | Kapalı kaynaklı istemci veya canlı ISP davranışı ölçülmediği için bilinmiyor (`POC-01`, `POC-02`, `POC-09`, `POC-17` bekler). |
+| **`VERIFIED SUPPORTED`** | Behaviors proven solely by controlled experiment/PoC output *(only real `Chromium 158` `--proxy-server=socks5://...` + `ATYP 0x03` delegation over local HTTP was verified in `POC-02`/`09`; the Discord client itself remains **`UNKNOWN`**)*. |
+| **`EXPECTED SUPPORTED`** | TCP component expected to work with MVP `--proxy-server` based on official Chromium/Electron documentation. |
+| **`PARTIALLY SUPPORTED`** | Works only for a specific sub-component or condition (e.g., when ISP UDP blocking is absent); no full guarantee is given. |
+| **`NOT SUPPORTED`** | Architecturally not handled by the MVP (`v0.1`) or does not work on a blocked network. |
+| **`UNKNOWN`** | Unknown because the closed-source client or live ISP behavior has not yet been measured (awaits `POC-01`, `POC-02`, `POC-09`, `POC-17`). |
 
 ---
 
-## 2. Discord'un Üç Farklı Ağ Yığını
+## 2. Discord's Three Distinct Network Stacks
 
-Kapalı kaynaklı Discord Linux masaüstü istemcisi tek bir ağ kütüphanesi kullanmaz:
-1. **Chromium Network Stack (`network.mojom`):** Pencere arayüzü, webview, REST ve WebSocket bağlantılarında kullanılır. `--proxy-server=socks5://...` bayrağını onurlandırır, remote DNS gönderir ve HTTP/3 QUIC'i kapatır (`VERIFIED BY SOURCE` — Chromium `net/docs/proxy.md`).
-2. **Node.js Çekirdek Modülleri (`http`, `https`, `net`) / Harici İkililer:** Electron resmi belgelerine göre Node.js çekirdek ağ modülleri `--proxy-server` flag'ini **kullanmaz** (`VERIFIED BY SOURCE` — Electron `net` docs). Discord'un host/module updater mekanizmasının Electron `net` mi yoksa Node `https` mi kullandığı henüz **`UNKNOWN`**'dır (`POC-02`).
-3. **Native C++ Medya Modülü (Voice / Video):** Sesli görüşme, görüntülü görüşme ve ekran paylaşımı medyası Chromium WebRTC yerine native UDP soketleri (`STUN`/`DTLS-SRTP`/`RTP`) kullanır (`ASSUMPTION`). `--force-webrtc-ip-handling-policy` native modülü zorlamaz; SOCKS5 `CONNECT` UDP taşımaz.
+The closed-source Discord Linux desktop client does not use a single networking library:
+1. **Chromium Network Stack (`network.mojom`):** Used for the window UI, webviews, REST, and WebSocket connections. Honors `--proxy-server=socks5://...`, delegates remote DNS, and disables HTTP/3 QUIC (`VERIFIED BY SOURCE` — Chromium `net/docs/proxy.md`).
+2. **Node.js Core Modules (`http`, `https`, `net`) / External Binaries:** Per official Electron documentation, Node.js core network modules **do not use** the `--proxy-server` flag (`VERIFIED BY SOURCE` — Electron `net` docs). Whether Discord's host/module updater uses Electron `net` or Node `https` is currently **`UNKNOWN`** (`POC-02`).
+3. **Native C++ Media Module (Voice / Video):** Voice calls, video calls, and screen sharing media use native UDP sockets (`STUN`/`DTLS-SRTP`/`RTP`) instead of Chromium WebRTC (`ASSUMPTION`). `--force-webrtc-ip-handling-policy` does not constrain the native module, and SOCKS5 `CONNECT` does not carry UDP.
 
 ---
 
-## 3. Özellik Bazlı Discord Uyumluluk Tablosu (11 Özellik)
+## 3. Feature-by-Feature Discord Compatibility Matrix (11 Features)
 
-| # | Discord Özelliği | Protokol / Beklenen Yığın | MVP V2 Statüsü | Kanıt Statüsü | Sınır ve Not |
+| # | Discord Feature | Protocol / Expected Stack | MVP V2 Status | Evidence Status | Boundary and Note |
 | :-: | :--- | :--- | :---: | :---: | :--- |
-| 1 | **Login** | HTTPS (TLS + Captcha webview, Chromium) | **`EXPECTED SUPPORTED`** | `THEORETICAL` | ISP DNS zehirlemesi yoksa ve `tlsrec`/`split` ISP DPI'ını aşıyorsa (`POC-02`, `POC-17`). |
-| 2 | **REST API** | HTTPS (`discord.com:443`, Chromium) | **`EXPECTED SUPPORTED`** | `THEORETICAL` | `--proxy-server` HTTP/3 QUIC'i devre dışı bırakır (`VERIFIED BY SOURCE`). |
-| 3 | **WebSocket** | WSS (`443`, Chromium) | **`EXPECTED SUPPORTED`** | `THEORETICAL` | Uzun ömürlü bağlantı; `dpissoff` oturumu çökerse kopar (doğal fail-closed). |
-| 4 | **Gateway** | WSS (`gateway.discord.gg:443`, Chromium) | **`EXPECTED SUPPORTED`** | `THEORETICAL` | İlk ClientHello desync sonrası normal relay edilir. |
-| 5 | **Text messaging** | REST + Gateway WSS (TCP 443) | **`EXPECTED SUPPORTED`** | `THEORETICAL` | Stream desync ISP'de yeterliyse çalışır. |
-| 6 | **CDN** | HTTPS (`cdn.discordapp.com`, `media.discordapp.net`) | **`EXPECTED SUPPORTED`** | `THEORETICAL` | `domains` eşleşmesiyle açılır; büyük akışlarda hız oranı `TEST-V2-P03` ile ölçülecektir. |
-| 7 | **File transfers** | HTTPS upload/download (`443`) | **`EXPECTED SUPPORTED`** | `THEORETICAL` | `mss` varsayılan kapalı olduğu için kalıcı throughput düşüşü yoktur (`PROTO-001`). |
-| 8 | **Voice calls** | Voice WS (TCP 443) + UDP (`STUN`/`RTP`/`DTLS-SRTP`) | **`PARTIALLY SUPPORTED`** (engelli ağda **`NOT SUPPORTED`**) | `UNKNOWN` | TCP proxy UDP sesi işlemez. ISP UDP'yi engellemiyorsa çalışır; engelliyorsa MVP çözemez (`COMPAT-002`). |
-| 9 | **Video calls** | UDP (`SRTP`/`RTP`) + kontrol WS | **`PARTIALLY SUPPORTED`** (engelli ağda **`NOT SUPPORTED`**) | `UNKNOWN` | Native medya UDP akışı doğrudan kernelden gider. |
-| 10 | **Screen sharing** | Yüksek bant genişlikli UDP + kontrol WS | **`PARTIALLY SUPPORTED`** (engelli ağda **`NOT SUPPORTED`**) | `UNKNOWN` | Native medya UDP akışı proxy'ye girmez. |
-| 11 | **Updates (Host/Module)** | HTTPS (`discord.com`) | **`UNKNOWN`** | `UNKNOWN` | Electron `net` kullanıyorsa proxy'ye girer; Node `https` kullanıyorsa kaçar (`POC-02`). Arch'ta `SKIP_HOST_UPDATE` da `POC-01`'de kontrol edilir. |
+| 1 | **Login** | HTTPS (TLS + Captcha webview, Chromium) | **`EXPECTED SUPPORTED`** | `THEORETICAL` | Provided there is no ISP DNS poisoning and `tlsrec`/`split` bypasses ISP DPI (`POC-02`, `POC-17`). |
+| 2 | **REST API** | HTTPS (`discord.com:443`, Chromium) | **`EXPECTED SUPPORTED`** | `THEORETICAL` | `--proxy-server` disables HTTP/3 QUIC (`VERIFIED BY SOURCE`). |
+| 3 | **WebSocket** | WSS (`443`, Chromium) | **`EXPECTED SUPPORTED`** | `THEORETICAL` | Long-lived connection; drops if the `dpissoff` session crashes (natural fail-closed). |
+| 4 | **Gateway** | WSS (`gateway.discord.gg:443`, Chromium) | **`EXPECTED SUPPORTED`** | `THEORETICAL` | Relayed normally after initial `ClientHello` desync. |
+| 5 | **Text messaging** | REST + Gateway WSS (TCP 443) | **`EXPECTED SUPPORTED`** | `THEORETICAL` | Works if stream desync is sufficient on the ISP. |
+| 6 | **CDN** | HTTPS (`cdn.discordapp.com`, `media.discordapp.net`) | **`EXPECTED SUPPORTED`** | `THEORETICAL` | Enabled via `domains` match; throughput ratio on large streams will be measured in `TEST-V2-P03`. |
+| 7 | **File transfers** | HTTPS upload/download (`443`) | **`EXPECTED SUPPORTED`** | `THEORETICAL` | No permanent throughput drop because `mss` is disabled by default (`PROTO-001`). |
+| 8 | **Voice calls** | Voice WS (TCP 443) + UDP (`STUN`/`RTP`/`DTLS-SRTP`) | **`PARTIALLY SUPPORTED`** (**`NOT SUPPORTED`** on blocked networks) | `UNKNOWN` | TCP proxy does not process UDP voice. Works if ISP does not block UDP; MVP cannot resolve UDP blocks (`COMPAT-002`). |
+| 9 | **Video calls** | UDP (`SRTP`/`RTP`) + control WS | **`PARTIALLY SUPPORTED`** (**`NOT SUPPORTED`** on blocked networks) | `UNKNOWN` | Native media UDP stream goes directly through the kernel. |
+| 10 | **Screen sharing** | High-bandwidth UDP + control WS | **`PARTIALLY SUPPORTED`** (**`NOT SUPPORTED`** on blocked networks) | `UNKNOWN` | Native media UDP stream does not enter the proxy. |
+| 11 | **Updates (Host/Module)** | HTTPS (`discord.com`) | **`UNKNOWN`** | `UNKNOWN` | Enters proxy if using Electron `net`; leaks if using Node `https` (`POC-02`). `SKIP_HOST_UPDATE` on Arch is also checked in `POC-01`. |
 
-*Ek Not (Arch Paketi & DNS):* `/usr/bin/discord`'un bir shell wrapper olup olmadığı ve `--proxy-server` argümanlarını iç Electron binary'sine iletip iletmediği `POC-01`'de; Electron built-in async DNS (`OQ-12`) davranışı `POC-09`'da test edilecektir (`UNKNOWN`).
+*Live Host Observation Note:* On an Arch Linux host (`0.1.0-dev` on `develop`), launching `/usr/bin/discord` via `dpissoff run discord --detach` with `packaging/profiles/discord.toml` (`strategies = ["tlsrec:sni", "split:sni"]`, `proxy_env = true`, `discord.media` / `*.discord.media`, and Cloudflare TLS ports `[443, 2053, 2083, 2087, 2096, 8443]`) was observed to complete `[GatewaySocket] [READY]`, `Phoenix update: updated`, `BlockedDomainsStore` fetches, and voice control WebSocket connections (observed on ports `2053` and `2087`, reaching `RTC_CONNECTED` on networks where UDP media is not blocked). Voice/video/screen-share UDP itself is **not** proxied by the MVP and remains unsupported on UDP-blocked networks.
 
 ---
 
-## 4. MVP Teslim Kriteri ve Dürüst İletişim Kuralı
+## 4. MVP Delivery Criterion and Honest Communication Rule
 
-1. **MVP Teknik Tesliminden Ayrım:** Discord'un kapalı kaynaklı iç updater veya ISP'nin UDP medya engeli davranışı DPIssOff `v0.1`'in teknik kod tamamlama kapısı **değildir**. MVP'nin kabulü kontrollü rootless `netns` + sentetik Chromium/TCP doğrulamasına dayanır (`TEST_STRATEGY.md`).
-2. **İddia Yasağı:** `POC-02` ve `POC-17` başarıyla kanıtlanmadan `README.md`, release notları veya belgelerde *"Discord tam desteklenir"* veya *"Discord sesli görüşme çalışır"* ifadesi **kesinlikle kullanılmaz**. Kullanıcıya açıkça *"MVP TCP/TLS (sohbet, giriş, REST, Gateway, CDN) odaklıdır; UDP ses/görüntü engellerini ve proxy-flag dışı Node updater trafiğini kapsamaz"* bilgisi verilir.
-3. **UDP / Faz 7 Yönlendirmesi:** Eğer `POC-02`/`POC-17` hedef ortamda UDP ses engeli gösterirse, UDP desteği erken `v0.1` yaması olarak değil Faz 7 (`A3` / `NFQUEUE`) tasarım kararı olarak değerlendirilir.
+1. **Separation from MVP Core Development:** The internal updater or Node.js module behavior of the closed-source Discord client does **not block** Phase 2 Architecture Freeze or Milestone 1–6 core development (`DEFER TO APPLICATION INTEGRATION` → Milestone 7). However, it will be tested in Milestone 7 prior to Release (`v0.1`) and the boundaries in this document refined accordingly.
+2. **Prohibition of Unsubstantiated Claims:** Until Milestone 7 live-application and field observations are complete, statements such as *"Discord is fully supported"*, *"Discord voice calls work"*, or *"Guaranteed to bypass real ISP DPI blocks"* are **strictly prohibited** in `README.md`, release notes, and documentation. Users must be explicitly informed: *"The MVP targets TCP/TLS; it does not cover UDP voice/video or child-process traffic that ignores `--proxy-server`."*
+3. **UDP / Phase 7 Routing:** If `POC-02`/`POC-17` shows UDP voice blocking in the target environment, UDP support will be evaluated as a Phase 7 (`A3` / `NFQUEUE`) design decision rather than an early `v0.1` patch.

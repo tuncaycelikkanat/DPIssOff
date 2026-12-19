@@ -1,0 +1,60 @@
+# Standalone fuzz workspace intentionally isolated from the stable workspace.
+# Run with nightly Rust + `cargo-fuzz` (`cargo +nightly fuzz run config_toml`).
+[package]
+name = "dpissoff-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+dpissoff-core = { path = "../crates/dpissoff-core" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "config_toml"
+path = "fuzz_targets/config_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "profile_toml"
+path = "fuzz_targets/profile_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_metadata_json"
+path = "fuzz_targets/session_metadata_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "socks5_request"
+path = "fuzz_targets/socks5_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls_client_hello"
+path = "fuzz_targets/tls_client_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_request"
+path = "fuzz_targets/http_request.rs"
+test = false
+doc = false
+bench = false

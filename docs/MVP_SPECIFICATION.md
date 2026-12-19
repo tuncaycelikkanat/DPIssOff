@@ -1,61 +1,61 @@
-# DPIssOff — MVP Spesifikasyonu (`v0.1`)
+# DPIssOff — MVP Specification (`v0.1`)
 
-Bu belge `v0.1` MVP sürümünün kullanıcı arayüzü, yapılandırma ve çalışma zamanı sözleşmesini tanımlar. Tüm gereksinim tanımları [PROJECT_SPECIFICATION.md](./PROJECT_SPECIFICATION.md) içindeki `REQ-V2-*` ID'lerine bağlıdır.
-
----
-
-## 1. MVP Hedefi ve Sınırı
-
-Architecture V2 MVP (`v0.1`), **daemonsuz, rootless, oturum tabanlı CLI/launcher + per-session ephemeral SOCKS5 proxy** mimarisini uygular (`ADR-V2-002`):
-- Her `dpissoff run <profile>` komutu kendi sürecinde (veya `--detach` ile arka plan alt sürecinde) izole bir SOCKS5 proxy açar, uygulamayı `systemd-run --user --scope --slice=app.slice` altında başlatır ve uygulamanın ömrünü takip eder.
-- Hiçbir kalıcı arka plan servisi (`dpissoffd`), IPC crate'i (`dpissoff-ipc`), `dpissoff-helper`, `nftables` kuralı veya `root`/`sudo` adımı yoktur (`REQ-V2-S01`).
+This document defines the user interface, configuration, and runtime contract of the `v0.1` MVP release. All requirement definitions map to the `REQ-V2-*` IDs in [PROJECT_SPECIFICATION.md](./PROJECT_SPECIFICATION.md).
 
 ---
 
-## 2. CLI Sözleşmesi (`dpissoff`)
+## 1. MVP Goal and Boundary
 
-| Komut | Statü | Açıklama |
+The Architecture V2 MVP (`v0.1`) implements a **daemonless, rootless, session-based CLI/launcher + per-session ephemeral SOCKS5 proxy** architecture (`ADR-V2-002`):
+- Each `dpissoff run <profile>` command opens an isolated SOCKS5 proxy in its own process (or a background child process with `--detach`), launches the application under `systemd-run --user --scope --slice=app.slice`, and tracks the application's lifecycle.
+- There is no persistent background service (`dpissoffd`), IPC crate (`dpissoff-ipc`), `dpissoff-helper`, `nftables` rule, or `root`/`sudo` step (`REQ-V2-S01`).
+
+---
+
+## 2. CLI Contract (`dpissoff`)
+
+| Command | Status | Description |
 | :--- | :---: | :--- |
-| `dpissoff run <profile> [--detach] [-- <extra_args...>]` | **MUST** (`--detach` **SHOULD**) | Profili doğrular, single-instance çakışmasını kontrol eder, ephemeral SOCKS5 açıp uygulamayı `systemd` user scope içinde başlatır (`REQ-V2-F02`, `REQ-V2-F09`). |
-| `dpissoff stop <profile\|session-id>` | **MUST** | Çalışan oturum sürecine `SIGTERM` iletir (veya kapsamındaki scope'u durdurur), temiz sonlanmayı bekler (`REQ-V2-F10`). |
-| `dpissoff status [--json]` | **MUST** (`--json` **SHOULD**) | `$XDG_RUNTIME_DIR/dpissoff/sessions/*.json` dosyalarını okur, `pidfd`/start-time ile ölü kayıtları budar ve aktif oturumları listeler (`REQ-V2-F10`, `REQ-V2-F11`). |
-| `dpissoff profile list\|show\|new\|validate\|rm <name>` | **MUST** (`edit` **COULD**) | `~/.config/dpissoff/profiles/` altındaki profilleri yönetir ve şema doğrulaması yapar (`REQ-V2-F01`, `REQ-V2-F11`). |
-| `dpissoff doctor [--json] [--redact]` | **MUST** (`--json`/`--redact` **SHOULD**) | Salt-okunur tanı: `euid != 0`, `systemd --user`, `cgroup v2`, `RLIMIT_NOFILE`, `systemd-resolved` uyarısı, config izinleri (`REQ-V2-F11`). |
+| `dpissoff run <profile> [--detach] [-- <extra_args...>]` | **MUST** (`--detach` **SHOULD**) | Validates the profile, checks for single-instance conflicts, opens an ephemeral SOCKS5 listener, and launches the application inside a `systemd` user scope (`REQ-V2-F02`, `REQ-V2-F09`). |
+| `dpissoff stop <profile\|session-id>` | **MUST** | Sends `SIGTERM` to the running session process (or stops its scope) and waits for clean termination (`REQ-V2-F10`). |
+| `dpissoff status [--json]` | **MUST** (`--json` **SHOULD**) | Reads `$XDG_RUNTIME_DIR/dpissoff/sessions/*.json`, prunes dead records via `pidfd`/start-time, and lists active sessions (`REQ-V2-F10`, `REQ-V2-F11`). |
+| `dpissoff profile list\|show\|new\|validate\|rm <name>` | **MUST** (`edit` **COULD**) | Manages profiles under `~/.config/dpissoff/profiles/` and performs schema validation (`REQ-V2-F01`, `REQ-V2-F11`). |
+| `dpissoff doctor [--json] [--redact]` | **MUST** (`--json`/`--redact` **SHOULD**) | Read-only diagnostics: `euid != 0`, `systemd --user`, `cgroup v2`, `RLIMIT_NOFILE`, `systemd-resolved` warning, config permissions (`REQ-V2-F11`). |
 
-### Çıkış Kodları (`REQ-V2-F11`)
-- **`0`:** Başarılı (hedef uygulama normal çıkışla kapandı veya komut tamamlandı).
-- **`1`:** Genel çalışma zamanı hatası (veya `euid == 0` reddi / bind hatası).
-- **`2`:** CLI argüman veya kullanım hatası.
-- **`3`:** `systemd --user` / `systemd-run` veya `cgroup v2` çalışma ortamı erişilemiyor.
-- **`4`:** *Rezerve (Faz 7 privileged helper yok/yetkisiz durumu için).*
-- **`5`:** `config.toml` veya profil TOML doğrulama hatası (eksik ikili, mutlak olmayan `exec`, geçersiz alan).
-- **`6`:** Hedef uygulama zaten DPIssOff scope'u dışında çalışıyor (single-instance çakışması) veya aynı profil için aktif bir DPIssOff oturumu zaten var.
+### Exit Codes (`REQ-V2-F11`)
+- **`0`:** Success (target application exited normally or command completed).
+- **`1`:** General runtime error (or `euid == 0` rejection / bind failure).
+- **`2`:** CLI argument or usage error.
+- **`3`:** `systemd --user` / `systemd-run` or `cgroup v2` runtime environment unavailable.
+- **`4`:** *Reserved (for Phase 7 privileged helper missing/unauthorized state).*
+- **`5`:** `config.toml` or profile TOML validation error (missing binary, non-absolute `exec`, invalid field).
+- **`6`:** Target application is already running outside a DPIssOff scope (single-instance conflict) or an active DPIssOff session already exists for the same profile.
 
 ---
 
-## 3. Yapılandırma, Profil ve Runtime Şemaları
+## 3. Configuration, Profile, and Runtime Schemas
 
-### 3.1 Kullanıcı Yapılandırması (`~/.config/dpissoff/config.toml`)
+### 3.1 User Configuration (`~/.config/dpissoff/config.toml`)
 
-| Alan | Tip | Varsayılan | Zorunlu Doğrulama Kuralı |
+| Field | Type | Default | Mandatory Validation Rule |
 | :--- | :--- | :--- | :--- |
-| `version` | `u32` | `1` | Yalnızca `1` kabul edilir. |
-| `bind_v4` | `Ipv4Addr` | `127.0.0.1` | Yalnızca loopback (`127.0.0.0/8`); `0.0.0.0` reddedilir (`REQ-V2-S02`). |
-| `enable_ipv6` | `bool` | `true` | `true` ise `[::1]:0` ek dinleyici açılır (`REQ-V2-F05`). |
-| `bind_v6` | `Ipv6Addr` | `::1` | Yalnızca `::1`; `::` reddedilir (`REQ-V2-S02`). |
-| `max_connections` | `usize` | `256` | `1..=1024`; başlangıçta `RLIMIT_NOFILE` ile kontrol edilir (`REQ-V2-S06`). |
+| `version` | `u32` | `1` | Only `1` is accepted. |
+| `bind_v4` | `Ipv4Addr` | `127.0.0.1` | Loopback only (`127.0.0.0/8`); `0.0.0.0` is rejected (`REQ-V2-S02`). |
+| `enable_ipv6` | `bool` | `true` | If `true`, opens an additional `[::1]:0` listener (`REQ-V2-F05`). |
+| `bind_v6` | `Ipv6Addr` | `::1` | `::1` only; `::` is rejected (`REQ-V2-S02`). |
+| `max_connections` | `usize` | `256` | `1..=1024`; checked against `RLIMIT_NOFILE` at startup (`REQ-V2-S06`). |
 | `socks5_handshake_timeout_ms` | `u64` | `5000` | `500..=15000`. |
 | `dns_timeout_ms` | `u64` | `5000` | `500..=15000`. |
 | `upstream_connect_timeout_ms` | `u64` | `10000` | `1000..=30000`. |
 | `initial_peek_timeout_ms` | `u64` | `2000` | `200..=10000` (`REQ-V2-F07`). |
 | `half_close_timeout_ms` | `u64` | `30000` | `5000..=120000` (`REQ-V2-F07`). |
-| `idle_timeout_ms` | `u64` | `300000` | `10000..=3600000` (`0` yasak değil ama varsayılan kapalı). |
-| `allow_private_destinations` | `bool` | `false` | `false` varsayılanı tüm özel/loopback hedefleri engeller (`REQ-V2-S03`). |
+| `idle_timeout_ms` | `u64` | `300000` | `10000..=3600000` (`0` is not disallowed but disabled by default). |
+| `allow_private_destinations` | `bool` | `false` | Default `false` blocks all private/loopback destinations (`REQ-V2-S03`). |
 | `log_level` | `String` | `"info"` | `error \| warn \| info \| debug \| trace` (`REQ-V2-S07`). |
 
-*Not:* V1'deki sabit `listen_v4 = 127.0.0.1:47010` / `listen_v6` alanları tamamen kaldırılmıştır; port daima kernel tarafından `:0` ephemeral atanır (`REQ-V2-F03`).
+*Note:* The fixed `listen_v4 = 127.0.0.1:47010` / `listen_v6` fields from V1 have been completely removed; ports are always assigned ephemerally by the kernel via `:0` (`REQ-V2-F03`).
 
-### 3.2 Uygulama Profili (`~/.config/dpissoff/profiles/<name>.toml`)
+### 3.2 Application Profile (`~/.config/dpissoff/profiles/<name>.toml`)
 
 ```toml
 version = 1
@@ -73,59 +73,60 @@ domains = [
 ]
 strategies = ["tlsrec:1+sni", "split:2"]
 ports = [80, 443]
-# Opsiyonel: single-instance tespiti için yardımcı lockfile yolu
+# Optional: helper lockfile path for single-instance detection
 # lockfile = "$XDG_CONFIG_HOME/discord/SingletonLock"
 ```
 
-**Profil Doğrulama Kuralları (`REQ-V2-F01`, `REQ-V2-S05`):**
+**Profile Validation Rules (`REQ-V2-F01`, `REQ-V2-S05`):**
 - `name`: `^[a-z0-9][a-z0-9-]{0,31}$`.
-- `exec`: `/` ile başlayan mutlak yol olmalı, disk üzerinde mevcut ve çalıştırılabilir olmalı; shell metakarakterleri veya boşlukla ayrılmış gömülü argüman kabul edilmez (`args` dizisi ayrıdır).
-- `kind`: MVP'de `"chromium"` (otomatik `--proxy-server` enjeksiyonu yapar) veya `"generic"` (yalnız scope + proxy port bilgisi sunar; kullanıcı özel argümanla kullanabilir).
-- `ports`: Boş olamaz; her port `1..=65535` aralığında olmalıdır (`REQ-V2-S03`).
-- `strategies`: Yalnız MVP'de desteklenen `split:<pos>` (`pos` = `sni`, `sni+N`, `1..=16384`) ve `tlsrec:<pos>` (`1+sni` vb.) kabul edilir; `mss:<n>` opsiyonel `COULD` olarak kabul edilebilir (aktifse performans uyarısı basar); bilinmeyen stratejiler `exit 5` ile reddedilir.
-- Yapılandırma dizini/dosyaları grup veya world-writable (`mode & 0o022 != 0`) ise başlatmada açık güvenlik uyarısı basılır (`REQ-V2-S05`).
+- `exec`: Must be an absolute path starting with `/`, exist on disk, and be executable; shell metacharacters or space-separated embedded arguments are rejected (`args` array is separate).
+- `kind`: In MVP, `"chromium"` (automatically injects `--proxy-server`) or `"generic"` (provides only scope + proxy port info; user can pass custom arguments).
+- `ports`: Cannot be empty; each port must be in `1..=65535` (`REQ-V2-S03`).
+- `strategies`: Only MVP-supported `split:<pos>` (`pos` = `sni`, `sni+N`, `1..=16384`) and `tlsrec:<pos>` (`1+sni`, etc.) are accepted; `mss:<n>` may be accepted as an optional `COULD` (logs a performance warning if enabled); unknown strategies are rejected with `exit 5`.
+- If the configuration directory or files are group- or world-writable (`mode & 0o022 != 0`), an explicit security warning is emitted at startup (`REQ-V2-S05`).
 
-### 3.3 Runtime Oturum Meta Verisi (`$XDG_RUNTIME_DIR/dpissoff/sessions/<session-id>.json`)
+### 3.3 Runtime Session Metadata (`$XDG_RUNTIME_DIR/dpissoff/sessions/<session-id>.json`)
 
-Dizin `0700`, oturum JSON dosyaları `0600` izinle yazılır (`REQ-V2-I02`):
-- Alanlar: `version`, `session_id` (`8hex`), `profile_name`, `dpissoff_pid`, `dpissoff_start_time_ticks`, `scope_unit`, `app_pid`, `app_start_time_ticks`, `listen_v4`, `listen_v6`, `started_at_unix`.
-- `dpissoff status` / `stop` bu dosyaları okur; `/proc/<dpissoff_pid>/stat` start-time değeri uyuşmuyorsa PID yeniden kullanılmış kabul edilip stale JSON silinir (`REQ-V2-F10`, `REQ-V2-I03`).
+Directory is created with `0700` permissions and session JSON files with `0600` (`REQ-V2-I02`):
+- Fields: `version`, `session_id` (`8hex`), `profile_name`, `dpissoff_pid`, `dpissoff_start_time_ticks`, `scope_unit`, `app_pid`, `app_start_time_ticks`, `listen_v4`, `listen_v6`, `started_at_unix`.
+- `dpissoff status` / `stop` reads these files; if the `/proc/<dpissoff_pid>/stat` start-time mismatches, the PID is assumed reused and the stale JSON is deleted (`REQ-V2-F10`, `REQ-V2-I03`).
 
 ---
 
-## 4. SOCKS5 Dinleyicisi ve Desync Executor Davranışı
+## 4. SOCKS5 Listener and Desync Executor Behavior
 
-1. **Bağlantı Kabulü & Peer UID Doğrulaması (`REQ-V2-S02`):**
-   - `accept()` sonrası bağlantının `local_addr` / `peer_addr` 4-tuple'ı alınır.
-   - `NETLINK_SOCK_DIAG` (`SOCK_DIAG_BY_FAMILY`, exact 4-tuple) sorgulanır; netlink başarısızsa `/proc/net/tcp` veya `/proc/net/tcp6` fallback'i okunur.
-   - `idiag_uid == geteuid()` doğrulanamıyorsa (hata dahil) bağlantı **fail-closed** anında kapatılır.
+1. **Connection Acceptance & Peer UID Verification (`REQ-V2-S02`):**
+   - After `accept()`, the connection's `local_addr` / `peer_addr` 4-tuple is retrieved.
+   - `NETLINK_SOCK_DIAG` (`SOCK_DIAG_BY_FAMILY`, exact 4-tuple) is queried; if netlink fails, `/proc/net/tcp` or `/proc/net/tcp6` fallback is read.
+   - If `idiag_uid == geteuid()` cannot be verified (including on error), the connection is closed immediately (**fail-closed**).
 2. **SOCKS5 (`RFC 1928`, `REQ-V2-F03`):**
-   - Yalnız `NO AUTH` (`0x00`) ve `CONNECT` (`0x01`); diğer metotlara `0xFF`, `BIND`/`UDP ASSOCIATE` komutlarına `0x07` dönülür.
-3. **SSRF, Port Politikası ve DNS (`REQ-V2-F08`, `REQ-V2-S03`):**
-   - İstek portu profil `ports` listesinde değilse `0x02` ile reddedilir.
-   - `ATYP 0x01`/`0x04` IP doğrudan kontrol edilir; `ATYP 0x03` domain tek seferde `getaddrinfo` (`Semaphore(16)`) ile çözülüp **çözümlenen IP'ler** kontrol edilir ve bağlanılan IP bir daha çözümlenmez (DNS rebinding koruması).
-   - `::ffff:0:0/96` IPv4-mapped IPv6 adresleri IPv4 olarak açılıp aynı SSRF CIDR filtresinden geçirilir.
-4. **İlk Veri İncelemesi ve Desync (`REQ-V2-F06`, `REQ-V2-F07`):**
-   - Upstream TCP `connect()` kurulduktan sonra `max_handshakes = 64` kotası içinde geçici `16 KiB` tampon ayrılır (`SOCK_NODELAY` `TCP_NODELAY=1` set edilir).
-   - `tokio::select!` ile `initial_peek_timeout` (`2000 ms`) içinde hem istemciden ilk veri hem de upstream'den olası **server-speaks-first** banner'ı beklenir.
-   - Upstream önce konuşursa veya istemci verisi parse edilemezse / timeout dolarsa / domain `domains` listesinde değilse okunan byte'lar değiştirilmeden relay'e geçilir (`fail-open`).
-   - `domains` eşleşirse `dpissoff-core` yazma planı (`tlsrec` / `split`) uygulanır.
-   - Handshake tamamlanır tamamlanmaz `16 KiB` tampon `drop()` edilir; çift yönlü relay `half_close_timeout = 30s` ve `idle_timeout = 300s` ile yürütülür.
+   - Only `NO AUTH` (`0x00`) and `CONNECT` (`0x01`) are supported; other methods receive `0xFF`, and `BIND`/`UDP ASSOCIATE` commands receive `0x07`.
+3. **SSRF, Port Policy, and DNS (`REQ-V2-F08`, `REQ-V2-S03`):**
+   - If the requested port is not in the profile `ports` list, it is rejected with `0x02`.
+   - `ATYP 0x01`/`0x04` IPs are checked directly; `ATYP 0x03` domains are resolved once via `getaddrinfo` (`Semaphore(16)`), the **resolved IPs** are checked, and the connected IP is never re-resolved (DNS rebinding protection).
+   - `::ffff:0:0/96` IPv4-mapped IPv6 addresses are unwrapped to IPv4 and checked against the same SSRF CIDR filter.
+4. **Initial Data Inspection and Desync (`REQ-V2-F06`, `REQ-V2-F07`):**
+   - After upstream TCP `connect()` succeeds, a temporary `16 KiB` buffer is allocated within the `max_handshakes = 64` quota (`TCP_NODELAY=1` is set).
+   - Within `initial_peek_timeout` (`2000 ms`), `tokio::select!` waits simultaneously for initial client data and any **server-speaks-first** banner from upstream.
+   - If upstream speaks first, or client data cannot be parsed / times out / domain is not in `domains`, the read bytes are relayed unmodified (`fail-open`).
+   - If `domains` matches, the `dpissoff-core` write plan (`tlsrec` / `split`) is applied.
+   - Immediately upon handshake completion, the `16 KiB` buffer is `drop()`ped; bidirectional relay runs with `half_close_timeout = 30s` and `idle_timeout = 300s`.
 
 ---
 
-## 5. Loglama ve Gizlilik Politikası (`REQ-V2-S07`)
+## 5. Logging and Privacy Policy (`REQ-V2-S07`)
 
-- **Varsayılan `INFO`:** Yalnızca oturum açılış/kapanış olaylarını, ephemeral portları ve toplam sayaç özetini basar; **hedef domain veya IP basmaz**.
-- **`DEBUG` / `TRACE` Uyarısı:** `DEBUG` etkinleştirildiğinde ekrana hedef SNI/Host ve IP'lerin görülebileceği açık uyarı basılır; hiçbir seviyede parola, token, cookie, HTTP gövdesi, WebSocket mesajı veya ham `ClientHello` dump'ı yazılmaz.
-- **`--redact`:** `$HOME`, `$USER`, `hostname`, özel IP'ler ve profil dışı alan adlarını maskeler.
+- **Default `INFO`:** Logs only session start/stop events, ephemeral ports, and aggregate counter summaries; **does not log target domains or IPs**.
+- **`DEBUG` / `TRACE` Warning:** When `DEBUG` is enabled, an explicit warning is emitted that target SNI/Host and IPs may appear on screen; passwords, tokens, cookies, HTTP bodies, WebSocket messages, or raw `ClientHello` dumps are never logged at any level.
+- **`--redact`:** Masks `$HOME`, `$USER`, `hostname`, private IPs, and non-profile domain names.
 
 ---
 
-## 6. MVP (`v0.1`) Kabul Kapısı (Definition of Done)
+## 6. MVP (`v0.1`) Acceptance Gate (Definition of Done)
 
-MVP (`v0.1`), şu şartların tümü sağlandığında tamamlanmış sayılır (tümü root/VM gerektirmeden çalıştırılabilir):
-1. Faz 1 PoC kapısı (`POC-01`..`POC-17`) ve Faz 2 Architecture Freeze (`G1`–`G6`) geçilmiş olmalıdır.
-2. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` ve `cargo deny check` sıfır hata ile geçmelidir (`REQ-V2-S08`).
-3. [TEST_STRATEGY.md](./TEST_STRATEGY.md) içindeki tüm MVP rootless testleri (`TEST-V2-U01..U06`, `TEST-V2-F01..F04`, `TEST-V2-I01..I08`, `TEST-V2-E01..E06`, `TEST-V2-S01/03..09`, `TEST-V2-R01..R05`, `TEST-V2-P01..P05` + rootless `TEST-V2-S02`) yeşil olmalıdır.
-4. `discord.toml` profili ile Discord uyumluluğu hakkındaki ifadeler [DISCORD_COMPATIBILITY.md](./DISCORD_COMPATIBILITY.md) sınırlarıyla birebir tutarlı olmalıdır (tam destek veya ses desteği iddiası yoktur).
+The MVP (`v0.1`) is considered Release Ready when all of the following conditions are met:
+1. The Phase 1 PoC gate (`13 PASS`, `4 PARTIAL`, `0 FAIL`) is complete; `OQ-08` (`MIT OR Apache-2.0`) is approved and Phase 2 Freeze (`G1`–`G6`) is closed.
+2. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo deny check` pass with zero errors (`REQ-V2-S08`).
+3. All MVP rootless tests in [TEST_STRATEGY.md](./TEST_STRATEGY.md) (`TEST-V2-U01..U06`, `TEST-V2-F01..F04`, `TEST-V2-I01..I08`, `TEST-V2-E01..E06`, `TEST-V2-S01`, `TEST-V2-S03..S09`, `TEST-V2-R01..R05`, `TEST-V2-P01..P05`) are green.
+4. **Pre-Alpha Mandatory Security Gate (`POC-07` / `TEST-V2-S02-VM`):** Cross-UID access denial must be verified in a real multi-user VM environment (`UID 1000 vs UID 1001`, `NETLINK_SOCK_DIAG` fail-closed, `/proc` fallback, and `hidepid=2`). *(Until this test passes, cross-UID protection is not considered verified and no Alpha release will be cut.)*
+5. **Application Integration Verification (Milestone 7):** Deferred `POC-01` (`/usr/bin/discord` wrapper), `POC-02` (Discord Electron/Node/updater/UDP stack), and `POC-09` (real Electron async DNS) checks must be completed; the `discord.toml` profile must strictly align with the boundaries in [DISCORD_COMPATIBILITY.md](./DISCORD_COMPATIBILITY.md) (no claim of full Discord or UDP voice support).

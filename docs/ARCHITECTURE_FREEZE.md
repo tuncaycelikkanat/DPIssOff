@@ -1,64 +1,70 @@
-# DPIssOff — Architecture Freeze Kapıları ve Nihai Karar (`ARCHITECTURE_FREEZE`)
+# DPIssOff — Architecture Freeze Gates, Decisions, and Final Assessment (`ARCHITECTURE_FREEZE`)
 
-> [!CAUTION]
-> **Architecture Freeze Henüz TAMAMLANMAMIŞTIR.**  
-> Faz 1 PoC deneyleri (`POC-01`..`POC-17`) henüz çalıştırılmadığı ve `OQ-08` ürün lisansı seçilmediği için bu doküman yalnızca **Faz 2 Freeze Kapılarını (`G1`–`G6`)** tanımlar; hiçbir mimari karar dondurulmuş gibi sunulmaz.
-
----
-
-## 1. Architecture Freeze Karar Kapıları (`G1`–`G6`)
-
-| Kapı | Kriter | Geçiş Kanıtı (Pass Evidence) | Mevcut Durum | Mevcut Blokajlar |
-| :---: | :--- | :--- | :---: | :--- |
-| **`G1`** | **MVP kapsamı tutarlı** | `PROJECT_SPECIFICATION.md` ↔ `MVP_SPECIFICATION.md` ↔ `DEVELOPMENT_ROADMAP.md` ↔ `TRACEABILITY_MATRIX.md` arasında sahipsiz/çelişkili `MUST` veya `TEST-001` hatası olmaması. | **`PASS`** | Yok (Faz 0'da sağlandı). |
-| **`G2`** | **Güvenlik sınırları açık** | Cross-UID vs same-UID sınırı, SSRF/rebinding, `euid==0`, no-MITM ve `unsafe` kapsamının belgelenmesi ve mutabık kalınması. | **`PASS`** | Yok (Faz 0'da sağlandı; deney kanıtı `G3`'tedir). |
-| **`G3`** | **Kritik mimari varsayımlar doğrulanmış** | `POC-01`..`POC-17` deneylerinin tamamının izole laboratuvarda çalıştırılıp `PASS` kriterlerini geçmesi (veya başarısız olanlar için `ADR-V2-*` revizyonunun yapılması). | **`PENDING POC`** | Tüm `POC-01`..`POC-17` henüz koşulmadı. |
-| **`G4`** | **Kabul kriterleri test edilebilir** | Tüm `MUST` gereksinimlerinin rootless/VM'siz MVP test kapısına bağlı olması (`TEST-V2-*`) ve `userns` CI runner gereksiniminin tanımlanması. | **`PASS`** | Yok (Faz 0'da sağlandı). |
-| **`G5`** | **MVP blokajları çözülmüş** | Tüm MVP-etkili açık soruların (`OQ-02`, `OQ-08`, `OQ-11`, `OQ-12`, `OQ-13`, `OQ-V2-16..18`) kapatılması ve `LICENSE` seçiminin onaylanması. | **`PENDING DECISION / POC`** | `OQ-08` (ürün lisansı kararı) + `POC` bağımlı sorular. |
-| **`G6`** | **Kalan riskler belgelenmiş ve kabul edilmiş** | Aynı-UID loopback sınırı, Node/updater kaçışı, UDP ses/video kapsam dışılığı ve doğal proxy fail-closed davranışının belgelenip kullanıcıya dürüstçe duyurulmasının onaylanması. | **`PASS (Taslak)`** / **`PENDING FREEZE SIGN-OFF`** | Faz 2 sonunda proje sahibinin son onayı (`POC-02` sonrası). |
+> [!IMPORTANT]
+> **Architecture Freeze Status — `GO` (Phase 2 Completed: `OQ-08` `MIT OR Apache-2.0` and `G6` Risk Acceptance Approved; Production Release `NO-GO`).**
+>
+> Real Arch Linux host PoC verifications (`13 PASS`, `4 PARTIAL`, `0 FAIL`, `0 BLOCKED`, `0 NOT RUN`) are complete ([aggregated_poc_status.json](../research/results/aggregated_poc_status.json)), and the project owner has approved the `OQ-08` (`MIT OR Apache-2.0`: [LICENSE-MIT](../LICENSE-MIT), [LICENSE-APACHE](../LICENSE-APACHE)) license decision and `G6` residual risk acceptance. Phase 3 (Milestone 1 — Rust Workspace Foundation) is ready to proceed while strictly preserving the mandatory Alpha/Release `POC-07` (`TEST-V2-S02-VM`) security gate and Milestone 1–8 quality gates.
 
 ---
 
-## 2. Nihai 15 Sorunun Kesin Cevapları (Bölüm 22)
+## 1. Final PoC Evidence Summary and `PARTIAL` PoC Dispositions
 
-1. **V2 hangi mimariyi kullanıyor?**
-   Rootless, daemonsuz, oturum tabanlı, CLI-first & launcher-first mimari: 2 crate (`dpissoff-core` + `dpissoff-cli`), oturum başına ephemeral `:0` loopback SOCKS5 dinleyicisi, `NETLINK_SOCK_DIAG` UID kontrolü + SSRF filtresi ve `systemd-run --user --scope --slice=app.slice`.
-2. **İlk tasarımdan hangi bileşenler çıkarıldı?**
-   Always-on `dpissoffd` daemon'u, `dpissoff-ipc` (`control.sock`), `dpissoff-helper` (`CAP_NET_ADMIN`), `nftables` (`flags owner`), `sessions.json` crash reconciliation, sabit `47010/47011/47012` portları, `dpissoffd.service` user unit'i (`PrivateTmp`), `zbus` ve early `5`-crate bölünmesi.
-3. **Hangi kararlar korundu?**
-   Rust dili (`ADR-V2-001`), `dpissoff-core` içinde `#![forbid(unsafe_code)]` ve I/O yokluğu, launcher-first (`sk_cgrp_data` gerekçesi), `systemd` user scope süreç gruplandırması, stream-level desync önceliği (`tlsrec`/`split`), No-MITM / Zero-Telemetry (`ADR-V2-009`), GUI'nin ertelenmesi ve `cargo-deny` disiplini.
-4. **Hangi denetim bulguları kabul edildi?**
-   Doğrudan kabul (`ACCEPT`): `ARCH-001`, `PERF-001`, `ISO-001`, `REL-001`, `SEC-003`, `ARCH-003`, `PROTO-001`, `TEST-001`, `DOC-001`. Kısmi kabul (`PARTIALLY ACCEPT`): `COMPAT-001`, `SEC-001`, `SEC-002`, `ARCH-002`, `COMPAT-002`.
-5. **Hangi denetim önerileri yetersiz bulundu?**
-   (a) `NETLINK_SOCK_DIAG`'ın uygulama kimliği sanılması veya `EXP-01`'den cross-user/app garantisi çıkarılması; (b) `EXP-03` loopback `recv()` sonucunun wire TCP segment kanıtı gibi ele alınması; (c) `P0`'da saf Rust netlink dayatması (`ARCH-002`/`SEC-002`); (d) MVP'siz `T0.1` UDP engeli varsa erken `NFQUEUE` önerilmesi (`COMPAT-002`); (e) SSRF'te `::ffff:0:0/96` IPv4-mapped IPv6 unwrap ve tek-çözümleme DNS rebinding kuralının eksik kalması.
-6. **MVP hangi özellikleri gerçekten hedefliyor?**
-   Uygulama seçimi ve profil yönetimi, rootless launcher + `--proxy-server` enjeksiyonu, çoklu bağımsız oturum, ephemeral loopback IPv4/IPv6 SOCKS5 `CONNECT`, sistem remote DNS, TLS/HTTP parser, `tlsrec`/`split` desync + server-first `select!` + fail-open, half-close/idle timeout, single-instance tespiti, runtime meta veri temizliği ve rootless `netns` doğrulaması.
-7. **MVP hangi güvenlik garantilerini sağlayabilir?**
-   `euid == 0` reddi; sıfır capability/firewall/DNS müdahalesi; seçilmeyen uygulamaların ağ ayarlarının değiştirilmemesi; cross-user proxy reddi (`NETLINK_SOCK_DIAG` fail-closed + `0700`/`0600`, VM ile doğrulanacak); SSRF/DNS rebinding/port allowlist engellemesi; shell/argüman enjeksiyonu yokluğu; bellek/FD/timeout kotaları; sıfır MITM/telemetri ve gizli veri loglanmaması.
-8. **Hangi garantileri sağlayamaz?**
-   Aynı Linux UID altındaki diğer süreçlerin loopback proxy'ye erişimini engelleme; `--proxy-server`'ı yok sayan alt süreçleri (Node.js core modülleri, harici updater, native UDP) veya `systemd-resolved` DNS'ini yakalama; UDP ses/video/QUIC atlatma; canlı çalışan uygulamaya sonradan `attach`; proxy çökmesinde kesintisiz oturum devamlılığı.
-9. **Hangi açık sorular PoC gerektiriyor?**
-   `POC-01..17` kapsamındaki sorular: `OQ-01` (saha ISP/wire), `OQ-02` (Discord stack), `OQ-11` (`tokio` vs `mio` RSS), `OQ-12` (Electron async DNS), `OQ-13` (Arch `/usr/bin/discord` wrapper), `OQ-V2-16` (multi-UID/`hidepid` `sock_diag`), `OQ-V2-17` (`veth`+`tcpdump` `split` wire segmentleri), `OQ-V2-18` (`cgroup.events` `populated=0`).
-10. **Daemon gerekli mi?**
-    MVP (`v0.1`) için **hayır**. Yalnız ileride GUI/tray veya birden fazla uygulamayı tek kalıcı `helper.sock` oturumu altında toplama ihtiyacı doğarsa (`Faz 7`) anlamlı olur.
-11. **Privileged helper gerekli mi?**
-    MVP (`v0.1`) için **hayır**. Yalnız `POC-02` veya kullanıcı talebi proxy-flag'siz uygulamaların (Firefox, Node updater) transparent yakalanmasını gerektirirse **Faz 7 (`A2`)** kapsamında gerekir.
-12. **UDP desteği hangi sürümde yeniden değerlendirilmeli?**
-    **Faz 7 (`A3` / Future Architecture)** kapsamında — yalnızca `POC-02`/`POC-17` sonrasında stream/TCP-only kapsamının ötesine geçmek için yeterli saha kanıtı ve tek geliştirici kapasitesi varsa.
-13. **Tek geliştirici için mimari sürdürülebilir mi?**
-    **Evet.** Daemon, IPC, privileged helper, `nftables`, GUI ve `NFQUEUE` çıkarıldığı için V2 MVP 2-crate yapısıyla tek geliştirici için net, test edilebilir ve sürdürülebilir ölçektedir.
-14. **Üretim kodundan önce tam olarak ne yapılmalı?**
-    (1) Proje sahibi `OQ-08` lisans kararını (`MIT OR Apache-2.0` veya `GPL-3.0-or-later`) vermeli (`T-V2-0.3`); (2) Faz 1 `POC-01`..`POC-17` izole laboratuvarda çalıştırılıp raporlanmalı (`T-V2-1.1`..`1.4`); (3) Faz 2 Freeze Kapıları (`G1`–`G6`) kapatılmalı (`T-V2-2.2`).
-15. **İlk implementasyon görevi ne olmalı?**
-    Phase 2 Freeze geçildikten hemen sonra **`T-V2-3.1`**: 2-crate Cargo workspace (`dpissoff-core`, `dpissoff-cli`), `rust-toolchain.toml`, `deny.toml`, `LICENSE` ve CI (`fmt`, `clippy`, `cargo deny check`) iskeleti; ardından hemen `T-V2-3.2` (`dpissoff-core` TLS/HTTP parser'ları).
+### 1.1 Distribution Summary (Real Arch Linux Host)
+- **`PASS` (13):** `POC-03`, `POC-04`, `POC-05`, `POC-06`, `POC-08`, `POC-10`, `POC-11`, `POC-12`, `POC-13`, `POC-14`, `POC-15`, `POC-16`, `POC-17`.
+- **`PARTIAL` (4):** `POC-01`, `POC-02`, `POC-07`, `POC-09`.
+- **`FAIL` / `BLOCKED` / `NOT RUN`:** `0` / `0` / `0` *(Runner: `Failed steps: 0`, `Blocked steps: 0`)*.
+- **Scope Honesty Note:** Capturing `4` synthetic loopback packets via `tcpdump` on `userns+netns` (`lo`) under `POC-17` proves only isolated in-lab observability; it is not proof of real physical network behavior, ISP infrastructure, or DPI bypass effectiveness.
+
+### 1.2 Remaining `PARTIAL` PoC Decisions (Disposition Table)
+
+> **Rule:** Deferring an experiment does not mean the corresponding requirement is verified; the 4 PoCs below are never labeled as `PASS`.
+
+| PoC ID | Disposition | Rationale | Risk | Affected Requirement | Target Phase | Mandatory Acceptance Criterion | Release Blocking? |
+| :--- | :---: | :--- | :--- | :--- | :---: | :--- | :---: |
+| **`POC-01`** | **`DEFER TO APPLICATION INTEGRATION`** | `systemd-run --user --scope --slice=app.slice`, shell-less `argv`, `ALL_PROXY` isolation, and single-instance passed; `/usr/bin/discord` was not installed on the host, so the real wrapper script could not be inspected. | The Arch Discord wrapper script could swallow or alter `--proxy-server` or extra arguments. | `REQ-V2-F02`, `REQ-V2-F09` | **Milestone 7** (`T-V2-4.5` / `5.x`) | Inspecting real `/usr/bin/discord` confirms `--proxy-server` pass-through and `canonicalize`/`lockfile` detection work. | **No** (Freeze/Core); **Yes** (Before Release to advertise Discord profile support) |
+| **`POC-02`** | **`DEFER TO APPLICATION INTEGRATION`** | Real `Chromium 158` `--proxy-server=socks5://...` passed on local HTTP; closed-source Discord Node.js/updater and UDP media modules were not tested. | Discord updater or child processes may ignore `--proxy-server` and connect directly. | `REQ-V2-F02`, `REQ-V2-I01` | **Milestone 7** | Observe Chromium vs Node/UDP network stack behavior in an authorized live Discord session and update [DISCORD_COMPATIBILITY.md](./DISCORD_COMPATIBILITY.md). | **No** (Freeze/Core); **Yes** (For `v0.1` Discord documentation accuracy) |
+| **`POC-07`** | **`MANDATORY SECURITY GATE BEFORE ALPHA`** | A same-UID process discovered and connected to the port via `/proc/net/tcp` (`0500`). Real `UID 1001 vs UID 1000`, `/proc` fallback, and `hidepid=2` require a multi-user VM. | Fail-closed rejection of another local user or netlink/proc behavior under `hidepid=2` is not proven in a real VM. | `REQ-V2-S02`, `REQ-V2-I02` | **Milestone 7 (`TEST-V2-S02-VM`)** | Prove 100% fail-closed rejection of `UID 1001` connections and verify `hidepid=2` behavior in an isolated VM. | **Yes — ABSOLUTE BLOCKER for Alpha and Release** |
+| **`POC-09`** | **`DEFER TO APPLICATION INTEGRATION`** | Mock DNS guardrails and real `Chromium 158` `ATYP 0x03` delegation passed; Electron/Discord client's own async DNS (`UDP/53`) behavior was not tested. | Electron's built-in DNS may leak `UDP/53` (`OQ-12`). | `REQ-V2-F08` | **Milestone 7** | `0` local DNS leaks under `tcpdump udp port 53` in real Electron/Discord testing (add `--host-resolver-rules` if needed). | **No** (Freeze/Core); **Yes** (Before `v0.1` Release) |
 
 ---
 
-## 3. Hazırlık Kararları (4 Ayrı Hüküm)
+## 2. Architecture Freeze Gates (`G1`–`G6`)
 
-| Değerlendirme Alanı | Karar | Gerekçe |
+Supported gate statuses: `SATISFIED` · `SATISFIED WITH ACCEPTED LIMITATIONS` · `PARTIALLY SATISFIED` · `NOT SATISFIED` · `BLOCKED`.
+
+| Gate | Original Requirement | Existing Evidence | Missing Evidence | Accepted Limitations | Required Decisions | Current Status |
+| :---: | :--- | :--- | :--- | :--- | :--- | :---: |
+| **`G1`** | MVP scope documents (`PROJECT_SPECIFICATION`, `MVP_SPECIFICATION`, `DEVELOPMENT_ROADMAP`, `TRACEABILITY_MATRIX`) must be consistent and contradiction-free. | Phase 2 cross-consistency update; all 22 `MUST` requirements linked to tasks and tests (`0` orphaned requirements). | None. | Explicit out-of-scope status of Discord/UDP and A2 helper/daemon is documented. | None. | **`SATISFIED`** |
+| **`G2`** | Security boundaries (`cross-UID vs same-UID`, SSRF, `euid=0`, no-MITM, `unsafe`) must be documented and agreed upon. | [SECURITY.md](./SECURITY.md) (10-point MVP Security Contract) and [THREAT_MODEL.md](./THREAT_MODEL.md) (5-attacker-class matrix). | Multi-user VM execution (`G3` / Alpha gate). | Same-UID process isolation is not guaranteed (`OUT OF SCOPE`); PoC ≠ production audit. | None. | **`SATISFIED`** |
+| **`G3`** | `POC-01..17` must be executed and verified (ADR revisions on failure). *(Original "17/17 PASS" expectation recorded with honest dispositions for 4 environment-dependent partial PoCs; criteria were not artificially relaxed.)* | `13 PASS` (`POC-03..06`, `08`, `10..17`), `4 PARTIAL` (`POC-01`, `02`, `07`, `09`), `0 FAIL`, Tokio `1.54.1` Run 1 & Run 2 (`256/256`, `7.17–7.18 MiB`). | Multi-UID VM (`POC-07`), real Discord/Electron (`POC-01`/`02`/`09`), `1024` connections & `veth` `split` full `dpissoff-cli` measurements. | `POC-17` is synthetic `lo` capture only; PoC benchmark ≠ production acceptance threshold. | Confirming `POC-07` as a mandatory pre-Alpha gate (and deferring `01`/`02`/`09` to M7). | **`SATISFIED WITH ACCEPTED LIMITATIONS`** |
+| **`G4`** | All `MUST` requirements must be tied to the rootless MVP test gate + `userns` CI runner requirement; `TEST-V2-E01` must be physically consistent. | [TEST_STRATEGY.md](./TEST_STRATEGY.md) (`TEST-V2-E01` revision record and `TEST-V2-S02-VM` Alpha gate separation). | Production test code (Phase 3+ scope). | On restricted sandbox runners, `netns` runs on a separate `unprivileged_userns_clone=1` CI runner. | None. | **`SATISFIED`** |
+| **`G5`** | All MVP-impacting open questions must be closed and the `LICENSE` choice approved by the project owner. | `OQ-08` (`MIT OR Apache-2.0`), `OQ-09`, `OQ-11`, `OQ-15`, `OQ-V2-18` `RESOLVED`; `LICENSE-MIT` + `LICENSE-APACHE` added; `Cargo.lock` (`tokio 1.54.1`) transitive license compatibility verified. | `OQ-V2-16` (mandatory pre-Alpha multi-UID VM blocker); `OQ-01/02/12/13/17` (M4/M7). | `OQ-02`/`12`/`13` do not block core implementation. | None (`OQ-08` user decision recorded; `OQ-V2-16` is the M7 Alpha gate). | **`SATISFIED WITH ACCEPTED LIMITATIONS`** |
+| **`G6`** | Residual risks (same-UID access, Node/updater escape, UDP out-of-scope, natural fail-closed, PoC ≠ production) must be documented and approved. | [SECURITY.md](./SECURITY.md) §6, [DISCORD_COMPATIBILITY.md](./DISCORD_COMPATIBILITY.md), project owner Phase 2 `G6` risk acceptance (`sign-off`) record. | Mandatory pre-Alpha VM test (`POC-07`) and M7 application checks. | All known MVP limitations accepted by the project owner; missing security tests and Alpha/Release gates were not removed. | None (Approved by project owner). | **`SATISFIED`** |
+
+---
+
+## 3. License Decision (`OQ-08` — `RESOLVED`: `MIT OR Apache-2.0`)
+
+- **Approved License Model:** **`MIT OR Apache-2.0`** *(approved by the user for `OQ-08`; dual-licensed permissive Rust ecosystem standard)*.
+- **Repository and Workspace Contract:**
+  - Official, unmodified [LICENSE-MIT](../LICENSE-MIT) (`Copyright (c) 2026 Tuncay Çelikkanat`) and [LICENSE-APACHE](../LICENSE-APACHE) texts have been created in the repository root (`ADR-V2-008` → **`ACCEPTED`**).
+  - `[workspace.package] license = "MIT OR Apache-2.0"` SPDX expression is defined for the upcoming Cargo workspace.
+  - Unless explicitly stated otherwise, all contributions are recorded in [CONTRIBUTING.md](../CONTRIBUTING.md) §4 as submitted under the same **`MIT OR Apache-2.0`** dual license.
+- **Dependency & Transitive License Analysis (`research/poc/rust_tokio_bench/Cargo.toml` & `Cargo.lock`):**
+  - `tokio 1.54.1` (`MIT`), `bytes 1.12.2` (`MIT`), `libc 0.2.191`, `mio 1.2.5`, `socket2 0.6.5`, `signal-hook-registry 1.4.9`, `errno 0.3.15`, `pin-project-lite 0.2.19`, `proc-macro2 1.0.107`, `quote 1.0.47`, `syn 3.0.10` (`MIT OR Apache-2.0`), `unicode-ident 1.0.27` (`(MIT OR Apache-2.0) AND Unicode-3.0`), and conditional non-target `wasi`/`windows-*` (`MIT`/`Apache-2.0`). Zero `GPL-2.0-only` or copyleft conflicts exist.
+
+---
+
+## 4. Final 3-Tier Readiness Decision
+
+> **Critical Distinction:** All technical prerequisites and the license decision (`OQ-08`) are complete for Core Implementation; Architecture Freeze depended on the final `G6` risk acceptance, whereas Production Release remains subject to separate security and application test gates.
+
+| Assessment Tier | Decision | Rationale and Conditions |
 | :--- | :---: | :--- |
-| **Architecture V2 Readiness** | **`GO`** | Tüm 14 denetim bulgusu ve denetim eleştirisi ele alınmış; gereksinimler, güvenlik sınırları, kaynak bütçesi ve sadeleştirilmiş 2-crate mimari tutarlı hale getirilmiştir. |
-| **PoC Readiness** | **`GO`** | 17 bağımsız, güvenli ve ölçülebilir PoC (`POC-01`..`POC-17`) her kriteriyle tanımlanmıştır; Faz 1'e hemen başlanabilir. |
-| **MVP Implementation Readiness** | **`CONDITIONAL GO`** | Faz 3 üretim kodlamasına ancak **Faz 1 PoC'ları (`POC-01`..`17`), `OQ-08` lisans seçimi ve Faz 2 Freeze (`G1`–`G6`)** tamamlandığında geçilebilir. |
-| **Production Readiness** | **`NO-GO`** | Üretim kodu, PoC verisi, `cargo fuzz`/güvenlik testleri, performans ölçümleri ve çok kullanıcılı VM doğrulaması henüz mevcut değildir. |
+| **1. Architecture Freeze Readiness** | **`GO`** | Technical architecture (`13 PASS`, `4 PARTIAL`, `0 FAIL`), `TEST-V2-E01` revision, 10-point security contract, `ADR-V2-001..009`, `OQ-08` (`MIT OR Apache-2.0`), and **`G6` residual risk acceptance** approved by the project owner. |
+| **2. Core Implementation Readiness** | **`GO`** | `docs/architecture-freeze` merged into `develop`, and **Milestone 1 (`T-V2-3.1`)** is proceeding on **`feature/workspace-foundation`**. |
+| **3. Production Release Readiness** | **`NO-GO`** | Production code is still in its initial stage; release cannot happen until the **mandatory `POC-07` / `TEST-V2-S02-VM` multi-UID + `hidepid=2` security gate**, Milestone 1–8 tests, and Milestone 7 Discord/Electron checks are completed. |
+
+### First Implementation Stage (Post-Approval)
+- **Target Branch:** `feature/workspace-foundation` *(branched from `develop`)*
+- **First Task:** `Milestone 1` (`T-V2-3.1a..d`: `Cargo.toml` `license = "MIT OR Apache-2.0"`, `crates/dpissoff-core`, `crates/dpissoff-cli`, `deny.toml`, `.github/workflows/ci.yml`) — [DEVELOPMENT_ROADMAP.md](./DEVELOPMENT_ROADMAP.md) §3.

@@ -1,85 +1,85 @@
-# AGENTS.md — DPIssOff Yapay Zekâ Geliştirici ve Mühendislik Kuralları
+# AGENTS.md — DPIssOff AI Developer and Engineering Rules
 
-**Amaç:** Bu dosya, DPIssOff deposunu okuyacak, PoC hazırlayacak, kodlayacak veya inceleyecek tüm yapay zekâ ajanları ve geliştiriciler için **bağlayıcı** mimari, güvenlik ve süreç kurallarını içerir.  
-**Aktif Aşama:** Faz 0 → Faz 1 (**Proof of Concept hazırlığı**)
-
----
-
-## 1. Kanonik Kaynak ve Mevcut Proje Durumu (Zorunlu)
-
-1. **Tek aktif mimari kaynağı [`docs/`](./docs/README.md) dizinidir (Architecture V2).**
-2. **[`audit/`](./audit/AUDIT_REPORT.md) tarihsel referanstır (salt-okunur).** Denetim raporlarındaki eski V1 tasarım kararlarını veya önerilerini aktif gereksinim olarak kullanma; `audit/` dosyalarını değiştirme.
-3. **Eski V1 mimari kararlarını geçerli talimat olarak kullanma.** V1 dokümanları aktif repository'den kaldırılmış ve arşivlenmiştir.
-4. **Mevcut aşama Proof of Concept hazırlığıdır ([docs/POC_PLAN.md](./docs/POC_PLAN.md)).**
-5. **Architecture Freeze henüz tamamlanmamıştır ([docs/ARCHITECTURE_FREEZE.md](./docs/ARCHITECTURE_FREEZE.md)).** Kesinleşmemiş (`PROPOSED`) mimari kararları kesinleşmiş gibi sunma.
-6. **Üretim kodlamasına başlanmamalıdır.** Faz 1 (`POC-01`..`POC-17`) ve Faz 2 Architecture Freeze (`G1`–`G6` kapıları + `OQ-08`) tamamlanmadan `Cargo.toml` veya üretim `.rs` kodu yazma.
-7. **MVP (`v0.1`) rootless, daemonless ve application-first olarak tasarlanmıştır** (`dpissoff-core` + `dpissoff-cli`, tek `dpissoff` ikilisi, oturum başına ephemeral loopback SOCKS5).
-8. **Privileged helper, kalıcı daemon (`dpissoffd`), IPC (`dpissoff-ipc`), `nftables`, `Global Mode`, `UDP/NFQUEUE` ve GUI MVP kapsamı dışındadır** (Faz 7'ye ertelenmiştir).
-9. **Deneyler yalnızca kontrollü ve izinli test ortamlarında gerçekleştirilmelidir** (localhost, mock servisler, sentetik trafik, izole `netns` veya VM; proje dışında geçici dizinde).
-10. **Doğrulanmamış teknik varsayımlar doğrulanmış gibi sunulmamalıdır.** Yalnızca [docs/README.md](./docs/README.md#2-kanıt-standardı-zorunlu-etiket-sözlüğü) içindeki 7 standart kanıt etiketini kullan.
+**Purpose:** This file contains **binding** architectural, security, and process rules for all AI agents and developers reading, prototyping, coding, or reviewing the DPIssOff repository.  
+**Active Phase:** Phase 3 — **Core Implementation (`Milestone 1: Rust Workspace Foundation`, `feature/workspace-foundation`; Architecture Freeze `GO`)**
 
 ---
 
-## 2. Önce Okunacak Dokümanlar
+## 1. Canonical Source and Current Project Status (Mandatory)
 
-Herhangi bir göreve başlamadan önce şu sırayla incele:
-1. [docs/README.md](./docs/README.md) — Architecture V2 giriş noktası ve kanıt standardı.
-2. [docs/PROJECT_SPECIFICATION.md](./docs/PROJECT_SPECIFICATION.md) & [docs/MVP_SPECIFICATION.md](./docs/MVP_SPECIFICATION.md) — MVP kapsam sözleşmesi ve kanonik `REQ-V2-*` gereksinimleri.
-3. [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) & [docs/REPOSITORY_STRUCTURE.md](./docs/REPOSITORY_STRUCTURE.md) — Daemonsuz 2-crate mimari ve kaynak modeli.
-4. [docs/SECURITY.md](./docs/SECURITY.md) & [docs/THREAT_MODEL.md](./docs/THREAT_MODEL.md) — Güvenlik sınırları ve SSRF/cross-UID modeli.
-5. [docs/POC_PLAN.md](./docs/POC_PLAN.md) & [docs/ARCHITECTURE_FREEZE.md](./docs/ARCHITECTURE_FREEZE.md) — PoC deneyleri ve Freeze kapıları.
-6. [docs/adr/README.md](./docs/adr/README.md) — V2 ADR kararları (`ADR-V2-001`..`009`).
-
----
-
-## 3. Değişmez Proje İlkeleri (`ADR-V2-009`)
-
-- **Application-first:** Seçilmeyen hiçbir uygulamanın ağ ayarlarına, DNS'ine veya trafiğine müdahale edilmez (`REQ-V2-I01`).
-- **No MITM & Zero Telemetry:** TLS sertifikası üretme/değiştirme, şifreli içerik çözme ve dış sunucuya metrik/telemetri gönderme kesinlikle yasaktır (`REQ-V2-S04`).
-- **Loopback-only & Local-only:** Dinleyiciler yalnızca `127.0.0.1` veya `::1` bağlar (`REQ-V2-S02`). Harici proxy/VPN bağımlılığı eklenmez.
-- **Fail-open parser / Dürüst oturum semantiği (`ADR-V2-007`):** Parser hatası veya peek timeout'ta baytlar değiştirilmeden relay edilir; oturum çökmesi doğal fail-closed olarak açıkça belgelenir.
+1. **The [`docs/`](./docs/README.md) directory is the sole active architectural source (Architecture V2).**
+2. **[`audit/`](./audit/AUDIT_REPORT.md) is a historical reference (read-only).** Do not use legacy V1 design decisions or recommendations from audit reports as active requirements; do not modify `audit/` files.
+3. **Do not use legacy V1 architectural decisions as valid instructions.** V1 documents have been removed from the active repository and archived.
+4. **Phase 1 & 1B PoC validation is complete ([research/POC_SUMMARY.md](./research/POC_SUMMARY.md) — `13 PASS`, `4 PARTIAL`, `0 FAIL`).**
+5. **Architecture Freeze is complete ([docs/ARCHITECTURE_FREEZE.md](./docs/ARCHITECTURE_FREEZE.md) — `GO`; `OQ-08` `MIT OR Apache-2.0` and `G6` risk acceptance approved; Production Release `NO-GO`).**
+6. **Phase 3 production coding follows the phased Milestone 1–8 plan ([docs/DEVELOPMENT_ROADMAP.md](./docs/DEVELOPMENT_ROADMAP.md)).** Each milestone is developed on its own `feature/<name>` branch without exceeding its defined scope or removing mandatory Alpha/Release security gates (`POC-07` / `TEST-V2-S02-VM`).
+7. **MVP (`v0.1`) is designed to be rootless, daemonless, and application-first** (`dpissoff-core` + `dpissoff-cli`, single `dpissoff` binary, per-session ephemeral loopback SOCKS5).
+8. **Privileged helper, persistent daemon (`dpissoffd`), IPC (`dpissoff-ipc`), `nftables`, `Global Mode`, `UDP/NFQUEUE`, and GUI are out of MVP scope** (deferred to Phase 7).
+9. **Experiments must only be run in controlled and authorized test environments** (localhost, mock services, synthetic traffic, isolated `netns`, or VM; in a temporary directory outside the project).
+10. **Unverified technical assumptions must not be presented as verified.** Use only the 7 standard evidence tags defined in [docs/README.md](./docs/README.md#2-evidence-standard-mandatory-label-vocabulary).
 
 ---
 
-## 4. Mimari, Crate ve Güvenlik Kuralları (İhlal Edilemez)
+## 2. Documents to Read First
 
-1. **2-Crate Sınırı ([docs/REPOSITORY_STRUCTURE.md](./docs/REPOSITORY_STRUCTURE.md)):**
-   - `dpissoff-core`: `#![forbid(unsafe_code)]`, sıfır I/O, sıfır `tokio`, sıfır OS çağrısı.
-   - `unsafe` yalnızca `crates/dpissoff-cli/src/sys/` içinde (`NETLINK_SOCK_DIAG`, `pidfd_open`, `setsockopt`, `euid`/`getrlimit`) bulunabilir; her blok hemen üzerinde `// SAFETY: ...` yorumu taşır.
-2. **Root Reddi (`REQ-V2-S01`):** `dpissoff` başlangıçta `euid == 0` kontrolü yapıp hemen çıkmalıdır; MVP'de capability, `sudo`, firewall veya sistem DNS değişikliği yasaktır.
-3. **Shell Yasağı (`REQ-V2-S05`):** `sh -c`, `bash -c` veya shell string birleştirme kesinlikle yasaktır. Alt süreçler yalnızca `argv` dizisiyle ve mutlak yol doğrulanarak (`systemd-run --user --scope --slice=app.slice ... -- <exec>`) çalıştırılır.
-4. **Ortam Değişkeni Sızıntısı Yasağı:** Hedef uygulamaya `ALL_PROXY` / `HTTPS_PROXY` gibi env değişkenleri enjekte etme.
-5. **Yerel Proxy Güvenliği (`REQ-V2-S02`, `REQ-V2-S03`):**
-   - Her bağlantıda `NETLINK_SOCK_DIAG` (`/proc/net/tcp{,6}` fallback) ile `idiag_uid == geteuid()` kontrolü yapılır; lookup başarısızlığında **fail-closed** kapatılır.
-   - SSRF filtresi (loopback, link-local, RFC1918, CGNAT, ULA, `::ffff:0:0/96` unwrap, profil `ports` allowlist) ve tek-çözümlemeli DNS rebinding koruması zorunludur.
-6. **Sınırlı Kaynaklar (`REQ-V2-S06`):** `16 KiB` peek tamponu (relay öncesi `drop()`), `max_connections` (`256`/`1024`), `RLIMIT_NOFILE` kontrolü, `max_blocking_threads(16)`, DNS `Semaphore(16)` ve 6 sabit timeout zorunludur.
-7. **Hassas Veri Loglama Yasağı (`REQ-V2-S07`):** Parola, token, cookie, payload veya ham paket loglama; varsayılan `INFO` loglarında domain/IP basma.
-8. **Kod Kopyalama Yasağı:** GoodbyeDPI, Zapret, ByeDPI veya SpoofDPI kaynak kodları kopyalanıp Rust'a çevrilemez.
+Review in the following order before starting any task:
+1. [docs/README.md](./docs/README.md) — Architecture V2 entry point and evidence standard.
+2. [docs/PROJECT_SPECIFICATION.md](./docs/PROJECT_SPECIFICATION.md) & [docs/MVP_SPECIFICATION.md](./docs/MVP_SPECIFICATION.md) — MVP scope contract and canonical `REQ-V2-*` requirements.
+3. [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) & [docs/REPOSITORY_STRUCTURE.md](./docs/REPOSITORY_STRUCTURE.md) — Daemonless 2-crate architecture and resource model.
+4. [docs/SECURITY.md](./docs/SECURITY.md) & [docs/THREAT_MODEL.md](./docs/THREAT_MODEL.md) — Security boundaries and SSRF/cross-UID model.
+5. [docs/POC_PLAN.md](./docs/POC_PLAN.md) & [docs/ARCHITECTURE_FREEZE.md](./docs/ARCHITECTURE_FREEZE.md) — PoC experiments and Freeze gates.
+6. [docs/adr/README.md](./docs/adr/README.md) — V2 ADR decisions (`ADR-V2-001`..`009`).
 
 ---
 
-## 5. Kod Kalitesi, Bağımlılık ve Doğrulama Kuralları (Faz 3+ Kodlama Başladığında)
+## 3. Immutable Project Principles (`ADR-V2-009`)
 
-- **Biçim ve Lint:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` ve `cargo deny check` hatasız geçmelidir.
-- **Panic / `unwrap` Yasağı:** Üretim kodunda `.unwrap()` ve `.expect()` kullanılmaz (yalnız testlerde izin verilir).
-- **Yasaklı MVP Bağımlılıkları:** MVP ikililerinde `rustls`, `openssl`, `native-tls`, `zbus`, `libnftables` bulunmaz.
-- **Test Kapısı ([docs/TEST_STRATEGY.md](./docs/TEST_STRATEGY.md)):** MVP kabul kapısı tamamen rootless (`cargo test` + `cargo fuzz` + rootless `netns` lab) çalışmalıdır. Gerçek kullanıcı `pcap` dosyaları `tests/fixtures/` içine asla eklenmez.
-
----
-
-## 6. Git Çalışma Kuralları (Zorunlu)
-
-- **Branch Stratejisi (Hafifletilmiş Git Flow):** Kalıcı branch'ler `main` (kararlı sürümler) ve `develop` (aktif entegrasyon). Geçici branch'ler yalnız `research/<topic>`, `feature/<name>`, `fix/<name>`, `refactor/<component>`, `docs/<topic>`, `release/<version>`, `hotfix/<name>` biçiminde açılır; geliştirme branch'leri `develop` üzerinden açılıp `develop`'a birleştirilir.
-- **Commit Standardı:** Conventional Commits 1.0.0 (`feat`, `fix`, `docs`, `refactor`, `test`, `perf`, `build`, `ci`, `chore`, `revert`), İngilizce ve imperative mood; her commit tek mantıksal atomik değişikliktir.
-- **Merge ve İnceleme:** `develop`/`main` birleştirmeleri öncesi diff incelemesi ve ilgili test kapısı (`fmt`, `clippy`, `test`, `cargo deny check`) zorunludur. `release/*` ve `hotfix/*` değişiklikleri hem `main` hem `develop` üzerinde korunur.
-- **Sürümleme ve Etiketler:** Semantic Versioning (`v0.1.0` vb.); ilk sürüm yayımlanmadan sürüm etiketi oluşturulmaz.
-- **Gizlilik ve Geçmiş Koruması:** Commit öncesi staged diff'te gizli anahtar, token, `.env` veya `pcap` olmadığı doğrulanır. `main` ve `develop` üzerinde `--force` push ve ortak geçmişi yeniden yazma yasaktır.
+- **Application-first:** Network settings, DNS, or traffic of unselected applications are never modified (`REQ-V2-I01`).
+- **No MITM & Zero Telemetry:** Generating/modifying TLS certificates, decrypting encrypted content, or sending metrics/telemetry to external servers is strictly prohibited (`REQ-V2-S04`).
+- **Loopback-only & Local-only:** Listeners bind only to `127.0.0.1` or `::1` (`REQ-V2-S02`). No external proxy/VPN dependencies are added.
+- **Fail-open parser / Honest session semantics (`ADR-V2-007`):** On parser error or peek timeout, bytes are relayed unmodified; session crash is explicitly documented as natural fail-closed behavior.
 
 ---
 
-## 7. Yapılmaması Gerekenler (Ajan Kısıtları)
+## 4. Architecture, Crate, and Security Rules (Non-Negotiable)
 
-- Faz 1 PoC'ları ve Faz 2 Architecture Freeze tamamlanmadan üretim kodu yazma.
-- Geliştirme ortamında geliştiricinin izni olmadan `sudo` çalıştırma, sistem firewall kurallarını değiştirme, `/etc/` altına yazma veya kalıcı servis etkinleştirme.
-- MVP (`v0.1`) tamamlanmadan Faz 7 (`dpissoff-helper`, `dpissoffd`, `nftables`, `Global Mode`, GUI, `eBPF`, `NFQUEUE`) kodu yazma.
-- `audit/` altındaki tarihsel denetim dosyalarını değiştirme.
+1. **2-Crate Boundary ([docs/REPOSITORY_STRUCTURE.md](./docs/REPOSITORY_STRUCTURE.md)):**
+   - `#![forbid(unsafe_code)]` is preserved on both `dpissoff-core` and `dpissoff-cli` (`dpissoff-core` contains zero I/O, zero `tokio`, and zero OS calls).
+   - Linux syscall adapters under `crates/dpissoff-cli/src/sys/` (`NETLINK_SOCK_DIAG`, `pidfd_open`, `getrlimit`, optional `setsockopt`) prefer `rustix`'s safe Rust APIs to eliminate direct `unsafe` need in project code; this approach does not guarantee that dependencies themselves contain no `unsafe`. If `rustix` proves incompatible with MSRV (`1.85.0`) or `deny.toml`, do not automatically fall back to `libc` / `unsafe` (requires an explicit re-decision); full MSRV and `Cargo.lock` compatibility will be verified when adding M3 Part 2 dependencies.
+2. **Root Rejection (`REQ-V2-S01`):** `dpissoff` must check `euid == 0` at startup and exit immediately; capabilities, `sudo`, firewall, or system DNS changes are prohibited in MVP.
+3. **Shell Prohibition (`REQ-V2-S05`):** `sh -c`, `bash -c`, or shell string concatenation is strictly prohibited. Subprocesses are launched only via an `argv` array with verified absolute paths (`systemd-run --user --scope --slice=app.slice ... -- <exec>`).
+4. **Environment Variable Leak Prohibition:** Do not inject environment variables such as `ALL_PROXY` / `HTTPS_PROXY` into the target application.
+5. **Local Proxy Security (`REQ-V2-S02`, `REQ-V2-S03`):**
+   - On every connection, `idiag_uid == geteuid()` is verified via `NETLINK_SOCK_DIAG` (`/proc/net/tcp{,6}` fallback); on lookup failure, close **fail-closed**.
+   - SSRF filter (loopback, link-local, RFC1918, CGNAT, ULA, `::ffff:0:0/96` unwrap, profile `ports` allowlist) and single-resolution DNS rebinding protection are mandatory.
+6. **Bounded Resources (`REQ-V2-S06`):** `16 KiB` peek buffer (`drop()` before relay), `max_connections` (`256`/`1024`), `RLIMIT_NOFILE` check, `max_blocking_threads(16)`, DNS `Semaphore(16)`, and 6 fixed timeouts are mandatory.
+7. **Sensitive Data Logging Prohibition (`REQ-V2-S07`):** Do not log passwords, tokens, cookies, payloads, or raw packets; do not print domains/IPs in default `INFO` logs.
+8. **Code Copying Prohibition:** Source code from GoodbyeDPI, Zapret, ByeDPI, or SpoofDPI may not be copied and translated to Rust.
+
+---
+
+## 5. Code Quality, Dependency, and Verification Rules (Once Phase 3+ Coding Begins)
+
+- **Formatting and Lint:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo deny check` must pass without error.
+- **Panic / `unwrap` Prohibition:** `.unwrap()` and `.expect()` are prohibited in production code (allowed only in tests).
+- **Prohibited MVP Dependencies:** MVP binaries must not include `rustls`, `openssl`, `native-tls`, `zbus`, or `libnftables`.
+- **Test Gate ([docs/TEST_STRATEGY.md](./docs/TEST_STRATEGY.md)):** The MVP acceptance gate must run completely rootless (`cargo test` + `cargo fuzz` + rootless `netns` lab). Real user `pcap` files must never be added to `tests/fixtures/`.
+
+---
+
+## 6. Git Workflow Rules (Mandatory)
+
+- **Branch Strategy (Lightweight Git Flow):** Permanent branches are `main` (stable releases) and `develop` (active integration). Temporary branches are created only as `research/<topic>`, `feature/<name>`, `fix/<name>`, `refactor/<component>`, `docs/<topic>`, `release/<version>`, or `hotfix/<name>`; development branches are branched from `develop` and merged back into `develop`.
+- **Commit Standard:** Conventional Commits 1.0.0 (`feat`, `fix`, `docs`, `refactor`, `test`, `perf`, `build`, `ci`, `chore`, `revert`), in English and imperative mood; each commit is a single logical atomic change.
+- **Merge and Review:** Diff review and the relevant test gate (`fmt`, `clippy`, `test`, `cargo deny check`) are mandatory before merging to `develop`/`main`. `release/*` and `hotfix/*` changes are preserved on both `main` and `develop`.
+- **Versioning and Tags:** Semantic Versioning (`v0.1.0`, etc.); do not create version tags before the first release is published.
+- **Privacy and History Protection:** Verify before committing that the staged diff contains no secrets, tokens, `.env`, or `pcap` files. `--force` push and rewriting shared history on `main` and `develop` are prohibited.
+
+---
+
+## 7. Prohibited Actions (Agent Restrictions)
+
+- Do not write out-of-scope production code before Phase 2 Architecture Freeze is complete and the relevant milestone is approved.
+- Do not run `sudo`, modify system firewall rules, write under `/etc/`, or enable persistent services in the development environment without developer permission.
+- Do not write Phase 7 code (`dpissoff-helper`, `dpissoffd`, `nftables`, `Global Mode`, GUI, `eBPF`, `NFQUEUE`) before MVP (`v0.1`) is complete.
+- Do not modify historical audit files under `audit/`.
