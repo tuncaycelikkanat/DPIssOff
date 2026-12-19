@@ -1,0 +1,40 @@
+# Maintainer: Tuncay Çelikkanat
+# Arch Linux packaging recipe for DPIssOff Desktop (GTK4 + libadwaita GUI).
+# Strictly rootless (`ADR-V2-010`); invokes `/usr/bin/dpissoff` with `--json`.
+
+pkgname=dpissoff-desktop
+pkgver=0.1.0alpha2
+pkgrel=1
+pkgdesc='GTK4 + libadwaita desktop launcher for DPIssOff (alpha)'
+arch=('x86_64')
+url='https://github.com/tuncaycelikkanat/DPIssOff'
+license=('MIT OR Apache-2.0')
+depends=('dpissoff' 'gtk4' 'libadwaita')
+makedepends=('cargo' 'pkgconf')
+source=()
+sha256sums=()
+
+build() {
+    local _srcroot="${DPISSOFF_SRC_DIR:-$startdir/../../..}"
+    if [[ ! -f "$_srcroot/gui/dpissoff-desktop/Cargo.toml" ]]; then
+        echo "error: DPIssOff GUI Cargo.toml not found under '$_srcroot/gui/dpissoff-desktop'" >&2
+        return 1
+    fi
+
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo build \
+        --manifest-path "$_srcroot/gui/dpissoff-desktop/Cargo.toml" \
+        --release \
+        --frozen
+}
+
+package() {
+    local _srcroot="${DPISSOFF_SRC_DIR:-$startdir/../../..}"
+    install -Dm755 "$srcdir/target/release/dpissoff-desktop" "$pkgdir/usr/bin/dpissoff-desktop"
+    install -Dm644 "$_srcroot/packaging/desktop/io.github.dpissoff.Desktop.desktop" \
+        "$pkgdir/usr/share/applications/io.github.dpissoff.Desktop.desktop"
+    install -Dm644 "$_srcroot/packaging/desktop/io.github.dpissoff.Desktop.svg" \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.dpissoff.Desktop.svg"
+    install -Dm644 "$_srcroot/LICENSE-MIT" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+    install -Dm644 "$_srcroot/LICENSE-APACHE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+}

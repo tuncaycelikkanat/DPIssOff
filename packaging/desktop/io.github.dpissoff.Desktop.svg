@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="DPIssOff" fill="none">
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="#0E131F"/>
+  <!-- 4 Lower Network Bars -->
+  <rect x="20" y="76" width="12" height="32" rx="4" fill="#334155"/>
+  <rect x="38" y="62" width="12" height="46" rx="4" fill="#6366F1"/>
+  <rect x="78" y="62" width="12" height="46" rx="4" fill="#6366F1"/>
+  <rect x="96" y="76" width="12" height="32" rx="4" fill="#334155"/>
+  <!-- Center Bar Shooting High -->
+  <rect x="57" y="18" width="14" height="90" rx="5" fill="#00F5D4"/>
+  <!-- Subtle Tip Notch -->
+  <rect x="61" y="24" width="6" height="4" rx="2" fill="#0E131F" opacity="0.45"/>
+</svg>

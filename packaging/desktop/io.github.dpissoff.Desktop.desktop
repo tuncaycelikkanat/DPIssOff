@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=DPIssOff Desktop
+Comment=Rootless application-selective DPI circumvention launcher
+Exec=dpissoff-desktop
+Icon=io.github.dpissoff.Desktop
+Terminal=false
+Categories=Network;Utility;
+Keywords=dpi;proxy;network;discord;dpissoff;
+StartupNotify=true

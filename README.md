@@ -1,11 +1,15 @@
+<p align="center">
+  <img src="./packaging/desktop/io.github.dpissoff.Desktop.svg" alt="DPIssOff Logo" width="88" height="88" />
+</p>
+
 # DPIssOff
 
 > **Mind your own packets.**  
 > *Application-selective, rootless DPI circumvention for Linux.*
 
 > [!NOTE]
-> **Status (`0.1.0-alpha.1` on `main`):** Milestones 1–7 are complete, rootless `netns` lab checks (`TEST-V2-E01`/`E02`/`E04`, shaped `100 Mbit/s` `dpi-sim` baseline) pass, and the mandatory multi-user VM security gate (**`TEST-V2-S02-VM`**) has **`PASS`**ed under QEMU/KVM ([VM_SECURITY_EVIDENCE.md](./docs/VM_SECURITY_EVIDENCE.md)).  
-> **Alpha:** `GO` (`v0.1.0-alpha.1`) · **Production Release (`v0.1.0`):** `NO-GO` (awaits M8 tagged source archive, SHA-256 checksums, and release tarball `PKGBUILD` update).
+> **Status (`0.1.0-alpha.2` on `main`):** Milestones 1–7 are complete, rootless `netns` lab checks (`TEST-V2-E01`/`E02`/`E04`, shaped `100 Mbit/s` `dpi-sim` baseline) pass, the mandatory multi-user VM security gate (**`TEST-V2-S02-VM`**) has **`PASS`**ed under QEMU/KVM ([VM_SECURITY_EVIDENCE.md](./docs/VM_SECURITY_EVIDENCE.md)), and the standalone `GTK4` + `libadwaita` GUI (**`DPIssOff Desktop`**, `gui/dpissoff-desktop/`) is available ([ADR-V2-010](./docs/adr/0010-desktop-gui-architecture.md)).  
+> **Alpha:** `GO` (`v0.1.0-alpha.2`) · **Production Release (`v0.1.0`):** `NO-GO` (awaits M8 tagged source archive, SHA-256 checksums, and release tarball `PKGBUILD` update).
 
 ---
 
@@ -78,6 +82,15 @@ cargo build --workspace --release --locked
 ```
 
 Available subcommands: `run [--detach] [--json]`, `stop [--json]`, `status [--json]`, `doctor [--json] [--redact]`, `config validate`, and `profile {list, show, new, validate, rm}`.
+
+### Desktop GUI (`DPIssOff Desktop`)
+
+A standalone `GTK4` + `libadwaita` launcher lives in [`gui/dpissoff-desktop/`](./gui/dpissoff-desktop/Cargo.toml) (`ADR-V2-010`). It invokes the installed `/usr/bin/dpissoff` binary via `--json` with zero daemon, IPC, or root privileges:
+
+```bash
+cargo build --manifest-path gui/dpissoff-desktop/Cargo.toml --release --locked
+./gui/dpissoff-desktop/target/release/dpissoff-desktop
+```
 
 ---
 
