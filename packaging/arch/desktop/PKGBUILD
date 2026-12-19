@@ -3,7 +3,7 @@
 # Strictly rootless (`ADR-V2-010`); invokes `/usr/bin/dpissoff` with `--json`.
 
 pkgname=dpissoff-desktop
-pkgver=0.1.0alpha1
+pkgver=0.1.0alpha2
 pkgrel=1
 pkgdesc='GTK4 + libadwaita desktop launcher for DPIssOff (alpha)'
 arch=('x86_64')
