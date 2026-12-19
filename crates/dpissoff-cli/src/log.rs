@@ -520,4 +520,66 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn covers_all_operational_events_log_levels_and_json_escaping() {
+        let info = PrivacyLogger::new(LogLevel::Info, false);
+        assert!(!info.redact());
+        assert_eq!(info.level(), LogLevel::Info);
+        assert!(
+            info.format_operational(LogLevel::Trace, "cli", OperationalEvent::ExecutableMissing)
+                .is_none()
+        );
+        assert!(
+            info.format_operational(
+                LogLevel::Info,
+                "cfg",
+                OperationalEvent::ConfigValid {
+                    version: 1,
+                    max_connections: 256,
+                }
+            )
+            .is_some_and(|s| s.contains("config_valid version=1 max_connections=256"))
+        );
+        assert!(
+            info.format_operational(
+                LogLevel::Info,
+                "profile",
+                OperationalEvent::ProfileValid {
+                    name: "discord",
+                    kind: "chromium",
+                    ports: 6,
+                }
+            )
+            .is_some_and(|s| s.contains("profile_valid name=discord kind=chromium ports=6"))
+        );
+        assert!(
+            info.format_operational(LogLevel::Warn, "app", OperationalEvent::ExecutableMissing)
+                .is_some_and(|s| s.contains("executable path does not exist"))
+        );
+        assert!(
+            info.format_operational(
+                LogLevel::Info,
+                "status",
+                OperationalEvent::SessionCount { count: 2 }
+            )
+            .is_some_and(|s| s.contains("sessions_inspected count=2"))
+        );
+        assert!(
+            info.format_operational(
+                LogLevel::Info,
+                "doctor",
+                OperationalEvent::DoctorSummary {
+                    passed: 7,
+                    total: 7,
+                    ready: true,
+                }
+            )
+            .is_some_and(|s| s.contains("doctor_complete passed=7 total=7 ready=true"))
+        );
+        assert_eq!(
+            json_quoted_string("a\"b\\c\n\r\t\x07"),
+            "\"a\\\"b\\\\c\\n\\r\\t\\u0007\""
+        );
+    }
 }
