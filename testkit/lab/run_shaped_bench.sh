@@ -25,12 +25,13 @@ SINK6_PID=""
 PROXY_PID=""
 TPUT_PROXY_PID=""
 PROXY6_PID=""
+PROXY_B_PID=""
 
 cleanup() {
-    for p in "$SINK_PID" "$ECHO_PID" "$SINK6_PID" "$PROXY_PID" "$TPUT_PROXY_PID" "$PROXY6_PID" "$SPID"; do
+    for p in "$SINK_PID" "$ECHO_PID" "$SINK6_PID" "$PROXY_PID" "$TPUT_PROXY_PID" "$PROXY6_PID" "$PROXY_B_PID" "$SPID"; do
         [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
     done
-    for p in "$SINK_PID" "$ECHO_PID" "$SINK6_PID" "$PROXY_PID" "$TPUT_PROXY_PID" "$PROXY6_PID" "$SPID"; do
+    for p in "$SINK_PID" "$ECHO_PID" "$SINK6_PID" "$PROXY_PID" "$TPUT_PROXY_PID" "$PROXY6_PID" "$PROXY_B_PID" "$SPID"; do
         [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
     done
 }
@@ -67,6 +68,8 @@ PROXY_PID=$!
 TPUT_PROXY_PID=$!
 "$DPI_SIM" --mode proxy --listen "[::1]:18446" --upstream "[fd00:1::2]:19444" --block blocked.example 2>/dev/null &
 PROXY6_PID=$!
+"$DPI_SIM" --mode proxy --listen 127.0.0.1:18447 --upstream 10.200.1.2:19444 --block other.example 2>/dev/null &
+PROXY_B_PID=$!
 
 sleep 0.25
 
@@ -122,6 +125,24 @@ def verify_dpi_bypass(family: int, addr: tuple, label: str) -> None:
 
 verify_dpi_bypass(socket.AF_INET, ("127.0.0.1", 18443), "TEST-V2-E01 IPv4")
 verify_dpi_bypass(socket.AF_INET6, ("::1", 18446), "TEST-V2-E04 IPv6")
+
+# Parallel multi-policy isolation: proxy A blocks blocked.example; proxy B blocks other.example.
+def check_unsegmented(addr: tuple, sni: str, expect_allow: bool) -> None:
+    hello = synthetic_client_hello(sni)
+    with socket.create_connection(addr, timeout=3) as s:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.sendall(hello)
+        resp = s.recv(4096)
+        if expect_allow:
+            assert resp.startswith(b"OK:"), f"{addr} {sni}: expected allow, got {resp!r}"
+        else:
+            assert resp == b"", f"{addr} {sni}: expected block, got {resp!r}"
+
+check_unsegmented(("127.0.0.1", 18443), "blocked.example", False)
+check_unsegmented(("127.0.0.1", 18443), "other.example", True)
+check_unsegmented(("127.0.0.1", 18447), "blocked.example", True)
+check_unsegmented(("127.0.0.1", 18447), "other.example", False)
+print("[TEST-V2-E02] parallel isolated policies: PASS")
 
 def measure(addr: tuple, nbytes: int = 16 * 1024 * 1024) -> float:
     chunk = b"x" * (64 * 1024)
