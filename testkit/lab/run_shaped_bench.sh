@@ -12,26 +12,63 @@ fi
 exec unshare --user --map-root-user --net bash -euo pipefail -s -- "$DPI_SIM" <<'INNER'
 DPI_SIM="$1"
 
-ip link set lo mtu 1500 up
-tc qdisc add dev lo root tbf rate 100mbit burst 128kbit latency 100ms
+ip link set lo up
 
-"$DPI_SIM" --mode throughput --listen 127.0.0.1:19443 2>/tmp/dpi_sink.log &
-SINK_PID=$!
-"$DPI_SIM" --mode echo --listen 127.0.0.1:19444 2>/tmp/dpi_echo.log &
-ECHO_PID=$!
-"$DPI_SIM" --mode proxy --listen 127.0.0.1:18443 --upstream 127.0.0.1:19444 --block blocked.example 2>/tmp/dpi_proxy.log &
-PROXY_PID=$!
-"$DPI_SIM" --mode proxy --listen 127.0.0.1:18445 --upstream 127.0.0.1:19443 --block blocked.example 2>/tmp/dpi_tput_proxy.log &
-TPUT_PROXY_PID=$!
+# Start isolated server network namespace sharing our user namespace.
+unshare --net sleep 60 &
+SPID=$!
+sleep 0.1
+
+SINK_PID=""
+ECHO_PID=""
+SINK6_PID=""
+PROXY_PID=""
+TPUT_PROXY_PID=""
+PROXY6_PID=""
 
 cleanup() {
-    kill "$SINK_PID" "$ECHO_PID" "$PROXY_PID" "$TPUT_PROXY_PID" 2>/dev/null || true
-    wait "$SINK_PID" "$ECHO_PID" "$PROXY_PID" "$TPUT_PROXY_PID" 2>/dev/null || true
-    rm -f /tmp/dpi_sink.log /tmp/dpi_echo.log /tmp/dpi_proxy.log /tmp/dpi_tput_proxy.log
+    for p in "$SINK_PID" "$ECHO_PID" "$SINK6_PID" "$PROXY_PID" "$TPUT_PROXY_PID" "$PROXY6_PID" "$SPID"; do
+        [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
+    done
+    for p in "$SINK_PID" "$ECHO_PID" "$SINK6_PID" "$PROXY_PID" "$TPUT_PROXY_PID" "$PROXY6_PID" "$SPID"; do
+        [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+    done
 }
 trap cleanup EXIT
 
-sleep 0.2
+# Wire dual-stack veth pair: client (10.200.1.1 / fd00:1::1) <-> server (10.200.1.2 / fd00:1::2).
+ip link add veth-c type veth peer name veth-s
+ip link set veth-s netns "$SPID"
+
+ip addr add 10.200.1.1/24 dev veth-c
+ip -6 addr add fd00:1::1/64 dev veth-c nodad
+ip link set veth-c mtu 1500 up
+
+nsenter -t "$SPID" -n ip link set lo up
+nsenter -t "$SPID" -n ip addr add 10.200.1.2/24 dev veth-s
+nsenter -t "$SPID" -n ip -6 addr add fd00:1::2/64 dev veth-s nodad
+nsenter -t "$SPID" -n ip link set veth-s mtu 1500 up
+
+# Single-hop egress shaper on client->server veth link (100 Mbit/s).
+tc qdisc add dev veth-c root tbf rate 100mbit burst 128kbit latency 100ms
+
+# Launch servers in ns-server.
+nsenter -t "$SPID" -n "$DPI_SIM" --mode throughput --listen 10.200.1.2:19443 2>/dev/null &
+SINK_PID=$!
+nsenter -t "$SPID" -n "$DPI_SIM" --mode echo --listen 10.200.1.2:19444 2>/dev/null &
+ECHO_PID=$!
+nsenter -t "$SPID" -n "$DPI_SIM" --mode echo --listen "[fd00:1::2]:19444" 2>/dev/null &
+SINK6_PID=$!
+
+# Launch dpi-sim proxies in ns-client (local unshaped loopback leg -> shaped single-hop veth leg).
+"$DPI_SIM" --mode proxy --listen 127.0.0.1:18443 --upstream 10.200.1.2:19444 --block blocked.example 2>/dev/null &
+PROXY_PID=$!
+"$DPI_SIM" --mode proxy --listen 127.0.0.1:18445 --upstream 10.200.1.2:19443 --block blocked.example 2>/dev/null &
+TPUT_PROXY_PID=$!
+"$DPI_SIM" --mode proxy --listen "[::1]:18446" --upstream "[fd00:1::2]:19444" --block blocked.example 2>/dev/null &
+PROXY6_PID=$!
+
+sleep 0.25
 
 python3 - <<'PY'
 import socket, struct, time
@@ -51,39 +88,46 @@ def split_tlsrec(hello: bytes, split_at: int) -> tuple[bytes, bytes]:
     r2 = b"\x16\x03\x01" + struct.pack("!H", len(hs) - split_at) + hs[split_at:]
     return r1, r2
 
-hello = synthetic_client_hello("blocked.example")
+def verify_dpi_bypass(family: int, addr: tuple, label: str) -> None:
+    hello = synthetic_client_hello("blocked.example")
 
-# 1. Baseline single-record ClientHello MUST be dropped by dpi-sim
-with socket.create_connection(("127.0.0.1", 18443), timeout=3) as s:
-    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    s.sendall(hello)
-    resp = s.recv(4096)
-    assert resp == b"", f"expected baseline drop, got {resp!r}"
-print("[TEST-V2-E01] baseline single-record ClientHello blocked: PASS")
+    # Baseline single-record ClientHello MUST be dropped.
+    with socket.socket(family, socket.SOCK_STREAM) as s:
+        s.settimeout(3)
+        s.connect(addr)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.sendall(hello)
+        resp = s.recv(4096)
+        assert resp == b"", f"{label}: expected baseline drop, got {resp!r}"
 
-# 2. Segmented TLS record (tlsrec) MUST pass dpi-sim unmodified
-r1, r2 = split_tlsrec(hello, 50)
-with socket.create_connection(("127.0.0.1", 18443), timeout=3) as s:
-    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    s.sendall(r1)
-    time.sleep(0.03)
-    s.sendall(r2)
-    data = b""
-    s.settimeout(1.0)
-    while len(data) < 3 + len(r1):
-        chunk = s.recv(4096)
-        if not chunk:
-            break
-        data += chunk
-    assert data.startswith(b"OK:"), f"expected OK echo for segmented hello, got {data!r}"
-print("[TEST-V2-E01] segmented tlsrec ClientHello allowed: PASS")
+    # Segmented TLS record (tlsrec) MUST pass unmodified.
+    r1, r2 = split_tlsrec(hello, 50)
+    with socket.socket(family, socket.SOCK_STREAM) as s:
+        s.settimeout(3)
+        s.connect(addr)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.sendall(r1)
+        time.sleep(0.03)
+        s.sendall(r2)
+        data = b""
+        s.settimeout(1.0)
+        while len(data) < 3 + len(r1):
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        assert data.startswith(b"OK:"), f"{label}: expected OK echo, got {data!r}"
 
-# 3. Shaped 100 Mbit/s throughput (16 MiB)
-def measure(port: int, nbytes: int = 16 * 1024 * 1024) -> float:
+    print(f"[{label}] baseline drop + tlsrec allow: PASS")
+
+verify_dpi_bypass(socket.AF_INET, ("127.0.0.1", 18443), "TEST-V2-E01 IPv4")
+verify_dpi_bypass(socket.AF_INET6, ("::1", 18446), "TEST-V2-E04 IPv6")
+
+def measure(addr: tuple, nbytes: int = 16 * 1024 * 1024) -> float:
     chunk = b"x" * (64 * 1024)
     sent = 0
     t0 = time.monotonic()
-    with socket.create_connection(("127.0.0.1", port), timeout=30) as s:
+    with socket.create_connection(addr, timeout=30) as s:
         while sent < nbytes:
             s.sendall(chunk)
             sent += len(chunk)
@@ -93,9 +137,11 @@ def measure(port: int, nbytes: int = 16 * 1024 * 1024) -> float:
     dt = time.monotonic() - t0
     return (nbytes * 8) / (dt * 1_000_000)
 
-direct_mbps = measure(19443)
-proxied_mbps = measure(18445)
+direct_mbps = measure(("10.200.1.2", 19443))
+proxied_mbps = measure(("127.0.0.1", 18445))
 ratio = (proxied_mbps / direct_mbps) * 100.0
-print(f"[TEST-V2-P03-SHAPED] 16MiB @100Mbit/s tbf: direct={direct_mbps:.2f} Mbps | dpi_sim_proxy={proxied_mbps:.2f} Mbps ({ratio:.1f}%)")
+print(f"[TEST-V2-P03-SHAPED] 16MiB single-hop veth @100Mbit/s tbf: direct={direct_mbps:.2f} Mbps | dpi_sim_proxy={proxied_mbps:.2f} Mbps ({ratio:.1f}%)")
+assert ratio >= 80.0, f"shaped throughput ratio below 80%: {ratio:.1f}%"
+print("[TEST-V2-P03-SHAPED] threshold >= 80%: PASS")
 PY
 INNER
