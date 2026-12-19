@@ -722,4 +722,58 @@ mod tests {
             assert!(!err.to_string().chars().any(char::is_control));
         }
     }
+
+    #[test]
+    fn covers_record_length_ceiling_and_truncated_field_boundaries() {
+        // Record payload > 16384 ceiling
+        let too_big_rec = [0x16_u8, 0x03, 0x01, 0x40, 0x01, 0x01, 0x00];
+        assert!(matches!(
+            parse_client_hello(&too_big_rec),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+        // Zero-length record payload
+        let zero_rec = [0x16_u8, 0x03, 0x01, 0x00, 0x00];
+        assert!(matches!(
+            parse_client_hello(&zero_rec),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+        // Non-handshake record content type
+        let app_data = [0x17_u8, 0x03, 0x03, 0x00, 0x01, 0x00];
+        assert!(matches!(
+            parse_client_hello(&app_data),
+            Err(ProtocolError::InvalidFormat { .. })
+        ));
+        // Invalid record version
+        let bad_ver = [0x16_u8, 0x02, 0x00, 0x00, 0x01, 0x01];
+        assert!(matches!(
+            parse_client_hello(&bad_ver),
+            Err(ProtocolError::InvalidVersion { .. })
+        ));
+        // Record length 16384 -> total_record_len (16389) > MAX_TLS_INSPECT_BYTES (16384)
+        let over_window = [0x16_u8, 0x03, 0x01, 0x40, 0x00, 0x01];
+        assert!(matches!(
+            parse_client_hello(&over_window),
+            Err(ProtocolError::LimitExceeded { .. })
+        ));
+        // Truncated ClientHello inside complete record triggers InvalidLength on u16/u24/slice
+        let trunc_hs = [0x16_u8, 0x03, 0x01, 0x00, 0x01, 0x01];
+        assert!(matches!(
+            parse_client_hello(&trunc_hs),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+        let trunc_ver = [
+            0x16_u8, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x03,
+        ];
+        assert!(matches!(
+            parse_client_hello(&trunc_ver),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+        let trunc_rand = [
+            0x16_u8, 0x03, 0x01, 0x00, 0x07, 0x01, 0x00, 0x00, 0x03, 0x03, 0x03, 0xAA,
+        ];
+        assert!(matches!(
+            parse_client_hello(&trunc_rand),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+    }
 }

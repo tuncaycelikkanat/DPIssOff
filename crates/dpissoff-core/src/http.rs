@@ -744,4 +744,30 @@ mod tests {
             assert!(!err.to_string().chars().any(char::is_control));
         }
     }
+
+    #[test]
+    fn covers_request_line_and_header_validation_edges() {
+        // Control byte in request head
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: a\x01b\r\n\r\n").is_err());
+        // Overlong request-line without CRLF (> 8 KiB)
+        let mut long_line = vec![b'A'; MAX_HTTP_REQUEST_LINE_BYTES + 16];
+        long_line[0..4].copy_from_slice(b"GET ");
+        assert!(matches!(
+            parse_http_request(&long_line),
+            Err(ProtocolError::LimitExceeded { .. })
+        ));
+        // Bad method (>32 chars), missing space, bad target byte, bad version token
+        let long_method = format!("{} / HTTP/1.1\r\nHost: a\r\n\r\n", "A".repeat(35));
+        assert!(parse_http_request(long_method.as_bytes()).is_err());
+        assert!(parse_http_request(b"GET\r\nHost: a\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\n").is_ok());
+        assert!(parse_http_request(b"GET /\x7f HTTP/1.1\r\nHost: a\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/9.9\r\nHost: a\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/0.9\r\nHost: a\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/3.0\r\nHost: a\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: a\x80b\r\n\r\n").is_err());
+        assert!(
+            parse_http_request(b"GET / HTTP/1.1\r\nX-Test: val\x80\r\nHost: a.com\r\n\r\n").is_ok()
+        );
+    }
 }
