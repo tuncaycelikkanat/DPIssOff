@@ -154,7 +154,7 @@ flowchart LR
 - **Suggested Git branch:** `feature/cli-integration`.
 - **Status (`COMPLETE`):** All CLI subcommands, `--detach` transient `systemd-run --user` supervisor flow, profile management, and `packaging/profiles/discord.toml` integrated and verified (`716bc25`).
 
-### Milestone 7 — Security and Application Validation (Alpha Exit Gate)
+### Milestone 7 — Security and Application Validation (Alpha Exit Gate) *(COMPLETE)*
 - **Goal:** Execute the mandatory pre-Alpha multi-user `POC-07` VM security verification, deferred `POC-01`/`02`/`09` application compatibility checks, and full `dpissoff-cli` performance benchmarks (`T-V2-5.1..T-V2-5.5`).
 - **Scope:**
   - **Mandatory Alpha Security Gate:** `UID 1001 vs UID 1000` + `hidepid=2` + `/proc` fallback test inside an isolated VM (`TEST-V2-S02-VM`).
