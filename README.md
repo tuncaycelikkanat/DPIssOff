@@ -4,8 +4,8 @@
 > *Application-selective, rootless DPI circumvention for Linux.*
 
 > [!NOTE]
-> **Status (`0.1.0-dev` on `develop`):** Core proxy, desync strategy engine (`tlsrec` / `split` with automatic fallback and ECH GREASE handling), dual SOCKS5 + HTTP `CONNECT` listener, `systemd-run --user` launcher (`--detach` / `stop`), CLI profile management, and `packaging/profiles/discord.toml` are implemented and verified (`172/172` workspace tests passing).  
-> **Alpha / Production Release:** `NO-GO` — multi-user VM validation (`TEST-V2-S02-VM`), shaped `100 Mbit/s` throughput testing (`TEST-V2-P03`), and release packaging checks (`namcap`, release checksums) remain open.
+> **Status (`0.1.0-dev` on `develop`):** Milestones 1–6 are complete, rootless `netns` lab checks (`TEST-V2-E01`/`E02`/`E04`, shaped `100 Mbit/s` `dpi-sim` baseline) pass, and the mandatory multi-user VM security gate (**`TEST-V2-S02-VM`**) has **`PASS`**ed under QEMU/KVM ([VM_SECURITY_EVIDENCE.md](./docs/VM_SECURITY_EVIDENCE.md)).  
+> **Alpha:** `GO` · **Production Release (`v0.1.0`):** `NO-GO` (awaits M8 tagged release tarball, checksums, and `PKGBUILD` `namcap` cleanup).
 
 ---
 

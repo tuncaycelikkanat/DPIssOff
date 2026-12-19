@@ -1,7 +1,7 @@
 # DPIssOff — Controlled Loopback Pass-Through Benchmark Evidence
 
 > [!IMPORTANT]
-> **Scope & Status Boundary:** This document records local loopback (`127.0.0.1`) measurements for the `LocalLoopbackProxy` + `NETLINK_SOCK_DIAG` + `BoundedResolver` + TCP relay pipeline on `develop` (`3b09270`). The harness source is preserved in [tools/perf-bench/](../tools/perf-bench/Cargo.toml). Shaped `100 Mbit/s` throughput testing (`testkit/lab`) and the mandatory multi-user VM security gate (**`TEST-V2-S02-VM`**, `BLOCKED`) remain open; **Alpha: `NO-GO`** and **Production Release: `NO-GO`**.
+> **Scope & Status Boundary:** This document records local loopback (`127.0.0.1`) measurements for the `LocalLoopbackProxy` + `NETLINK_SOCK_DIAG` + `BoundedResolver` + TCP relay pipeline on `develop` (`3b09270`). The harness source is preserved in [tools/perf-bench/](../tools/perf-bench/Cargo.toml). Multi-user VM security gate **`TEST-V2-S02-VM`** has **`PASS`**ed ([VM_SECURITY_EVIDENCE.md](./VM_SECURITY_EVIDENCE.md)); **Production Release (`v0.1.0`)** awaits M8 release tarball/checksums and `namcap` cleanup.
 
 ---
 
@@ -43,5 +43,5 @@ cargo run --manifest-path tools/perf-bench/Cargo.toml --release --offline --lock
 
 1. **`P03` CPU Projection (`[ESTIMATE]`):** `0.89%`–`0.97%` values are linear projections from unshaped `~5.8–6.1 Gbps` loopback burst runs; direct shaped `100 Mbit/s` testing remains open.
 2. **`P05` Scope Boundary:** `1.069 ms` / `1.325 ms` covers only the standalone `LocalLoopbackProxy` process lifecycle, not `systemd-run --user` scope launch or target application startup.
-3. **Multi-User VM Gate (`TEST-V2-S02-VM`):** **`BLOCKED`** due to lack of a multi-user VM environment; single-UID and mock tests do not substitute for this gate.
-4. **Release Gate:** **Alpha = `NO-GO`**, **Production Release = `NO-GO`**.
+3. **Multi-User VM Gate (`TEST-V2-S02-VM`):** **`PASS`** on QEMU/KVM (`2026-12-19`, see [VM_SECURITY_EVIDENCE.md](./VM_SECURITY_EVIDENCE.md)).
+4. **Release Gate:** **Alpha = `GO`**, **Production Release = `NO-GO`** (awaits M8 tagged source archive, SHA-256 checksums, and `PKGBUILD` `namcap` cleanup).
