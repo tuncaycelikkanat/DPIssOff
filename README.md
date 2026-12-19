@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./packaging/desktop/io.github.dpissoff.Desktop.svg" alt="DPIssOff Logo" width="88" height="88" />
+</p>
+
 # DPIssOff
 
 > **Mind your own packets.**  

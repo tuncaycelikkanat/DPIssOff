@@ -33,6 +33,8 @@ package() {
     install -Dm755 "$srcdir/target/release/dpissoff-desktop" "$pkgdir/usr/bin/dpissoff-desktop"
     install -Dm644 "$_srcroot/packaging/desktop/io.github.dpissoff.Desktop.desktop" \
         "$pkgdir/usr/share/applications/io.github.dpissoff.Desktop.desktop"
+    install -Dm644 "$_srcroot/packaging/desktop/io.github.dpissoff.Desktop.svg" \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.dpissoff.Desktop.svg"
     install -Dm644 "$_srcroot/LICENSE-MIT" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
     install -Dm644 "$_srcroot/LICENSE-APACHE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
 }
