@@ -805,5 +805,21 @@ mod tests {
             parse_http_request(&many_hdrs),
             Err(ProtocolError::LimitExceeded { .. })
         ));
+
+        // Request-line edge cases: HTTP/2.0 unsupported, empty target, missing second space
+        assert!(matches!(
+            parse_http_request(b"GET / HTTP/2.0\r\nHost: a.com\r\n\r\n"),
+            Err(ProtocolError::Unsupported { .. })
+        ));
+        assert!(parse_http_request(b"GET  HTTP/1.1\r\nHost: a.com\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET /\r\nHost: a.com\r\n\r\n").is_err());
+        // Overlong header line (> 8 KiB) triggers LimitExceeded
+        let mut long_hdr = b"GET / HTTP/1.1\r\nX-Long: ".to_vec();
+        long_hdr.extend(std::iter::repeat_n(b'a', 9000));
+        long_hdr.extend_from_slice(b"\r\n\r\n");
+        assert!(matches!(
+            parse_http_request(&long_hdr),
+            Err(ProtocolError::LimitExceeded { .. })
+        ));
     }
 }
