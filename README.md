@@ -8,8 +8,8 @@
 > *Application-selective, rootless DPI circumvention for Linux.*
 
 > [!NOTE]
-> **Status (`0.1.0-alpha.2` on `main`):** Milestones 1–7 are complete, rootless `netns` lab checks (`TEST-V2-E01`/`E02`/`E04`, shaped `100 Mbit/s` `dpi-sim` baseline) pass, the mandatory multi-user VM security gate (**`TEST-V2-S02-VM`**) has **`PASS`**ed under QEMU/KVM ([VM_SECURITY_EVIDENCE.md](./docs/VM_SECURITY_EVIDENCE.md)), and the standalone `GTK4` + `libadwaita` GUI (**`DPIssOff Desktop`**, `gui/dpissoff-desktop/`) is available ([ADR-V2-010](./docs/adr/0010-desktop-gui-architecture.md)).  
-> **Alpha:** `GO` (`v0.1.0-alpha.2`) · **Production Release (`v0.1.0`):** `NO-GO` (awaits M8 tagged source archive, SHA-256 checksums, and release tarball `PKGBUILD` update).
+> **Status (`0.1.0-alpha.3` on `main`):** Milestones 1–7 are complete, rootless `netns` lab checks (`TEST-V2-E01`/`E02`/`E04`, shaped `100 Mbit/s` `dpi-sim` baseline) pass, the mandatory multi-user VM security gate (**`TEST-V2-S02-VM`**) has **`PASS`**ed under QEMU/KVM ([VM_SECURITY_EVIDENCE.md](./docs/VM_SECURITY_EVIDENCE.md)), workspace line coverage is **`92.05%`** (`cargo llvm-cov`), and the standalone `GTK4` + `libadwaita` GUI (**`DPIssOff Desktop`**, `gui/dpissoff-desktop/`) is available ([ADR-V2-010](./docs/adr/0010-desktop-gui-architecture.md)).  
+> **Alpha:** `GO` (`v0.1.0-alpha.3`) · **Production Release (`v0.1.0`):** `NO-GO` (awaits M8 tagged source archive, SHA-256 checksums, and release tarball `PKGBUILD` update).
 
 ---
 

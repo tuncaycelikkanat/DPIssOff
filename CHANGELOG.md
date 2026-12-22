@@ -3,6 +3,18 @@
 All notable changes to **DPIssOff** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-alpha.3] - 2026-12-22
+
+### Added
+- **Security Policy:** Added root `SECURITY.md` with private vulnerability reporting instructions, supported version scope, and safe-testing rules; linked from `README.md`.
+- **Expanded Test Coverage & Architecture:** Added dependency-injected `CliRunner` trait + unit tests in `gui/dpissoff-desktop/`, split monolithic `proxy.rs` and `cli.rs` into modular `mod.rs`/`tests.rs`, added pure evaluators in `doctor.rs`, and expanded end-to-end CLI, `runtime`, `profile_store`, `session`, `sys/pidfd`, `sys/sock_diag`, `http`, `tls`, `profile`, `strategy`, and `socks5` tests — raising workspace line coverage (`cargo llvm-cov`) to **`92.05%`** (`92.52%` functions, `89.38%` regions).
+
+### Fixed
+- Eliminated the flaky refused-port test in `executor.rs` by holding an unlistening bound `TcpSocket`.
+
+### Changed
+- Bumped workspace, GUI crate, and Arch `PKGBUILD` versions to `0.1.0-alpha.3` (`pkgver=0.1.0alpha3`).
+
 ## [0.1.0-alpha.2] - 2026-12-19
 
 ### Added
