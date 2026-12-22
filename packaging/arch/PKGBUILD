@@ -1,10 +1,10 @@
 # Maintainer: Tuncay Çelikkanat
-# Alpha Arch Linux packaging recipe for DPIssOff (`0.1.0-alpha.2`; Alpha GO / Release NO-GO).
+# Alpha Arch Linux packaging recipe for DPIssOff (`0.1.0-alpha.3`; Alpha GO / Release NO-GO).
 # Architecture V2 mandates strictly rootless execution (`euid != 0`), zero automatic
 # systemd service installation/activation, and offline `--frozen` Cargo builds.
 
 pkgname=dpissoff
-pkgver=0.1.0alpha2
+pkgver=0.1.0alpha3
 pkgrel=1
 pkgdesc='Rootless, daemonless application-selective DPI circumvention CLI for Linux (alpha)'
 arch=('x86_64')
