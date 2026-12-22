@@ -744,4 +744,82 @@ mod tests {
             assert!(!err.to_string().chars().any(char::is_control));
         }
     }
+
+    #[test]
+    fn covers_request_line_and_header_validation_edges() {
+        // Control byte in request head
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: a\x01b\r\n\r\n").is_err());
+        // Overlong request-line without CRLF (> 8 KiB)
+        let mut long_line = vec![b'A'; MAX_HTTP_REQUEST_LINE_BYTES + 16];
+        long_line[0..4].copy_from_slice(b"GET ");
+        assert!(matches!(
+            parse_http_request(&long_line),
+            Err(ProtocolError::LimitExceeded { .. })
+        ));
+        // Bad method (>32 chars), missing space, bad target byte, bad version token
+        let long_method = format!("{} / HTTP/1.1\r\nHost: a\r\n\r\n", "A".repeat(35));
+        assert!(parse_http_request(long_method.as_bytes()).is_err());
+        assert!(parse_http_request(b"GET\r\nHost: a\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\n").is_ok());
+        assert!(parse_http_request(b"GET /\x7f HTTP/1.1\r\nHost: a\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/9.9\r\nHost: a\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/0.9\r\nHost: a\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/3.0\r\nHost: a\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: a\x80b\r\n\r\n").is_err());
+        assert!(
+            parse_http_request(b"GET / HTTP/1.1\r\nX-Test: val\x80\r\nHost: a.com\r\n\r\n").is_ok()
+        );
+    }
+
+    #[test]
+    fn covers_host_header_ipv6_port_and_limit_errors() {
+        // Unclosed IPv6 bracket, non-UTF8 IPv6, invalid IPv6, trailing junk after bracket
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: [2001:db8::1\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: [\x80]\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: [not-ipv6]\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: [::1]junk\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: [::1]\r\n\r\n").is_ok());
+
+        // Multiple colons without brackets, empty/non-digit/overflow/zero port, empty Host
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: 2001:db8::1\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: example.com:\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: example.com:abc\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: example.com:99999\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: example.com:0\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost:   \r\n\r\n").is_err());
+
+        // Duplicate Host headers rejected; invalid header name / missing colon rejected
+        assert!(
+            parse_http_request(b"GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n").is_err()
+        );
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nNoColon\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nBad Name: v\r\n\r\n").is_err());
+
+        // Exceeding MAX_HTTP_HEADERS (100) rejected
+        let mut many_hdrs = b"GET / HTTP/1.1\r\n".to_vec();
+        for i in 0..101 {
+            many_hdrs.extend_from_slice(format!("X-H{i}: v\r\n").as_bytes());
+        }
+        many_hdrs.extend_from_slice(b"\r\n");
+        assert!(matches!(
+            parse_http_request(&many_hdrs),
+            Err(ProtocolError::LimitExceeded { .. })
+        ));
+
+        // Request-line edge cases: HTTP/2.0 unsupported, empty target, missing second space
+        assert!(matches!(
+            parse_http_request(b"GET / HTTP/2.0\r\nHost: a.com\r\n\r\n"),
+            Err(ProtocolError::Unsupported { .. })
+        ));
+        assert!(parse_http_request(b"GET  HTTP/1.1\r\nHost: a.com\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET /\r\nHost: a.com\r\n\r\n").is_err());
+        // Overlong header line (> 8 KiB) triggers LimitExceeded
+        let mut long_hdr = b"GET / HTTP/1.1\r\nX-Long: ".to_vec();
+        long_hdr.extend(std::iter::repeat_n(b'a', 9000));
+        long_hdr.extend_from_slice(b"\r\n\r\n");
+        assert!(matches!(
+            parse_http_request(&long_hdr),
+            Err(ProtocolError::LimitExceeded { .. })
+        ));
+    }
 }

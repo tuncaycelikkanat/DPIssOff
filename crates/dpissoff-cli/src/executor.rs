@@ -1077,9 +1077,11 @@ mod tests {
             drop(stream);
             let _ = accept_task.await?;
 
-            let refused_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let refused_addr = refused_listener.local_addr()?;
-            drop(refused_listener);
+            // Hold an unlistening TCP socket bound to `127.0.0.1:0` so parallel tests cannot
+            // reuse the ephemeral port between bind and connect.
+            let refused_sock = tokio::net::TcpSocket::new_v4()?;
+            refused_sock.bind("127.0.0.1:0".parse()?)?;
+            let refused_addr = refused_sock.local_addr()?;
             assert_eq!(
                 DirectTcpConnector
                     .connect(refused_addr, Duration::from_secs(1))
@@ -1087,6 +1089,7 @@ mod tests {
                     .err(),
                 Some(UpstreamConnectError::ConnectionRefused)
             );
+            drop(refused_sock);
             assert_eq!(
                 connect_with_timeout(std::future::pending(), Duration::from_millis(10))
                     .await

@@ -775,6 +775,93 @@ mod tests {
             PeerUidLookup::Found(1000)
         );
 
+        // Cover ProcfsTableProvider::from_v6 and family/loopback mismatches.
+        let v6_provider = ProcfsTableProvider::from_v6(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n",
+        );
+        let l6 = SocketAddr::new(std::net::IpAddr::V6(Ipv6Addr::LOCALHOST), 40000);
+        let r6 = SocketAddr::new(std::net::IpAddr::V6(Ipv6Addr::LOCALHOST), 50000);
+        let public = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+        assert_eq!(v6_provider.lookup_peer_uid(l6, r6), PeerUidLookup::NotFound);
+        assert_eq!(
+            v6_provider.lookup_peer_uid(public, r4),
+            PeerUidLookup::LookupFailed
+        );
+        assert_eq!(
+            v6_provider.lookup_peer_uid(l4, r6),
+            PeerUidLookup::LookupFailed
+        );
+
+        // Cover Netlink edge cases: non-loopback, NLMSG_DONE, NLMSG_NOOP, truncated NLMSG_ERROR, err=0.
+        assert_eq!(
+            parse_netlink_sock_diag_response(&enoent, 7, public, r4),
+            PeerUidLookup::LookupFailed
+        );
+        assert!(!is_netlink_unsupported_error(&[], 7));
+        assert!(!is_netlink_unsupported_error(&enoent[..10], 7));
+
+        let mut done = [0_u8; NLMSG_HDR_LEN];
+        done[0..4].copy_from_slice(&(NLMSG_HDR_LEN as u32).to_ne_bytes());
+        done[4..6].copy_from_slice(&NLMSG_DONE.to_ne_bytes());
+        done[8..12].copy_from_slice(&7_u32.to_ne_bytes());
+        assert_eq!(
+            parse_netlink_sock_diag_response(&done, 7, l4, r4),
+            PeerUidLookup::NotFound
+        );
+
+        let mut noop_then_done = Vec::new();
+        let mut noop = done;
+        noop[4..6].copy_from_slice(&NLMSG_NOOP.to_ne_bytes());
+        noop_then_done.extend_from_slice(&noop);
+        noop_then_done.extend_from_slice(&done);
+        assert_eq!(
+            parse_netlink_sock_diag_response(&noop_then_done, 7, l4, r4),
+            PeerUidLookup::NotFound
+        );
+
+        let mut trunc_err = [0_u8; NLMSG_HDR_LEN];
+        trunc_err[0..4].copy_from_slice(&(NLMSG_HDR_LEN as u32).to_ne_bytes());
+        trunc_err[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        trunc_err[8..12].copy_from_slice(&7_u32.to_ne_bytes());
+        assert_eq!(
+            parse_netlink_sock_diag_response(&trunc_err, 7, l4, r4),
+            PeerUidLookup::LookupFailed
+        );
+
+        let mut ok_err = enoent;
+        ok_err[16..20].copy_from_slice(&0_i32.to_ne_bytes());
+        assert_eq!(
+            parse_netlink_sock_diag_response(&ok_err, 7, l4, r4),
+            PeerUidLookup::NotFound
+        );
+
+        // Live LinuxPeerUidProvider & query_procfs on loopback IPv4 pair
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let listen_addr = listener.local_addr()?;
+        let client = std::net::TcpStream::connect(listen_addr)?;
+        let (server, client_addr) = listener.accept()?;
+        let _keep = (client, server);
+        let live = LinuxPeerUidProvider;
+        let expected_uid = crate::runtime::current_non_root_euid()?;
+        assert_eq!(
+            live.lookup_peer_uid(listen_addr, client_addr),
+            PeerUidLookup::Found(expected_uid)
+        );
+        assert_eq!(
+            LinuxPeerUidProvider::query_procfs(listen_addr, client_addr),
+            PeerUidLookup::Found(expected_uid)
+        );
+        // Reject non-loopback and family mismatch
+        assert_eq!(
+            live.lookup_peer_uid(public, r4),
+            PeerUidLookup::LookupFailed
+        );
+        assert_eq!(live.lookup_peer_uid(l4, r6), PeerUidLookup::LookupFailed);
+        assert_eq!(
+            LinuxPeerUidProvider::query_procfs(l4, r6),
+            PeerUidLookup::LookupFailed
+        );
+
         Ok(())
     }
 }

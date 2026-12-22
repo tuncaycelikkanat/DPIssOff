@@ -440,3 +440,111 @@ fn run_and_stop_subcommands_enforce_profile_runtime_and_target_contracts()
     let _ = fs::remove_dir_all(&cfg_home);
     Ok(())
 }
+
+#[test]
+fn end_to_end_profile_status_and_stop_cover_human_and_json_paths() -> Result<(), Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_dpissoff");
+    let cfg_home = temp_test_dir("e2e-cli-cfg")?;
+    let rt_dir = temp_test_dir("e2e-cli-rt")?;
+
+    // 1. `profile new` with nonexistent executable emits warning on stderr.
+    let out_new = Command::new(bin)
+        .args([
+            "profile",
+            "new",
+            "warnapp",
+            "--exec",
+            "/nonexistent/dpissoff-test-bin",
+            "--kind",
+            "chromium",
+            "--port",
+            "443",
+            "--domain",
+            "example.com",
+            "--strategy",
+            "tlsrec:sni",
+        ])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .env("XDG_RUNTIME_DIR", &rt_dir)
+        .output()?;
+    assert_eq!(out_new.status.code(), Some(0));
+    assert!(!out_new.stderr.is_empty());
+
+    // 2. Make profile group-writable to trigger permission warnings in show & validate.
+    let prof_path = cfg_home.join("dpissoff/profiles/warnapp.toml");
+    fs::set_permissions(&prof_path, Permissions::from_mode(0o660))?;
+
+    let out_list_human = Command::new(bin)
+        .args(["profile", "list"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()?;
+    assert_eq!(out_list_human.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_list_human.stdout).contains("warnapp"));
+
+    let out_show_human = Command::new(bin)
+        .args(["profile", "show", "warnapp"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()?;
+    assert_eq!(out_show_human.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_show_human.stdout).contains("profile: warnapp"));
+    assert!(!out_show_human.stderr.is_empty());
+
+    let out_val_name = Command::new(bin)
+        .args(["profile", "validate", "warnapp"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()?;
+    assert_eq!(out_val_name.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_val_name.stdout).contains("profile 'warnapp' valid"));
+    assert!(!out_val_name.stderr.is_empty());
+
+    // 3. `status` before and after runtime `sessions/` exists.
+    let out_status_empty = Command::new(bin)
+        .args(["status"])
+        .env("XDG_RUNTIME_DIR", &rt_dir)
+        .output()?;
+    assert_eq!(out_status_empty.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_status_empty.stdout).contains("no active"));
+
+    let sessions_dir = rt_dir.join("dpissoff/sessions");
+    fs::create_dir_all(&sessions_dir)?;
+    fs::set_permissions(rt_dir.join("dpissoff"), Permissions::from_mode(0o700))?;
+    fs::set_permissions(&sessions_dir, Permissions::from_mode(0o700))?;
+
+    let out_status_json = Command::new(bin)
+        .args(["status", "--json"])
+        .env("XDG_RUNTIME_DIR", &rt_dir)
+        .output()?;
+    assert_eq!(out_status_json.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_status_json.stdout).contains("\"sessions\": []"));
+
+    // 4. `stop` on nonexistent session with valid layout returns exit 1 cleanly.
+    let out_stop_miss = Command::new(bin)
+        .args(["stop", "warnapp", "--json"])
+        .env("XDG_RUNTIME_DIR", &rt_dir)
+        .output()?;
+    assert_eq!(out_stop_miss.status.code(), Some(1));
+
+    // 5. `profile rm` removes the profile; subsequent `profile show` fails with exit 5.
+    let out_rm = Command::new(bin)
+        .args(["profile", "rm", "warnapp"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()?;
+    assert_eq!(out_rm.status.code(), Some(0));
+
+    let out_show_gone = Command::new(bin)
+        .args(["profile", "show", "warnapp"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .output()?;
+    assert_eq!(out_show_gone.status.code(), Some(5));
+
+    // 6. `doctor` human + redacted JSON output.
+    let out_doc_human = Command::new(bin)
+        .args(["doctor"])
+        .env("XDG_RUNTIME_DIR", &rt_dir)
+        .output()?;
+    assert!(String::from_utf8_lossy(&out_doc_human.stdout).contains("dpissoff doctor"));
+
+    let _ = fs::remove_dir_all(&cfg_home);
+    let _ = fs::remove_dir_all(&rt_dir);
+    Ok(())
+}

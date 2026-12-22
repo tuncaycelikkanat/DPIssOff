@@ -722,4 +722,165 @@ mod tests {
             assert!(!err.to_string().chars().any(char::is_control));
         }
     }
+
+    #[test]
+    fn covers_record_length_ceiling_and_truncated_field_boundaries() {
+        // Record payload > 16384 ceiling
+        let too_big_rec = [0x16_u8, 0x03, 0x01, 0x40, 0x01, 0x01, 0x00];
+        assert!(matches!(
+            parse_client_hello(&too_big_rec),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+        // Zero-length record payload
+        let zero_rec = [0x16_u8, 0x03, 0x01, 0x00, 0x00];
+        assert!(matches!(
+            parse_client_hello(&zero_rec),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+        // Non-handshake record content type
+        let app_data = [0x17_u8, 0x03, 0x03, 0x00, 0x01, 0x00];
+        assert!(matches!(
+            parse_client_hello(&app_data),
+            Err(ProtocolError::InvalidFormat { .. })
+        ));
+        // Invalid record version
+        let bad_ver = [0x16_u8, 0x02, 0x00, 0x00, 0x01, 0x01];
+        assert!(matches!(
+            parse_client_hello(&bad_ver),
+            Err(ProtocolError::InvalidVersion { .. })
+        ));
+        // Record length 16384 -> total_record_len (16389) > MAX_TLS_INSPECT_BYTES (16384)
+        let over_window = [0x16_u8, 0x03, 0x01, 0x40, 0x00, 0x01];
+        assert!(matches!(
+            parse_client_hello(&over_window),
+            Err(ProtocolError::LimitExceeded { .. })
+        ));
+        // Truncated ClientHello inside complete record triggers InvalidLength on u16/u24/slice
+        let trunc_hs = [0x16_u8, 0x03, 0x01, 0x00, 0x01, 0x01];
+        assert!(matches!(
+            parse_client_hello(&trunc_hs),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+        let trunc_ver = [
+            0x16_u8, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x03,
+        ];
+        assert!(matches!(
+            parse_client_hello(&trunc_ver),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+        let trunc_rand = [
+            0x16_u8, 0x03, 0x01, 0x00, 0x07, 0x01, 0x00, 0x00, 0x03, 0x03, 0x03, 0xAA,
+        ];
+        assert!(matches!(
+            parse_client_hello(&trunc_rand),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+    }
+
+    #[test]
+    fn covers_client_hello_extension_and_sni_validation_edges() {
+        fn build_ch(body: &[u8]) -> Vec<u8> {
+            let hs_len = body.len();
+            let rec_len = 4 + hs_len;
+            let mut out = vec![
+                0x16,
+                0x03,
+                0x01,
+                (rec_len >> 8) as u8,
+                (rec_len & 0xff) as u8,
+                0x01,
+                ((hs_len >> 16) & 0xff) as u8,
+                ((hs_len >> 8) & 0xff) as u8,
+                (hs_len & 0xff) as u8,
+            ];
+            out.extend_from_slice(body);
+            out
+        }
+
+        let mut base = vec![0x03, 0x03];
+        base.extend_from_slice(&[0xAA; 32]); // random
+        base.push(0x00); // session_id_len = 0
+
+        // Odd cipher_suites_len -> InvalidLength
+        let mut odd_cs = base.clone();
+        odd_cs.extend_from_slice(&[0x00, 0x01, 0x00]);
+        assert!(matches!(
+            parse_client_hello(&build_ch(&odd_cs)),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+
+        // Zero compression_methods_len -> InvalidLength
+        let mut zero_comp = base.clone();
+        zero_comp.extend_from_slice(&[0x00, 0x02, 0x13, 0x01, 0x00]);
+        assert!(matches!(
+            parse_client_hello(&build_ch(&zero_comp)),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+
+        // No extensions block at all -> Ok(sni: None, extension_count: 0)
+        let mut no_ext = base.clone();
+        no_ext.extend_from_slice(&[0x00, 0x02, 0x13, 0x01, 0x01, 0x00]);
+        let no_ext_res = parse_client_hello(&build_ch(&no_ext));
+        assert!(matches!(
+            no_ext_res,
+            Ok(ParseStatus::Complete { value, .. })
+                if value.sni().is_none() && value.extension_count() == 0
+        ));
+
+        // Mismatched extensions_total_len -> InvalidLength
+        let mut bad_ext_len = no_ext.clone();
+        bad_ext_len.extend_from_slice(&[0x00, 0x04, 0x00, 0x00]);
+        assert!(matches!(
+            parse_client_hello(&build_ch(&bad_ext_len)),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+
+        // Empty ECH extension -> InvalidLength
+        let mut empty_ech = no_ext.clone();
+        empty_ech.extend_from_slice(&[0x00, 0x04, 0xfe, 0x0d, 0x00, 0x00]);
+        assert!(matches!(
+            parse_client_hello(&build_ch(&empty_ech)),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+
+        // Empty / mismatched supported_versions extension -> InvalidLength
+        let mut bad_sv = no_ext.clone();
+        bad_sv.extend_from_slice(&[0x00, 0x05, 0x00, 0x2b, 0x00, 0x01, 0x02]);
+        assert!(matches!(
+            parse_client_hello(&build_ch(&bad_sv)),
+            Err(ProtocolError::InvalidLength { .. })
+        ));
+        assert!(validate_supported_versions_ext(&[]).is_err());
+
+        // > 128 extensions -> LimitExceeded
+        let mut many_ext = no_ext.clone();
+        let ext_bytes_len = (129_usize * 4) as u16;
+        many_ext.extend_from_slice(&ext_bytes_len.to_be_bytes());
+        for _ in 0..129 {
+            many_ext.extend_from_slice(&[0x00, 0x17, 0x00, 0x00]);
+        }
+        assert!(matches!(
+            parse_client_hello(&build_ch(&many_ext)),
+            Err(ProtocolError::LimitExceeded { .. })
+        ));
+
+        // SNI edge cases: zero list len, zero entry len, IPv4 literal, no host_name entry, duplicate host_name
+        assert!(parse_sni_extension(&[0x00, 0x00], 0).is_err());
+        assert!(parse_sni_extension(&[0x00, 0x03, 0x00, 0x00, 0x00], 0).is_err());
+        assert!(parse_sni_extension(&[0x00, 0x04, 0x01, 0x00, 0x01, b'a'], 0).is_err());
+        assert!(
+            parse_sni_extension(
+                &[
+                    0x00, 0x0a, 0x00, 0x00, 0x07, b'1', b'.', b'2', b'.', b'3', b'.', b'4'
+                ],
+                0
+            )
+            .is_err()
+        );
+        let dup_sni = [
+            0x00, 0x0e, // list_len = 14
+            0x00, 0x00, 0x04, b'a', b'.', b'i', b'o', 0x00, 0x00, 0x04, b'b', b'.', b'i', b'o',
+        ];
+        assert!(parse_sni_extension(&dup_sni, 0).is_err());
+    }
 }

@@ -697,5 +697,13 @@ mod tests {
             Socks5Request::new_connect(Socks5TargetAddr::Ipv4(Ipv4Addr::LOCALHOST), 0).is_err()
         );
         assert!(Socks5Request::new_connect(Socks5TargetAddr::Domain(String::new()), 443).is_err());
+        assert!(
+            Socks5Request::new_connect(Socks5TargetAddr::Ipv6(std::net::Ipv6Addr::LOCALHOST), 8443)
+                .is_ok_and(|r| r.port() == 8443 && r.command() == Socks5Command::Connect)
+        );
+        assert_eq!(Socks5ReplyCode::Succeeded as u8, 0x00);
+        assert_eq!(Socks5ReplyCode::ConnectionNotAllowed as u8, 0x02);
+        assert_eq!(Socks5ReplyCode::ConnectionRefused as u8, 0x05);
+        assert_eq!(Socks5ReplyCode::CommandNotSupported as u8, 0x07);
     }
 }

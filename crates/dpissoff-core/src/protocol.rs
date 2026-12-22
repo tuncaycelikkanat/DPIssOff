@@ -264,5 +264,23 @@ mod tests {
             assert!(!msg.is_empty());
             assert!(!msg.chars().any(char::is_control));
         }
+
+        let complete: ParseStatus<u8> = ParseStatus::Complete {
+            value: 1,
+            consumed: 1,
+        };
+        assert!(complete.is_complete());
+        assert!(!complete.is_incomplete());
+        assert_eq!(complete.needed_hint(), None);
+
+        let incomplete: ParseStatus<u8> = ParseStatus::Incomplete {
+            needed_hint: Some(5),
+        };
+        assert!(!incomplete.is_complete());
+        assert!(incomplete.is_incomplete());
+        assert_eq!(incomplete.needed_hint(), Some(5));
+
+        assert!(validate_ascii_hostname(b"", "tls").is_err());
+        assert!(validate_ascii_hostname(b"bad host", "tls").is_err());
     }
 }
