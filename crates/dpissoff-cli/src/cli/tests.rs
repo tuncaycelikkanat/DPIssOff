@@ -1,21 +1,23 @@
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dpissoff_core::profile::ProfileName;
-use dpissoff_core::session::SessionId;
+use dpissoff_core::session::{RawSessionMetadata, SessionId, SessionMetadata, StaleReason};
 use dpissoff_core::{CoreError, ExitCode};
 
 use super::{
-    Command, NewProfileSpec, StopTarget, execute_command, format_profile_show_human,
-    format_profile_show_json, format_profiles_human, format_profiles_json, format_run_json,
-    format_status_human, format_status_json, format_stop_human, format_stop_json, help_text,
-    parse_args, version_text,
+    Command, NewProfileSpec, StopTarget, execute_command, execute_config_validate, execute_doctor,
+    execute_profile_validate, format_profile_show_human, format_profile_show_json,
+    format_profiles_human, format_profiles_json, format_run_json, format_status_human,
+    format_status_json, format_stop_human, format_stop_json, health_label, help_text, parse_args,
+    terminate_outcome_label, version_text,
 };
 use crate::profile_store::ProfileEntry;
-use crate::session::TerminateOutcome;
+use crate::session::{SessionHealth, SessionSnapshot, TerminateOutcome};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -997,5 +999,134 @@ ports = [443]
     assert!(format_profile_show_human(&good_prof).contains("goodprof"));
     assert!(format_profile_show_json(&good_prof).contains("\"kind\": \"chromium\""));
 
+    Ok(())
+}
+
+#[test]
+fn covers_status_formatters_all_health_states_and_validate_commands() -> Result<(), Box<dyn Error>>
+{
+    let sid1 = SessionId::parse("1111aaaa")?;
+    let sid2 = SessionId::parse("2222bbbb")?;
+    let meta = SessionMetadata::try_new(RawSessionMetadata {
+        version: 1,
+        session_id: sid1.clone(),
+        profile_name: "demo".to_owned(),
+        dpissoff_pid: 100,
+        dpissoff_start_time_ticks: 10,
+        scope_unit: sid1.scope_unit(&ProfileName::parse("demo")?),
+        app_pid: 200,
+        app_start_time_ticks: 20,
+        listen_v4: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41000)),
+        listen_v6: None,
+        started_at_unix: 1_760_000_000,
+    })?;
+
+    let snaps = vec![
+        SessionSnapshot {
+            session_id: sid1.clone(),
+            metadata: Some(meta),
+            health: SessionHealth::Active,
+            pruned: false,
+        },
+        SessionSnapshot {
+            session_id: sid2.clone(),
+            metadata: None,
+            health: SessionHealth::Stale(StaleReason::CorruptMetadata),
+            pruned: false,
+        },
+    ];
+    let human = format_status_human(&snaps);
+    assert!(human.contains("1111aaaa profile=demo pid=100 health=active"));
+    assert!(human.contains("2222bbbb profile=<corrupt> pid=- health=stale_corrupt_metadata"));
+    let json = format_status_json(&snaps);
+    assert!(json.contains("\"health\": \"active\""));
+    assert!(json.contains("\"profile_name\": null"));
+    assert!(json.contains("\"health\": \"stale_corrupt_metadata\""));
+
+    assert_eq!(health_label(SessionHealth::AppExited), "app_exited");
+    assert_eq!(
+        health_label(SessionHealth::Stale(StaleReason::OwnerExited)),
+        "stale_owner_exited"
+    );
+    assert_eq!(
+        health_label(SessionHealth::Stale(StaleReason::OwnerPidReused)),
+        "stale_owner_pid_reused"
+    );
+    assert_eq!(health_label(SessionHealth::Unverifiable), "unverifiable");
+
+    assert_eq!(
+        terminate_outcome_label(TerminateOutcome::NotFound),
+        "not_found"
+    );
+    assert_eq!(
+        terminate_outcome_label(TerminateOutcome::AlreadyStalePruned(
+            StaleReason::OwnerExited
+        )),
+        "already_stale_pruned"
+    );
+    assert_eq!(
+        terminate_outcome_label(TerminateOutcome::TerminatedForced),
+        "terminated_forced"
+    );
+
+    // execute_doctor both json and human
+    let doc_json = execute_doctor(true, true);
+    assert!(doc_json.stdout.contains("\"checks\""));
+    let doc_human = execute_doctor(false, false);
+    assert!(doc_human.stdout.contains("dpissoff doctor"));
+
+    // execute_config_validate & execute_profile_validate error/warn branches
+    let dir = std::env::temp_dir().join(format!("dpissoff-cli-val-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let missing = dir.join("missing.toml");
+    assert_eq!(
+        execute_config_validate(&missing).exit_code,
+        ExitCode::ConfigError
+    );
+    assert_eq!(
+        execute_profile_validate(&missing).exit_code,
+        ExitCode::ConfigError
+    );
+
+    let bad_cfg = dir.join("bad_cfg.toml");
+    fs::write(&bad_cfg, b"version = 99\n")?;
+    assert_eq!(
+        execute_config_validate(&bad_cfg).exit_code,
+        ExitCode::ConfigError
+    );
+
+    let gw_cfg = dir.join("gw_cfg.toml");
+    fs::write(&gw_cfg, b"version = 1\n")?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&gw_cfg, fs::Permissions::from_mode(0o660))?;
+    }
+    let cfg_res = execute_config_validate(&gw_cfg);
+    assert_eq!(cfg_res.exit_code, ExitCode::Success);
+    assert!(!cfg_res.stderr.is_empty());
+
+    let bad_prof = dir.join("bad_prof.toml");
+    fs::write(&bad_prof, b"version = 99\n")?;
+    assert_eq!(
+        execute_profile_validate(&bad_prof).exit_code,
+        ExitCode::ConfigError
+    );
+
+    let warn_prof = dir.join("warn_prof.toml");
+    fs::write(
+        &warn_prof,
+        b"version = 1\nname = \"warnp\"\nexec = \"/nonexistent/bin\"\nkind = \"generic\"\ndomains = [\"example.com\"]\nstrategies = [\"split:2\"]\nports = [443]\n",
+    )?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&warn_prof, fs::Permissions::from_mode(0o660))?;
+    }
+    let prof_res = execute_profile_validate(&warn_prof);
+    assert_eq!(prof_res.exit_code, ExitCode::Success);
+    assert!(prof_res.stdout.contains("profile 'warnp' valid"));
+    assert!(!prof_res.stderr.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

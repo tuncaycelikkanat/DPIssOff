@@ -835,6 +835,33 @@ mod tests {
             PeerUidLookup::NotFound
         );
 
+        // Live LinuxPeerUidProvider & query_procfs on loopback IPv4 pair
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let listen_addr = listener.local_addr()?;
+        let client = std::net::TcpStream::connect(listen_addr)?;
+        let (server, client_addr) = listener.accept()?;
+        let _keep = (client, server);
+        let live = LinuxPeerUidProvider;
+        let expected_uid = crate::runtime::current_non_root_euid()?;
+        assert_eq!(
+            live.lookup_peer_uid(listen_addr, client_addr),
+            PeerUidLookup::Found(expected_uid)
+        );
+        assert_eq!(
+            LinuxPeerUidProvider::query_procfs(listen_addr, client_addr),
+            PeerUidLookup::Found(expected_uid)
+        );
+        // Reject non-loopback and family mismatch
+        assert_eq!(
+            live.lookup_peer_uid(public, r4),
+            PeerUidLookup::LookupFailed
+        );
+        assert_eq!(live.lookup_peer_uid(l4, r6), PeerUidLookup::LookupFailed);
+        assert_eq!(
+            LinuxPeerUidProvider::query_procfs(l4, r6),
+            PeerUidLookup::LookupFailed
+        );
+
         Ok(())
     }
 }

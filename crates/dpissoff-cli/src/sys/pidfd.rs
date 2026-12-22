@@ -875,4 +875,43 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn covers_pid_conversion_identity_errors_and_spawn_arg_guards() {
+        assert!(u32_to_pid(0).is_none());
+        assert!(u32_to_pid(u32::MAX).is_none());
+        assert!(u32_to_pid(1).is_some());
+
+        assert!(matches!(
+            inspect_process_identity(0),
+            Err(CoreError::InvalidMetadata(_))
+        ));
+        assert!(matches!(
+            inspect_process_identity(999_999_999),
+            Err(CoreError::RuntimeDirectory(_))
+        ));
+
+        assert!(matches!(
+            ControlledChildGuard::spawn_absolute(Path::new("relative/bin"), &[]),
+            Err(CoreError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ControlledChildGuard::spawn_absolute(Path::new("/usr/bin/bad\nbin"), &[]),
+            Err(CoreError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ControlledChildGuard::spawn_absolute(Path::new("/usr/bin/true"), &["a\0b"]),
+            Err(CoreError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            ControlledChildGuard::spawn_absolute(Path::new("/nonexistent/dpissoff-bin"), &[]),
+            Err(CoreError::RuntimeDirectory(_))
+        ));
+
+        // ChildExitOutcome::is_success
+        assert!(ChildExitOutcome::Exited(0).is_success());
+        assert!(!ChildExitOutcome::Exited(1).is_success());
+        assert!(!ChildExitOutcome::Signaled(15).is_success());
+        assert!(!ChildExitOutcome::Unknown.is_success());
+    }
 }
