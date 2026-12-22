@@ -882,6 +882,47 @@ ports = [443, 80]
         assert_eq!(idx2, Some(0));
         assert_eq!(p2, p0);
 
+        // Pass-through boundaries on `plan_initial_payload_at`
+        let empty_policy =
+            StrategyPolicy::new(DomainMatcher::from_profile(&profile), vec![443], vec![]);
+        assert_eq!(
+            empty_policy.plan_initial_payload_at(&ch, 443, Some("example.com"), 0),
+            (
+                WritePlan::PassThrough {
+                    reason: PassThroughReason::NoConfiguredStrategy
+                },
+                None
+            )
+        );
+        assert_eq!(
+            rotating.plan_initial_payload_at(&[], 443, Some("example.com"), 0),
+            (
+                WritePlan::PassThrough {
+                    reason: PassThroughReason::EmptyPayload
+                },
+                None
+            )
+        );
+        let oversized = vec![0x16_u8; PEEK_BUFFER_BYTES + 1];
+        assert_eq!(
+            rotating.plan_initial_payload_at(&oversized, 443, Some("example.com"), 0),
+            (
+                WritePlan::PassThrough {
+                    reason: PassThroughReason::PayloadExceedsPeekBuffer
+                },
+                None
+            )
+        );
+        assert_eq!(
+            rotating.plan_initial_payload_at(&ch, 8443, Some("example.com"), 0),
+            (
+                WritePlan::PassThrough {
+                    reason: PassThroughReason::PortNotTargeted
+                },
+                None
+            )
+        );
+
         Ok(())
     }
 }

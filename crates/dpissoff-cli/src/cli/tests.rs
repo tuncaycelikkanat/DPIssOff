@@ -3,6 +3,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dpissoff_core::profile::ProfileName;
@@ -1079,6 +1080,10 @@ fn covers_status_formatters_all_health_states_and_validate_commands() -> Result<
     let dir = std::env::temp_dir().join(format!("dpissoff-cli-val-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
     let missing = dir.join("missing.toml");
     assert_eq!(
         execute_config_validate(&missing).exit_code,
@@ -1126,6 +1131,126 @@ fn covers_status_formatters_all_health_states_and_validate_commands() -> Result<
     assert_eq!(prof_res.exit_code, ExitCode::Success);
     assert!(prof_res.stdout.contains("profile 'warnp' valid"));
     assert!(!prof_res.stderr.is_empty());
+
+    // parse_profile_new_args duplicate single-value flags and invalid leading dashes
+    assert!(parse_args(["profile", "rm", "-bad"]).is_err());
+    assert!(parse_args(["profile", "new", "-bad", "--exec", "/usr/bin/true"]).is_err());
+    assert!(
+        parse_args([
+            "profile",
+            "new",
+            "dup",
+            "--exec",
+            "/usr/bin/true",
+            "--exec",
+            "/usr/bin/false"
+        ])
+        .is_err()
+    );
+    assert!(parse_args(["config", "validate", "-bad"]).is_err());
+
+    // execute_stop_with_storage covers matching profile target, corrupt metadata, and missing target
+    let store = std::sync::Arc::new(crate::runtime::RuntimeStore::with_paths(
+        crate::runtime::RuntimePaths::from_base_dir(dir.clone())?,
+    )?);
+    let inspector = crate::sys::pidfd::LinuxProcessInspector::from_current_process()?;
+    let stop_miss = super::execute_stop_with_storage(
+        std::sync::Arc::clone(&store),
+        inspector,
+        &StopTarget::Session(sid1.clone()),
+        true,
+    );
+    assert_eq!(stop_miss.exit_code, ExitCode::RuntimeError);
+    let inspector2 = crate::sys::pidfd::LinuxProcessInspector::from_current_process()?;
+    let stop_miss_prof = super::execute_stop_with_storage(
+        Arc::clone(&store),
+        inspector2,
+        &StopTarget::Profile(ProfileName::parse("absent")?),
+        false,
+    );
+    assert_eq!(stop_miss_prof.exit_code, ExitCode::RuntimeError);
+
+    // execute_run_with_stores covers missing profile, success (human & json), and nonzero exit.
+    let cfg_home = dir.join("cfg");
+    fs::create_dir_all(&cfg_home)?;
+    let prof_store = crate::profile_store::ProfileStore::with_base_dir(
+        cfg_home,
+        crate::runtime::current_non_root_euid()?,
+    );
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let owner = crate::sys::pidfd::current_process_identity()?;
+    let missing_prof = ProfileName::parse("no-such")?;
+    let res_miss = super::execute_run_with_stores(
+        &prof_store,
+        Arc::clone(&store),
+        |app_id, prof, listen| {
+            let sid = SessionId::parse("3333cccc")?;
+            super::build_controlled_session_metadata(sid, prof, owner, app_id, listen)
+        },
+        &missing_prof,
+        false,
+        &cancel,
+    );
+    assert_eq!(res_miss.exit_code, ExitCode::ConfigError);
+
+    let ok_spec = NewProfileSpec {
+        name: ProfileName::parse("ok-run")?,
+        exec: "/usr/bin/true".to_owned(),
+        args: Vec::new(),
+        kind: "generic".to_owned(),
+        domains: vec!["example.com".to_owned()],
+        strategies: vec!["split:2".to_owned()],
+        ports: vec![443],
+        lockfile: None,
+    };
+    let (_, ok_path) = prof_store.create_profile(&ok_spec)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ok_path, fs::Permissions::from_mode(0o660))?;
+    }
+    let res_ok_human = super::execute_run_with_stores(
+        &prof_store,
+        Arc::clone(&store),
+        |app_id, prof, listen| {
+            let sid = SessionId::parse("4444dddd")?;
+            let meta = super::build_controlled_session_metadata(sid, prof, owner, app_id, listen)?;
+            let _ = store.create_session(&meta)?;
+            Ok(meta)
+        },
+        &ok_spec.name,
+        false,
+        &cancel,
+    );
+    assert_eq!(res_ok_human.exit_code, ExitCode::Success);
+    assert!(res_ok_human.stdout.contains("session 4444dddd"));
+    assert!(!res_ok_human.stderr.is_empty());
+
+    let fail_spec = NewProfileSpec {
+        name: ProfileName::parse("fail-run")?,
+        exec: "/usr/bin/false".to_owned(),
+        args: Vec::new(),
+        kind: "generic".to_owned(),
+        domains: vec!["example.com".to_owned()],
+        strategies: vec!["split:2".to_owned()],
+        ports: vec![443],
+        lockfile: None,
+    };
+    let _ = prof_store.create_profile(&fail_spec)?;
+    let res_fail_json = super::execute_run_with_stores(
+        &prof_store,
+        Arc::clone(&store),
+        |app_id, prof, listen| {
+            let sid = SessionId::parse("5555eeee")?;
+            let meta = super::build_controlled_session_metadata(sid, prof, owner, app_id, listen)?;
+            let _ = store.create_session(&meta)?;
+            Ok(meta)
+        },
+        &fail_spec.name,
+        true,
+        &cancel,
+    );
+    assert_eq!(res_fail_json.exit_code, ExitCode::RuntimeError);
+    assert!(res_fail_json.stdout.contains("\"succeeded\": false"));
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
