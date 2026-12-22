@@ -743,6 +743,68 @@ mod tests {
         );
         assert_eq!(meta.app_identity(), ProcessIdentity::try_new(101, 300)?);
 
+        // Validation error branches for SessionMetadata::try_new
+        let base = |mut f: Box<dyn FnMut(&mut RawSessionMetadata)>| {
+            let mut r = RawSessionMetadata {
+                version: CONFIG_SCHEMA_VERSION,
+                session_id: SessionId::parse("deadbeef").unwrap_or_else(|_| unreachable!()),
+                profile_name: "chromium".to_owned(),
+                dpissoff_pid: 100,
+                dpissoff_start_time_ticks: 200,
+                scope_unit: "dpissoff-chromium-deadbeef.scope".to_owned(),
+                app_pid: 101,
+                app_start_time_ticks: 300,
+                listen_v4: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40000)),
+                listen_v6: None,
+                started_at_unix: 1_700_000_000,
+            };
+            f(&mut r);
+            SessionMetadata::try_new(r)
+        };
+        assert!(base(Box::new(|r| r.version = 99)).is_err());
+        assert!(base(Box::new(|r| r.profile_name = "BAD!".to_owned())).is_err());
+        assert!(base(Box::new(|r| r.dpissoff_pid = 0)).is_err());
+        assert!(base(Box::new(|r| r.app_start_time_ticks = 0)).is_err());
+        assert!(base(Box::new(|r| r.scope_unit = "wrong.scope".to_owned())).is_err());
+        assert!(
+            base(Box::new(|r| {
+                r.listen_v4 = None;
+                r.listen_v6 = None;
+            }))
+            .is_err()
+        );
+        assert!(
+            base(Box::new(|r| {
+                r.listen_v4 = Some(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 40000));
+            }))
+            .is_err()
+        );
+        assert!(
+            base(Box::new(|r| {
+                r.listen_v4 = Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+            }))
+            .is_err()
+        );
+        assert!(
+            base(Box::new(|r| {
+                r.listen_v4 = None;
+                r.listen_v6 = Some(SocketAddrV6::new(
+                    Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+                    40000,
+                    0,
+                    0,
+                ));
+            }))
+            .is_err()
+        );
+        assert!(
+            base(Box::new(|r| {
+                r.listen_v4 = None;
+                r.listen_v6 = Some(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0));
+            }))
+            .is_err()
+        );
+
         Ok(())
     }
 }

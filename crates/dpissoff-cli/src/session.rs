@@ -1527,4 +1527,93 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn terminate_and_managed_session_cover_remaining_error_and_stale_branches()
+    -> Result<(), Box<dyn Error>> {
+        let storage = Arc::new(MockStorage::default());
+        let mock_proc = Arc::new(MockInspector::new());
+        let mgr = SessionManager::new(
+            Arc::clone(&storage),
+            ArcMockInspector(Arc::clone(&mock_proc)),
+        );
+
+        // NotFound, CorruptMetadata, SecurityViolation
+        let missing = SessionId::parse("00001111")?;
+        assert_eq!(
+            mgr.terminate_session(&missing, Duration::from_millis(10), true)?,
+            TerminateOutcome::NotFound
+        );
+        let corrupt = SessionId::parse("00002222")?;
+        storage.insert_slot(corrupt.clone(), MockSlot::Corrupt)?;
+        assert_eq!(
+            mgr.terminate_session(&corrupt, Duration::from_millis(10), true)?,
+            TerminateOutcome::AlreadyStalePruned(StaleReason::CorruptMetadata)
+        );
+        let sec = SessionId::parse("00003333")?;
+        storage.insert_slot(sec.clone(), MockSlot::SecurityViolation)?;
+        assert_eq!(
+            mgr.terminate_session(&sec, Duration::from_millis(10), true)?,
+            TerminateOutcome::Unverifiable
+        );
+
+        // PidReused owner pruned cleanly
+        let reused_meta = sample_meta("00004444", 801, 8001, 801, 8001)?;
+        storage.insert_valid(reused_meta.clone())?;
+        mock_proc.set_state(
+            reused_meta.dpissoff_identity(),
+            MockProcState {
+                verification: ProcessVerification::PidReused {
+                    observed_start_time_ticks: 9999,
+                },
+                exit_on_term: false,
+                exit_on_kill: false,
+            },
+        )?;
+        assert_eq!(
+            mgr.terminate_session(reused_meta.session_id(), Duration::from_millis(10), true)?,
+            TerminateOutcome::AlreadyStalePruned(StaleReason::OwnerPidReused)
+        );
+
+        // Alive owner refusing SIGTERM with escalate_sigkill=false -> Unverifiable
+        let stubborn = sample_meta("00005555", 802, 8002, 802, 8002)?;
+        storage.insert_valid(stubborn.clone())?;
+        mock_proc.set_state(
+            stubborn.dpissoff_identity(),
+            MockProcState {
+                verification: ProcessVerification::Alive,
+                exit_on_term: false,
+                exit_on_kill: false,
+            },
+        )?;
+        assert_eq!(
+            mgr.terminate_session(stubborn.session_id(), Duration::from_millis(10), false)?,
+            TerminateOutcome::Unverifiable
+        );
+
+        // ManagedSession update identity mismatch & valid update + finish
+        let mut managed = ManagedSession::new(Arc::clone(&storage), stubborn.clone());
+        let wrong_meta = SessionMetadata::try_new(RawSessionMetadata {
+            version: CONFIG_SCHEMA_VERSION,
+            session_id: SessionId::parse("00005555")?,
+            profile_name: "other".to_owned(),
+            dpissoff_pid: 802,
+            dpissoff_start_time_ticks: 8002,
+            scope_unit: "dpissoff-other-00005555.scope".to_owned(),
+            app_pid: 802,
+            app_start_time_ticks: 8002,
+            listen_v4: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40000)),
+            listen_v6: None,
+            started_at_unix: 1_700_000_000,
+        })?;
+        assert!(matches!(
+            managed.update(wrong_meta),
+            Err(CoreError::InvalidMetadata(_))
+        ));
+        let ok_upd = sample_meta("00005555", 802, 8002, 803, 8003)?;
+        managed.update(ok_upd)?;
+        managed.finish()?;
+
+        Ok(())
+    }
 }

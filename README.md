@@ -111,7 +111,7 @@ The canonical architecture reference is **[docs/](./docs/README.md)** (`Architec
 - **Architecture & Layout:** [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) · [docs/REPOSITORY_STRUCTURE.md](./docs/REPOSITORY_STRUCTURE.md) · [docs/adr/README.md](./docs/adr/README.md)
 - **Security & Isolation:** [docs/SECURITY.md](./docs/SECURITY.md) · [docs/THREAT_MODEL.md](./docs/THREAT_MODEL.md) · [docs/APP_ISOLATION.md](./docs/APP_ISOLATION.md)
 - **Testing, Benchmarks & Roadmap:** [docs/TEST_STRATEGY.md](./docs/TEST_STRATEGY.md) · [docs/BENCHMARK_EVIDENCE.md](./docs/BENCHMARK_EVIDENCE.md) · [docs/DEVELOPMENT_ROADMAP.md](./docs/DEVELOPMENT_ROADMAP.md) · [docs/ARCHITECTURE_FREEZE.md](./docs/ARCHITECTURE_FREEZE.md)
-- **Contributing & Rules:** [CONTRIBUTING.md](./CONTRIBUTING.md) · [AGENTS.md](./AGENTS.md)
+- **Contributing & Rules:** [CONTRIBUTING.md](./CONTRIBUTING.md) · [SECURITY.md](./SECURITY.md) · [AGENTS.md](./AGENTS.md)
 - **Historical Audit Archive (Read-Only):** [audit/AUDIT_REPORT.md](./audit/AUDIT_REPORT.md) *(V1 audit archive; not active architecture guidance.)*
 
 ---

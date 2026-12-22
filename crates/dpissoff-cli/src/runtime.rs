@@ -1354,4 +1354,205 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn runtime_store_covers_layout_crud_session_storage_and_security_errors()
+    -> Result<(), Box<dyn Error>> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = temp_test_dir("crud-full")?;
+        let uid = current_non_root_euid()?;
+        let paths = RuntimePaths::from_base_dir(dir.clone())?;
+        let store = RuntimeStore::with_paths(paths.clone())?;
+        assert_eq!(store.expected_uid(), uid);
+
+        // Readonly layout checks before creation -> Ok(false).
+        assert!(!store.verify_existing_layout_readonly()?);
+        fs::create_dir(paths.runtime_root())?;
+        fs::set_permissions(paths.runtime_root(), Permissions::from_mode(0o700))?;
+        assert!(!store.verify_existing_layout_readonly()?);
+        fs::create_dir(paths.sessions_dir())?;
+        fs::set_permissions(paths.sessions_dir(), Permissions::from_mode(0o700))?;
+        assert!(store.verify_existing_layout_readonly()?);
+
+        // Symlink/mode checks on verify_private_dir_meta and verify_regular_private_file.
+        let other_uid = if uid == 1 { 2 } else { 1 };
+        let root_meta = fs::symlink_metadata(paths.runtime_root())?;
+        assert!(matches!(
+            verify_private_dir_meta(&root_meta, other_uid),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+        assert!(matches!(
+            verify_regular_private_file(&root_meta, uid),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+
+        fs::set_permissions(paths.sessions_dir(), Permissions::from_mode(0o755))?;
+        assert!(matches!(
+            store.verify_existing_layout_readonly(),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+        fs::set_permissions(paths.sessions_dir(), Permissions::from_mode(0o700))?;
+
+        // CRUD through both direct methods and SessionStorage trait.
+        let storage: &dyn SessionStorage = &store;
+        let id1 = SessionId::parse("aaaa1111")?;
+        let id2 = SessionId::parse("bbbb2222")?;
+        let m1 = build_sample(id1.clone(), "discord")?;
+        let p1 = store.create_session(&m1)?;
+        assert!(p1.exists());
+        assert_eq!(store.read_session(&id1)?, m1);
+        assert_eq!(storage.read_session_if_exists(&id1)?, Some(m1.clone()));
+        assert_eq!(storage.read_session_if_exists(&id2)?, None);
+
+        // Duplicate create_session fails with SessionAlreadyExists.
+        assert!(matches!(
+            store.create_session(&m1),
+            Err(CoreError::SessionAlreadyExists(_))
+        ));
+
+        // Update session with matching identity succeeds; changed identity fails.
+        let mut updated = RawSessionMetadata {
+            version: 1,
+            scope_unit: m1.scope_unit().to_owned(),
+            session_id: id1.clone(),
+            profile_name: m1.profile_name().to_owned(),
+            dpissoff_pid: m1.dpissoff_pid(),
+            dpissoff_start_time_ticks: m1.dpissoff_start_time_ticks(),
+            app_pid: m1.app_pid() + 5,
+            app_start_time_ticks: m1.app_start_time_ticks() + 5,
+            listen_v4: m1.listen_v4(),
+            listen_v6: None,
+            started_at_unix: m1.started_at_unix(),
+        };
+        let m1_upd = SessionMetadata::try_new(updated.clone())?;
+        storage.update_session(&m1_upd)?;
+        assert_eq!(store.read_session(&id1)?.app_pid(), m1.app_pid() + 5);
+
+        updated.dpissoff_start_time_ticks += 99;
+        let bad_upd = SessionMetadata::try_new(updated)?;
+        assert!(matches!(
+            store.update_session(&bad_upd),
+            Err(CoreError::InvalidMetadata(_))
+        ));
+
+        // list_session_ids ignores dotfiles, non-json, and invalid stems.
+        fs::write(paths.sessions_dir().join(".hidden.json"), b"{}")?;
+        fs::write(paths.sessions_dir().join("notes.txt"), b"x")?;
+        fs::write(paths.sessions_dir().join("NOT_VALID.json"), b"{}")?;
+        assert_eq!(storage.list_session_ids()?, vec![id1.clone()]);
+
+        // remove_session_if_identity_matches: absent, mismatch, then match.
+        let wrong_owner =
+            ProcessIdentity::try_new(m1.dpissoff_pid(), m1.dpissoff_start_time_ticks() + 1)?;
+        assert!(!storage.remove_session_if_identity_matches(&id2, wrong_owner)?);
+        assert!(!storage.remove_session_if_identity_matches(&id1, wrong_owner)?);
+        assert!(storage.remove_session_if_identity_matches(&id1, m1.dpissoff_identity())?);
+        assert!(matches!(
+            store.remove_session(&id1),
+            Err(CoreError::InvalidMetadata(_))
+        ));
+        assert!(!storage.remove_session_if_exists(&id1)?);
+
+        // remove_verified_corrupt_session: absent, valid (keeps), corrupt (removes).
+        assert!(!storage.remove_verified_corrupt_session(&id2)?);
+        store.create_session(&m1)?;
+        assert!(!storage.remove_verified_corrupt_session(&id1)?);
+        let corrupt_id = SessionId::parse("cccc3333")?;
+        let corrupt_path = paths.session_file(&corrupt_id);
+        fs::write(&corrupt_path, b"{not json")?;
+        fs::set_permissions(&corrupt_path, Permissions::from_mode(0o600))?;
+        assert!(storage.remove_verified_corrupt_session(&corrupt_id)?);
+        assert!(!corrupt_path.exists());
+
+        // Oversized, invalid UTF-8, and mismatched session_id reads fail cleanly.
+        let oversized = paths.session_file(&id2);
+        fs::write(&oversized, vec![b'a'; MAX_SESSION_METADATA_BYTES + 8])?;
+        fs::set_permissions(&oversized, Permissions::from_mode(0o600))?;
+        assert!(matches!(
+            store.read_session(&id2),
+            Err(CoreError::InvalidMetadata(_))
+        ));
+        fs::write(&oversized, [0xff, 0xfe])?;
+        fs::set_permissions(&oversized, Permissions::from_mode(0o600))?;
+        assert!(matches!(
+            store.read_session(&id2),
+            Err(CoreError::InvalidMetadata(_))
+        ));
+        fs::write(&oversized, m1.to_json_pretty()?)?;
+        fs::set_permissions(&oversized, Permissions::from_mode(0o600))?;
+        assert!(matches!(
+            store.read_session(&id2),
+            Err(CoreError::InvalidMetadata(_))
+        ));
+
+        // remove_session / remove_session_if_exists on valid record.
+        store.remove_session(&id1)?;
+        assert!(!paths.session_file(&id1).exists());
+
+        // prune_orphaned_temp_files via SessionStorage trait.
+        let (tmp_path, _, _) =
+            write_private_temp_at(paths.sessions_dir(), ".tmp-orph", uid, b"{}")?;
+        assert!(tmp_path.exists());
+        assert_eq!(storage.prune_orphaned_temp_files(Duration::ZERO)?, 1);
+        assert!(!tmp_path.exists());
+
+        // acquire_flock_at rejects 0400 (no write access) and 0640 (group-readable).
+        let lock_norm = dir.join("norm.lock");
+        fs::write(&lock_norm, b"")?;
+        fs::set_permissions(&lock_norm, Permissions::from_mode(0o400))?;
+        assert!(matches!(
+            acquire_flock_at(&lock_norm, uid),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+        fs::set_permissions(&lock_norm, Permissions::from_mode(0o640))?;
+        assert!(matches!(
+            acquire_flock_at(&lock_norm, uid),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+
+        // os_str_to_safe_str & validate_base_dir edge cases.
+        assert!(os_str_to_safe_str(OsStr::from_bytes(&[0xff])).is_err());
+        assert!(os_str_to_safe_str(OsStr::new("bad\npath")).is_err());
+        assert!(validate_base_dir(Path::new("relative/path")).is_err());
+        assert!(validate_base_dir(Path::new("/tmp/../etc")).is_err());
+
+        // verify_existing_base_dir: missing, not a dir, wrong mode.
+        assert!(matches!(
+            verify_existing_base_dir(&dir.join("missing"), uid),
+            Err(CoreError::RuntimeDirectory(_))
+        ));
+        let plain_file = dir.join("not-a-dir");
+        fs::write(&plain_file, b"x")?;
+        assert!(matches!(
+            verify_existing_base_dir(&plain_file, uid),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+        let bad_mode_dir = dir.join("bad-mode");
+        fs::create_dir(&bad_mode_dir)?;
+        fs::set_permissions(&bad_mode_dir, Permissions::from_mode(0o755))?;
+        assert!(matches!(
+            verify_existing_base_dir(&bad_mode_dir, uid),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+
+        // age_meets_threshold branches.
+        assert!(age_meets_threshold(None, Duration::ZERO));
+        assert!(!age_meets_threshold(None, Duration::from_secs(1)));
+        assert!(!age_meets_threshold(
+            Some(SystemTime::now() + Duration::from_secs(60)),
+            Duration::from_secs(1)
+        ));
+        assert!(!age_meets_threshold(
+            Some(SystemTime::now()),
+            Duration::from_secs(60)
+        ));
+        assert!(age_meets_threshold(
+            Some(SystemTime::now() - Duration::from_secs(5)),
+            Duration::from_secs(1)
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

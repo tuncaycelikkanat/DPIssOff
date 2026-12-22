@@ -717,5 +717,49 @@ mod tests {
         assert!(parse_profile_toml("version = 1\nname = \"a\"\nexec = \"/usr/bin/true\"\nkind = \"generic\"\nstrategies = [\"split:2\"]\nports = []\n").is_err());
         assert!(parse_profile_toml("version = 1\nname = \"a\"\nexec = \"/usr/bin/true\"\nkind = \"generic\"\nstrategies = [\"split:2\"]\nports = [0]\n").is_err());
         assert!(parse_profile_toml("version = 1\nname = \"a\"\nexec = \"/usr/bin/true\"\nkind = \"generic\"\nstrategies = [\"split:2\"]\nports = [443]\nargs = [\"ok\\n\"]\n").is_err());
+
+        // AppKind, SplitPosition, and StrategySpec error branches
+        assert!(AppKind::parse("unknown").is_err());
+        assert!(SplitPosition::parse("sni+abc").is_err());
+        assert!(SplitPosition::parse("sni+0").is_err());
+        assert!(SplitPosition::parse("sni+20000").is_err());
+        assert!(SplitPosition::parse("abc").is_err());
+        assert!(SplitPosition::parse("0").is_err());
+        assert!(SplitPosition::parse("20000").is_err());
+        assert!(StrategySpec::parse("fake:1").is_err());
+
+        // args and domains exceeding max item count
+        let too_many_args = vec!["-a".to_owned(); MAX_PROFILE_ARGS + 1];
+        assert!(matches!(
+            ValidatedProfile::validate_raw(RawProfile {
+                version: Some(1),
+                name: Some("a".to_owned()),
+                exec: Some("/usr/bin/true".to_owned()),
+                args: Some(too_many_args),
+                kind: Some("generic".to_owned()),
+                domains: None,
+                strategies: Some(vec!["split:2".to_owned()]),
+                ports: Some(vec![443]),
+                lockfile: None,
+                proxy_env: None,
+            }),
+            Err(CoreError::InvalidProfile(_))
+        ));
+        let too_many_domains = vec!["example.com".to_owned(); MAX_PROFILE_DOMAINS + 1];
+        assert!(matches!(
+            ValidatedProfile::validate_raw(RawProfile {
+                version: Some(1),
+                name: Some("a".to_owned()),
+                exec: Some("/usr/bin/true".to_owned()),
+                args: None,
+                kind: Some("generic".to_owned()),
+                domains: Some(too_many_domains),
+                strategies: Some(vec!["split:2".to_owned()]),
+                ports: Some(vec![443]),
+                lockfile: None,
+                proxy_env: None,
+            }),
+            Err(CoreError::InvalidProfile(_))
+        ));
     }
 }

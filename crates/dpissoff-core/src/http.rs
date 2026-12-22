@@ -770,4 +770,40 @@ mod tests {
             parse_http_request(b"GET / HTTP/1.1\r\nX-Test: val\x80\r\nHost: a.com\r\n\r\n").is_ok()
         );
     }
+
+    #[test]
+    fn covers_host_header_ipv6_port_and_limit_errors() {
+        // Unclosed IPv6 bracket, non-UTF8 IPv6, invalid IPv6, trailing junk after bracket
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: [2001:db8::1\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: [\x80]\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: [not-ipv6]\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: [::1]junk\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: [::1]\r\n\r\n").is_ok());
+
+        // Multiple colons without brackets, empty/non-digit/overflow/zero port, empty Host
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: 2001:db8::1\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: example.com:\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: example.com:abc\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: example.com:99999\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost: example.com:0\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nHost:   \r\n\r\n").is_err());
+
+        // Duplicate Host headers rejected; invalid header name / missing colon rejected
+        assert!(
+            parse_http_request(b"GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n").is_err()
+        );
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nNoColon\r\n\r\n").is_err());
+        assert!(parse_http_request(b"GET / HTTP/1.1\r\nBad Name: v\r\n\r\n").is_err());
+
+        // Exceeding MAX_HTTP_HEADERS (100) rejected
+        let mut many_hdrs = b"GET / HTTP/1.1\r\n".to_vec();
+        for i in 0..101 {
+            many_hdrs.extend_from_slice(format!("X-H{i}: v\r\n").as_bytes());
+        }
+        many_hdrs.extend_from_slice(b"\r\n");
+        assert!(matches!(
+            parse_http_request(&many_hdrs),
+            Err(ProtocolError::LimitExceeded { .. })
+        ));
+    }
 }

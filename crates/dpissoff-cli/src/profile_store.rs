@@ -821,4 +821,164 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         Ok(())
     }
+
+    #[test]
+    fn covers_read_errors_env_resolution_dir_security_and_formatting() -> Result<(), Box<dyn Error>>
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = temp_config_base("sec-fmt")?;
+        let uid = current_non_root_euid()?;
+        let other_uid = if uid == 1 { 2 } else { 1 };
+
+        // read_verified_toml_file error branches for both "profile" and "config".
+        let missing = base.join("nope.toml");
+        assert!(matches!(
+            read_verified_toml_file(&missing, 64, uid, false, "profile"),
+            Err(CoreError::InvalidProfile(_))
+        ));
+        assert!(matches!(
+            read_verified_toml_file(&missing, 64, uid, false, "config"),
+            Err(CoreError::InvalidConfig(_))
+        ));
+        let dir_path = base.join("dir.toml");
+        fs::create_dir(&dir_path)?;
+        assert!(matches!(
+            read_verified_toml_file(&dir_path, 64, uid, false, "config"),
+            Err(CoreError::InvalidConfig(_))
+        ));
+        let file_path = base.join("data.toml");
+        fs::write(&file_path, b"0123456789")?;
+        assert!(matches!(
+            read_verified_toml_file(&file_path, 64, other_uid, false, "profile"),
+            Err(CoreError::InvalidProfile(_))
+        ));
+        assert!(matches!(
+            read_verified_toml_file(&file_path, 4, uid, false, "profile"),
+            Err(CoreError::InvalidProfile(_))
+        ));
+        fs::write(&file_path, [0xff, 0xfe])?;
+        assert!(matches!(
+            read_verified_toml_file(&file_path, 64, uid, false, "config"),
+            Err(CoreError::InvalidConfig(_))
+        ));
+
+        // resolve_config_base_from_env & validate_absolute_config_path.
+        assert_eq!(
+            resolve_config_base_from_env(Some(OsStr::new("/xdg")), Some(OsStr::new("/home/u")))?,
+            PathBuf::from("/xdg")
+        );
+        assert_eq!(
+            resolve_config_base_from_env(Some(OsStr::new("")), Some(OsStr::new("/home/u")))?,
+            PathBuf::from("/home/u/.config")
+        );
+        assert!(resolve_config_base_from_env(None, None).is_err());
+        assert!(resolve_config_base_from_env(None, Some(OsStr::new(""))).is_err());
+        assert!(validate_absolute_config_path(OsStr::from_bytes(&[0xff]), "X").is_err());
+        assert!(validate_absolute_config_path(OsStr::new("/a\nb"), "X").is_err());
+        assert!(validate_absolute_config_path(OsStr::new("rel/path"), "X").is_err());
+        assert!(validate_absolute_config_path(OsStr::new("/a/../b"), "X").is_err());
+
+        // Base dir security checks (missing, symlink, wrong owner, group-writable).
+        let missing_store = ProfileStore::with_base_dir(base.join("absent-base"), uid);
+        assert!(matches!(
+            missing_store.list_profiles(),
+            Err(CoreError::RuntimeDirectory(_))
+        ));
+        let wrong_owner_store = ProfileStore::with_base_dir(base.clone(), other_uid);
+        assert!(matches!(
+            wrong_owner_store.list_profiles(),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+        let gw_base = base.join("gw");
+        fs::create_dir(&gw_base)?;
+        fs::set_permissions(&gw_base, fs::Permissions::from_mode(0o775))?;
+        assert!(matches!(
+            ProfileStore::with_base_dir(gw_base.clone(), uid).list_profiles(),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+        let sym_base = base.join("sym-base");
+        std::os::unix::fs::symlink(&gw_base, &sym_base)?;
+        assert!(matches!(
+            ProfileStore::with_base_dir(sym_base, uid).list_profiles(),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+
+        // ensure_layout creates missing config_base cleanly.
+        let nested_base = base.join("auto-created/cfg");
+        let nested_store = ProfileStore::with_base_dir(nested_base.clone(), uid);
+        let (_, created_path) = nested_store.create_profile(&sample_spec("auto")?)?;
+        assert!(created_path.exists());
+        assert!(nested_base.is_dir());
+
+        // Group-writable profiles_dir is rejected on list_profiles.
+        fs::set_permissions(
+            nested_store.profiles_dir(),
+            fs::Permissions::from_mode(0o775),
+        )?;
+        assert!(matches!(
+            nested_store.list_profiles(),
+            Err(CoreError::FilesystemSecurity(_))
+        ));
+        fs::set_permissions(
+            nested_store.profiles_dir(),
+            fs::Permissions::from_mode(0o700),
+        )?;
+
+        // Invalid filename stem in profiles_dir is surfaced as invalid.
+        fs::write(nested_store.profiles_dir().join("BAD_NAME.toml"), b"")?;
+        let listed = nested_store.list_profiles()?;
+        assert!(listed.iter().any(|e| e.name == "BAD_NAME" && !e.valid));
+
+        // show_profile rejects stem mismatch inside file.
+        fs::write(
+            nested_store.profiles_dir().join("mismatch.toml"),
+            b"version = 1\nname = \"other\"\nexec = \"/usr/bin/true\"\nkind = \"generic\"\ndomains = [\"example.com\"]\nstrategies = [\"split:2\"]\nports = [443]\n",
+        )?;
+        assert!(matches!(
+            nested_store.show_profile(&ProfileName::parse("mismatch")?),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        // remove_profile on missing profiles dir returns InvalidProfile.
+        let empty_base = base.join("empty-rm");
+        fs::create_dir(&empty_base)?;
+        fs::set_permissions(&empty_base, fs::Permissions::from_mode(0o700))?;
+        assert!(matches!(
+            ProfileStore::with_base_dir(empty_base, uid)
+                .remove_profile(&ProfileName::parse("auto")?),
+            Err(CoreError::InvalidProfile(_))
+        ));
+
+        // format_strategy & format_toml_string cover all variants and escape branches.
+        assert_eq!(
+            format_strategy(StrategySpec::Split(SplitPosition::Sni)),
+            "split:sni"
+        );
+        assert_eq!(
+            format_strategy(StrategySpec::Split(SplitPosition::SniPlus(2))),
+            "split:sni+2"
+        );
+        assert_eq!(
+            format_strategy(StrategySpec::Split(SplitPosition::Offset(3))),
+            "split:3"
+        );
+        assert_eq!(
+            format_strategy(StrategySpec::TlsRecord(SplitPosition::Sni)),
+            "tlsrec:sni"
+        );
+        assert_eq!(
+            format_strategy(StrategySpec::TlsRecord(SplitPosition::SniPlus(1))),
+            "tlsrec:sni+1"
+        );
+        assert_eq!(
+            format_strategy(StrategySpec::TlsRecord(SplitPosition::Offset(4))),
+            "tlsrec:4"
+        );
+        let escaped = format_toml_string("a\"b\\c\x08d\x0ce\nf\rg\th\x01");
+        assert_eq!(escaped, "\"a\\\"b\\\\c\\bd\\fe\\nf\\rg\\th\\u0001\"");
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
 }
