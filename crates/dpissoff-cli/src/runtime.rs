@@ -34,7 +34,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum number of OS-entropy session ID generation retries upon rare collision.
 pub const MAX_SESSION_ID_RESERVATION_ATTEMPTS: usize = 8;
-const LOCK_ACQUIRE_ATTEMPTS: usize = 100;
+const LOCK_ACQUIRE_ATTEMPTS: usize = 400;
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 /// Exact POSIX mode bits required on runtime directories (`0700`, no special bits).
